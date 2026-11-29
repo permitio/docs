@@ -522,7 +522,7 @@ module.exports = [
   {
     // The PDP sync error webhook page described a POST that Permit no longer sends: its only
     // sender, the OPAL relay's pager, has been removed. Old links land on the PDP statistics
-    // API, which reports lost updates and PDP uptime.
+    // API, which reports PDP uptime and, in a full on-premise deployment, lost data updates.
     from: "/api/pdp-webhooks",
     to: "/api/pdp-statistics",
   },
