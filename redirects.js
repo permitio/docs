@@ -519,4 +519,11 @@ module.exports = [
     from: "/concepts/pdp/new-edge-pdp-configuration",
     to: "/concepts/pdp/nexus-pdp-configuration",
   },
+  {
+    // The PDP sync error webhook page described a POST that Permit no longer sends: its only
+    // sender, the OPAL relay's pager, has been removed. Old links land on the PDP statistics
+    // API, which reports lost updates and PDP uptime.
+    from: "/api/pdp-webhooks",
+    to: "/api/pdp-statistics",
+  },
 ];
