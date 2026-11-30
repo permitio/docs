@@ -894,7 +894,6 @@ const sidebars = {
                 },
               ],
             },
-            "api/pdp-webhooks",
             {
               type: "doc",
               id: "how-to/monitoring-pdps/monitoring-pdps",
