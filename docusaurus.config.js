@@ -1,4 +1,3 @@
-/* eslint-disable spellcheck/spell-checker */
 // @ts-check
 // Note: type annotations allow type checking and IDEs autocompletion
 // require("@babel/register")({

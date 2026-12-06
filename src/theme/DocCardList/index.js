@@ -1,4 +1,3 @@
-/* eslint-disable spellcheck/spell-checker */
 // Permit customisation of DocCardList: Tailwind grid with a `cols` prop (2 or 3)
 // and an `articleClassName` override for each card wrapper. docs/home.mdx
 // imports this file by relative path, so keep it at this location.

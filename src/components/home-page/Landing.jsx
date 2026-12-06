@@ -190,14 +190,14 @@ export function CheckSnippet({ category }) {
           <span className={styles.tkKeyword}>const</span> permitted = <span className={styles.tkKeyword}>await</span>{" "}
           permit.<span className={styles.tkFunction}>check</span>({"\n"}
           {"  "}
-          <span className={styles.tkString}>"john@permit.io"</span>, <span className={styles.tkComment}>{"// user"}</span>
+          <span className={styles.tkString}>{'"john@permit.io"'}</span>, <span className={styles.tkComment}>{"// user"}</span>
           {"\n"}
           {"  "}
-          <span className={styles.tkString}>"read"</span>,{"           "}
+          <span className={styles.tkString}>{'"read"'}</span>,{"           "}
           <span className={styles.tkComment}>{"// action"}</span>
           {"\n"}
           {"  "}
-          <span className={styles.tkString}>"document"</span>
+          <span className={styles.tkString}>{'"document"'}</span>
           {"        "}
           <span className={styles.tkComment}>{"// resource"}</span>
           {"\n"});

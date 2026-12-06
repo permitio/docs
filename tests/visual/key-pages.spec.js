@@ -44,7 +44,6 @@ async function waitForImages(page) {
     const height = document.documentElement.scrollHeight;
     for (let y = 0; y < height; y += step) {
       window.scrollTo(0, y);
-      // eslint-disable-next-line no-await-in-loop
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
     window.scrollTo(0, 0);

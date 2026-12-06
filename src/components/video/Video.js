@@ -12,7 +12,7 @@ const VideoPlayer = ({
     try {
       const parsedUrl = new URL(url);
       return parsedUrl.hostname.includes("youtube.com") || parsedUrl.hostname.includes("youtu.be");
-    } catch (e) {
+    } catch {
       return false;
     }
   };

@@ -1,4 +1,3 @@
-/* eslint-disable spellcheck/spell-checker */
 // Section sidebars. Each backs one navbar tab (docusaurus.config.js, type: docSidebar),
 // so the active tab follows the page's sidebar. Every listed doc belongs to exactly
 // one sidebar; scripts/sidebar-coverage.mjs enforces that at the gate. Doc IDs and
