@@ -36,7 +36,12 @@ Two background tasks keep the local copy complete:
 While a rebuild runs, Nexus PDP answers requests from the existing database. The authorization port stays open, and Nexus PDP refuses no requests. The health endpoint reports that the Nexus PDP is serving stale data.
 
 :::info Nexus PDP serves stale data instead of no data
-When the control plane is unreachable, Nexus PDP keeps answering from its local copy for as long as the outage lasts. A control-plane outage affects data freshness, not the availability of decisions.
+When the control plane is unreachable, a running Nexus PDP keeps answering from its local copy. In Nexus PDP 0.8.1 and later, it also stays ready unless you set `PDP_MAX_STALE_SECS`, and reports how old the copy is on each decision. The outage then affects data freshness, not the availability of decisions, with two exceptions:
+
+- A Nexus PDP that restarts during the outage exits at startup and does not serve until the control plane is back, unless you allow an [offline start](/concepts/pdp/nexus-pdp-offline-mode#offline-boot).
+- A Nexus PDP stops serving if the outage outlasts [the heal's ceiling](/concepts/pdp/nexus-pdp-offline-mode#heal-ceiling): by default, 7 days after the control plane last accepted the Nexus PDP.
+
+Nexus PDP 0.8.0 and earlier report not ready when they lose the control plane. See [Nexus PDP offline mode](/concepts/pdp/nexus-pdp-offline-mode).
 :::
 
 ## Consistency
@@ -109,8 +114,8 @@ Nexus PDP avoids per-request work that depends on other systems:
 - **Sync on separate tasks.** Change ingest runs on its own tasks, separate from request handling.
 - **The managed Cloud PDP's evaluation core.** Nexus PDP is built from the same authorization libraries as the managed Cloud PDP.
 
-:::info Measured Nexus PDP latency and capacity
-[Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks) report the measured check latency and the capacity of one instance for RBAC and ReBAC access patterns, how capacity grows with CPU and with more instances, and how to size a deployment from those figures. In the benchmarks, the instance was throttled at its CPU limit during the capacity runs, and going from 2 to 4 vCPU raised capacity by 1.56 to 1.95 times. Each instance answers from its own full copy of the data, so you add capacity with more CPU or more instances.
+:::note Measured Nexus PDP latency and capacity
+For measured server-side latency, per-pod capacity, and scale-out on RBAC and ReBAC checks, see [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks). On one 2 CPU pod, an RBAC check measured P99 5.59 ms at about 56 req/s, and the pod sustained 658 req/s. Going from 2 to 4 CPU raised capacity by 1.56 to 1.95 times. Each Nexus PDP instance answers from its own full copy of the data, so you add capacity with more CPU or more instances. To plan how many instances to run, see [Size a Nexus PDP deployment](/concepts/pdp/nexus-pdp-benchmarks#sizing).
 :::
 
 ## Resource footprint
@@ -120,20 +125,36 @@ Nexus PDP stores authorization data in a different place than the container PDP,
 | | Container PDP (`pdp-v2`) | Nexus PDP (`nexus-pdp`) |
 | --- | --- | --- |
 | Authorization data | In OPA's in-memory document | On disk, in an embedded database |
-| Memory as data grows | Grows with your data set | Grows with your data set, and peaks while it loads a snapshot |
+| Memory as data grows | Grows with your data set | Cache sized from the container's memory limit; at least 2304 MiB in 0.8.0 and later. Peaks while Nexus PDP loads a snapshot |
 | Processes | Rust API server, Python OPAL client (Horizon), and OPA | Rust binary, NATS leaf node, and OPA |
 | Python runtime | Required, for the Open Policy Administration Layer (OPAL) client | Not present |
 | Persistent storage | Not required | Required |
 
-On the container PDP, your authorization data is raw JSON in memory. The [OPA policy performance documentation](https://www.openpolicyagent.org/docs/policy-performance) states that raw JSON in OPA uses about 20 times the memory of the same data in a compact on-disk form. On Nexus PDP, the data set lives on disk in a compact form. Memory still grows with the data set, and peaks while Nexus PDP loads a snapshot: during a cold start, and during a [rebuild](#self-healing), when the old database keeps serving with its cache while the new one loads. In the [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks#key-results), memory in use while serving checks was about 0.15 to 0.2 GiB with a small data set, and peaked at about 2.2 to 3.1 GiB with about 20 million facts and a 10 GiB memory limit. The embedded database sizes its read cache from the memory limit, so with a smaller limit, memory in use and latency can differ. With about 20 million facts, memory peaked at about 5.3 to 6.7 GiB while an instance loaded its snapshot at startup, so a 4 GiB memory limit isn't enough for a data set of that size, and the data volume used up to about 7.4 GiB.
+On the container PDP, your authorization data is raw JSON in memory. The [OPA policy performance documentation](https://www.openpolicyagent.org/docs/policy-performance) states that raw JSON in OPA uses about 20 times the memory of the same data in a compact on-disk form. On Nexus PDP, the data set lives on disk in a compact form. The embedded database sizes its cache and write buffers from the container's memory limit, not from settings you choose. See [Nexus PDP storage engine settings](/concepts/pdp/nexus-pdp-configuration#storage-engine). Memory still grows with the data set, and peaks while Nexus PDP loads a snapshot: during a cold start, and during a [rebuild](#self-healing), when the old database keeps serving with its cache while the new one loads. In the [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks#memory), memory in use while serving checks was about 0.15 to 0.2 GiB with a small data set, and peaked at about 2.2 to 3.1 GiB with about 20 million facts and a 10 GiB memory limit. The embedded database sizes its read cache from the memory limit, so with a smaller limit, memory in use and latency can differ. With about 20 million facts, memory peaked at about 5.3 to 6.7 GiB while an instance loaded its snapshot at startup, so a 4 GiB memory limit isn't enough for a data set of that size.
 
 :::caution Never give Nexus PDP less than 2.5 GiB of memory
-Below 2304 MiB (2.25 GiB), the embedded database can stop applying changes for good under a sustained write load, such as applying the changes that arrived during a cold start, or a burst of changes. Nexus PDP then keeps answering from the data it already has, so later changes to your policy data don't take effect. Nexus PDP doesn't report this (last verified on `0.7.0-beta.26`): `/health` stays up and nothing is logged. With 2 CPUs or fewer and a memory limit below 2304 MiB, the whole process can stop answering instead, and a liveness probe on `/health` restarts it. To recover, restart the container and raise its memory limit. A load test of permission checks alone doesn't show the problem, because checks don't write.
+Below 2304 MiB (2.25 GiB), the embedded database can stop applying changes for good under a sustained write load, such as a large cold start or a backlog of changes. Nexus PDP then keeps answering from the data it already has, but later changes to your policy data don't take effect.
 
-2304 MiB is the point below which writes can stall, not a size to run at. Memory limits in decimal units count as written: `2400M` (2.4 billion bytes) is below it.
+In Nexus PDP 0.8.0 and later, Nexus PDP refuses to start with less than 2,415,919,104 bytes (2304 MiB) of memory. It measures the container's memory limit, or the host's memory when the container has none. It exits with code `78` before it contacts the control plane or opens a port, and logs one ERROR line that starts with `edge-pdp refuses to start` and names the memory it found, the cache and write-buffer sizes the embedded database would use, and the minimum. There is no setting to override it. Raise the memory limit and start the container again: a restart with the same limit exits the same way.
 
-Give the Nexus PDP container a memory limit of 4 GiB to start, and more for a large data set. The embedded database sizes its cache and write buffers from the container's memory limit; without a limit, it sizes them from the node's memory. See [Nexus PDP storage engine settings](/concepts/pdp/nexus-pdp-configuration#storage-engine). Before you choose a size, load test against your own data set, and include a cold start, a rebuild, and a sustained burst of updates in the test.
+2304 MiB is the point below which writes can stall, not a size to run at. Memory limits in decimal units count as written: `2400M` (2.4 billion bytes) is below the minimum, and `2500M` is above it. Give the Nexus PDP container a memory limit of 4 GiB to start, and more for a large data set: during a [rebuild](#self-healing), Nexus PDP briefly holds two databases' caches. Before you choose a size, load test against your own data set, including a cold start and a sustained burst of updates. A load test of permission checks alone doesn't write, so it doesn't show the problem.
+
+Older builds, such as `0.7.0-beta.26`, start below 2304 MiB and don't report a stall.
 :::
+
+### Watching for a stalled database \{#stalled-database}
+
+In Nexus PDP 0.8.0 and later, if the embedded database stops applying changes, Nexus PDP keeps answering from the data it already has, and reports it. Every 30 seconds, Nexus PDP writes one row to a namespace of its own, separate from your data. After three of these writes in a row don't finish within 10 seconds:
+
+- `GET /health` shows the `ingest` component as `down`. `ingest` never affects readiness, so Nexus PDP stays in rotation and keeps answering, with data that no longer changes.
+- `GET /health/detail`, with your API key, shows `stalled: true`, `stalled_since` (UTC, RFC 3339), and `stalled_seconds` under `ingest`.
+- Nexus PDP logs `embedded database writes are stalled` at ERROR. If you export OpenTelemetry metrics (`OTEL_EXPORTER_OTLP_ENDPOINT`), `edge_pdp.embedded_db.write_stalls` counts each stall.
+
+The first write that succeeds again sets `ingest` back to `up`, and Nexus PDP logs a WARN.
+
+If Nexus PDP logs `the async runtime has stopped running tasks` at ERROR, it is not answering at all, and an HTTP liveness probe on `GET /health` times out and restarts the container.
+
+Restart the container to recover, and raise its memory limit if a stall happens again.
 
 ### Disk
 
@@ -142,6 +163,8 @@ Two Nexus PDP paths must be on persistent storage: the embedded database (`EDGE_
 - **During a cold start**, the volume holds the downloaded snapshot, an unpacked copy of its files, and the database built from them, all at once: about three times the snapshot. If a cold start is killed before it finishes, for example by the memory limit or a short startup probe, its copies can stay on the volume, and each new attempt writes new ones. If restarts fill the volume, fix the cause, then empty the volume so the next start runs a clean cold start.
 - **During a [rebuild](#self-healing)**, the old database also stays on the volume until Nexus PDP swaps in the new copy: about four times the snapshot. Give the volume at least four times the snapshot size.
 - **The event store** keeps the changes Nexus PDP receives, with no age or size limit. It grows with your update volume over time, not with the data set, so monitor free space on the volume.
+
+The event store keeps a durable local copy of the changes Nexus PDP receives. In Nexus PDP 0.8.0 and later, Nexus PDP removes changes from it that it has applied, that the database it serves already covers, and that are at least an hour old (`EDGE_WAL_RETENTION_MIN_AGE_SECS`). It checks every 5 minutes (`EDGE_WAL_RETENTION_INTERVAL_SECS`), and always keeps the newest change. It never removes a change it hasn't applied, and removes nothing while it can't confirm that the database covers the changes. The event store can still grow, for example behind a change that stays unapplied, so monitor free space on the volume. A database built by an older build can keep every change until Nexus PDP next runs a cold start. Older builds keep every change, with no age or size limit.
 
 ## Next steps \{#related-documentation}
 
