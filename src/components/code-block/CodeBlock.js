@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from "react";
-import PropTypes from "prop-types";
 import ThemeCodeBlock from "@theme/CodeBlock";
 import Tabs from "@theme/Tabs";
 import TabItem from "@theme/TabItem";
@@ -42,6 +41,12 @@ function CodeTabItem({ file }) {
   );
 }
 
+/**
+ * Renders one tab per example file in a folder under src/sdks.
+ *
+ * @param {object} props
+ * @param {string} props.folderPath Folder under src/sdks, for example "/bulk-check".
+ */
 function CodeBlock({ folderPath }) {
   const languageNames = {
     js: "Node.js",
@@ -106,9 +111,5 @@ function CodeBlock({ folderPath }) {
     </Tabs>
   );
 }
-
-CodeBlock.propTypes = {
-  folderPath: PropTypes.string.isRequired,
-};
 
 export default CodeBlock;

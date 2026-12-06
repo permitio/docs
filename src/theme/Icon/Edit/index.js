@@ -2,14 +2,14 @@ import React from "react";
 import clsx from "clsx";
 import styles from "./styles.module.css";
 
-export default function IconEdit({ className, ...restProps }, props) {
+export default function IconEdit({ className, ...restProps }) {
 	return (
 		<svg
 			width="14"
 			height="14"
 			viewBox="0 0 14 14"
 			fill="none"
-			className={clsx(props.className, "icon-edit", styles.iconEdit)}
+			className={clsx(className, "icon-edit", styles.iconEdit)}
 			aria-hidden="true"
 			{...restProps}
 		>
