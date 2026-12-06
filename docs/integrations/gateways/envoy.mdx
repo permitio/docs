@@ -1,36 +1,33 @@
 ---
-sidebar_position: 4
-title: Envoy Proxy x Permit
+sidebar_position: 5
+title: Authorize Envoy requests with Permit
+sidebar_label: Envoy Proxy x Permit
+description: "Run the OPA Envoy plugin in the Permit PDP, add a GitOps entrypoint policy that maps each request to a Permit check, and point Envoy's ext_authz filter at the PDP's gRPC listener."
 ---
 
-## Overview
+Authorize requests that pass through Envoy with a Permit.io policy, using Envoy's External Authorization (`ext_authz`) HTTP filter. This page is for developers and operators who run Envoy in front of their services. Envoy sends each request over gRPC to a policy decision point (PDP) in your network. A custom Open Policy Agent (OPA) Rego rule that you add with GitOps maps the request to a Permit check, and the PDP returns allow or deny.
 
-This guide explains how to integrate Envoy's External Authorization (ext_authz) filter with a Permit.io PDP using **GitOps-managed custom Rego policies**.
-With this setup, Envoy acts as a gateway that filters application requests by calling the PDP, which evaluates your Permit policies and returns an allow/deny decision.
-
-URL Mapping (`POST /allowed_url` on the PDP HTTP API) is a separate path. It is not used by the Envoy ext_authz gRPC integration described here — the entrypoint policy must map the request to a Permit resource and action itself.
-
----
+URL mapping (`POST /allowed_url` on the PDP HTTP API) doesn't apply to this integration. The Envoy ext_authz gRPC call doesn't go through `/allowed_url`, so the entrypoint policy maps the request to a Permit resource and action itself.
 
 ## Prerequisites
 
 - **Envoy** deployed with the [External Authorization filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_authz_filter) available
 - **Permit.io account** and project, with an **Edge PDP** (the container PDP, `permitio/pdp-v2`) version **0.9.10 or later** running in your network. The Cloud PDP doesn't run custom Rego, and Nexus PDP doesn't run custom Rego or read `PDP_OPA_PLUGINS`, so neither can serve Envoy ext_authz requests. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities#supported-policy-models) and [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
-- **GitOps flow** configured for your Permit environment (see below)
-- Basic familiarity with Envoy configuration and OPA/Rego
+- **GitOps** configured for your Permit project (see [1. Configure GitOps for custom policies](#1-configure-gitops-for-custom-policies))
+- Basic familiarity with Envoy configuration and OPA Rego
 
 ---
 
-## 1. Configure GitOps for Custom Policies
+## 1. Configure GitOps for custom policies
 
 Use Permit GitOps to manage your PDP policies (including the Envoy entrypoint) in a Git repository.
 
-1. **Configure GitOps** for your environment (choose one of the following):
-   - **Using the CLI**: follow the CLI GitOps guide: [Custom Rego (OPA) and GitOps CLI](/how-to/permit-cli/permit-cli-gitops).
-   - **Using the manual flow**: follow the GitOps integration guide: [Git and Permit](/integrations/gitops/github).
+1. **Configure GitOps** for your project (choose one of the following):
+   - **Using the CLI**: see [GitOps commands in the Permit CLI](/how-to/permit-cli/permit-cli-gitops).
+   - **Using the Permit API**: see [Connect a GitHub repository to Permit](/integrations/gitops/github).
 2. **Clone the GitOps repository** locally and check out the branch for the environment you want Envoy to protect.
 
-Once GitOps is configured, any changes you push to the repository will be synced to the PDP.
+After GitOps is configured, Permit syncs the changes you push to the environment branch to the PDP.
 
 ---
 
@@ -44,8 +41,8 @@ In your GitOps repository:
    custom/envoy_entrypoint.rego
    ```
 
-2. Define an entrypoint rule that Envoy's ext_authz integration will call.
-   The PDP OPA plugin will evaluate the data document at the path you configure (see the `PDP_OPA_PLUGINS` section below).
+2. Define an entrypoint rule for Envoy's ext_authz requests.
+   The OPA Envoy plugin in the PDP evaluates the rule at the path you configure in [3. Configure the PDP OPA plugins](#3-configure-the-pdp-opa-plugins).
 
    Put the policy in the `permit.custom` namespace used by other custom GitOps files, and derive a Permit resource **key** from the path (Permit resource keys cannot contain `/`):
 
@@ -94,7 +91,7 @@ In your GitOps repository:
    If you keep identity headers, remove client-sent copies with a `header_mutation` filter at the start of `http_filters`, and set the headers from verified claims (for example with the `claim_to_headers` option of `jwt_authn`) before `ext_authz` runs. The route-level `request_headers_to_remove` setting doesn't help, because the router applies it after `ext_authz` runs.
    :::
 
-   This boolean entrypoint is enough for Envoy to allow or deny the request. The Audit Log **Decision** column is filled from the boolean result. To also fill **user**, **action**, **resource**, and **tenant**, return an object that includes `permitio_metadata` — see [Ingest Envoy decisions into Permit Audit Logs](#5-ingest-envoy-decisions-into-permit-audit-logs).
+   This boolean entrypoint is enough for Envoy to allow or deny the request. The Audit Log **Decision** column is filled from the boolean result. To also fill **user**, **action**, **resource**, and **tenant**, return an object that includes `permitio_metadata`, as [5. Ingest Envoy decisions into Permit Audit Logs](#5-ingest-envoy-decisions-into-permit-audit-logs) describes.
 
    The action is the HTTP method (`GET`, `POST`, and so on), so the resource in Permit needs actions with those keys. A resource whose actions are keyed `read` and `write` denies every request. See [Model endpoints as resources and actions](/integrations/gateways/overview#endpoint-policy-modeling).
 
@@ -116,7 +113,7 @@ The PDP **must** be started with an `envoy_ext_authz_grpc` plugin that exposes t
 
 - **`permit_graph`** is required for Permit to function correctly. The value of `PDP_OPA_PLUGINS` replaces the image default, `{"permit_graph":{}}`, so keep `permit_graph` in it.
 - **`envoy_ext_authz_grpc`** enables the Envoy gRPC external authorization endpoint.
-- **`addr`** is the address/port on which the gRPC server will listen (e.g. `:9191`).
+- **`addr`** is the address and port the gRPC server listens on, for example `:9191`.
 - **`path`** is the OPA data path of the Envoy entrypoint **rule**: the package path followed by the rule name. For `package permit.custom.envoy` and the rule `envoy`, the path is `permit/custom/envoy/envoy` (`data.permit.custom.envoy.envoy`). A path that names only the package returns an object without an `allowed` field, so the plugin returns an error for every request and Envoy denies it.
 
 For other `envoy_ext_authz_grpc` settings, such as `dry-run` and `skip-request-body-parse`, see [OPA Envoy plugin configuration](https://www.openpolicyagent.org/docs/envoy#configuration). `PDP_OPA_PLUGINS` accepts only strings, numbers, and booleans as setting values. The plugin has no timeout setting: set the request timeout on the Envoy `ext_authz` filter (`grpc_service.timeout`), as in [4. Configure Envoy to call the PDP](#4-configure-envoy-to-call-the-pdp).
@@ -168,9 +165,9 @@ The `envoy_ext_authz_grpc` listener doesn't check the PDP API key and doesn't us
 
 ## 4. Configure Envoy to call the PDP
 
-In your Envoy configuration, add the **HTTP ext_authz filter** and point it to the PDP gRPC endpoint configured above.
+In your Envoy configuration, add the **HTTP ext_authz filter** and point it at the PDP gRPC listener from [3. Configure the PDP OPA plugins](#3-configure-the-pdp-opa-plugins).
 
-A minimal example (simplified) might look like this:
+The following sample shows the HTTP filters of the HTTP connection manager and the PDP cluster. Add them to your existing listener and cluster configuration:
 
 ```yaml
 http_filters:
@@ -284,6 +281,27 @@ If the query input already has a standard `permit.check` field (for example `inp
 Keep the OPA path under the `permit/` prefix (for example `permit/custom/envoy/envoy`). Decision logs whose query path does not start with `permit/` are not ingested into the Audit Log.
 :::
 
-After traffic hits Envoy, open the [Audit Log](https://app.permit.io/audit-log) and use the **All** query type. Envoy evaluations are not `permit.check` queries, so they will not appear if you filter to Check only. Missing columns in the table mean that field was not present on `permitio_metadata`.
+After traffic hits Envoy, open the [Audit Log](https://app.permit.io/audit-log) and use the **All** query type. Envoy evaluations are not `permit.check` queries, so they don't appear if you filter to Check only. Missing columns in the table mean that field was not present on `permitio_metadata`.
 
-For how to read and filter logs, see [Audit Types & Filtering](/how-to/use-audit-logs/types-and-filtering).
+For how to read and filter logs, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
+
+## Verify the integration
+
+1. Send a request through Envoy as a user who has a role that allows `GET` on the `documents` resource. With the example policy, Envoy reads the user and tenant from headers:
+
+   ```bash
+   curl -i -H "x-user-id: john@permit.io" -H "x-tenant-id: default" http://<ENVOY_HOST>:<ENVOY_PORT>/documents
+   ```
+
+   Replace `<ENVOY_HOST>` and `<ENVOY_PORT>` with the address of your Envoy listener. Envoy forwards the request to your service and returns the service's response.
+2. Send the same request with the `x-user-id` of a user who doesn't have that permission. Envoy returns HTTP `403` and doesn't forward the request.
+3. Open the [Audit Log](https://app.permit.io/audit-log) and select the **All** query type. The two requests appear as one allowed and one denied decision.
+
+If every request returns `403`, check that the plugin `path` names the entrypoint rule and not its package, that the PDP container has `PDP_OPA_PLUGINS` set, and that the resource and action keys in Permit match the first path segment and the HTTP method.
+
+## Next steps
+
+- [Enforce permissions at an API gateway or proxy](/integrations/gateways/overview)
+- [Write custom policies with GitOps](/integrations/gitops/custom_policy)
+- [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)
