@@ -779,6 +779,7 @@ const sidebars = {
           label: "Proxies & API Gateways",
           items: [
             "integrations/gateways/aws-api-gateway",
+            "integrations/gateways/envoy",
             "integrations/gateways/kong",
             "integrations/gateways/mulesoft",
             "integrations/gateways/nginx",
