@@ -1,0 +1,93 @@
+---
+title: Permit Nexus PDP
+sidebar_label: Overview
+description: "Learn what Permit Nexus PDP is, how it differs from the container PDP, and when to run it in your network."
+sidebar_position: 1
+---
+
+import ProductOverviewLink from "@site/src/components/ProductOverviewLink";
+
+<ProductOverviewLink href="https://www.permit.io/nexus-pdp" label="Nexus PDP" />
+
+Permit Nexus PDP is a self-hosted policy decision point (PDP) that keeps your environment's policy and authorization data in an embedded on-disk database. This page is for architects and platform engineers who decide whether to run Nexus PDP instead of, or next to, the container PDP.
+
+Nexus PDP ships as the `permitio/nexus-pdp` container image. You run one Nexus PDP container per Permit environment in your own network. Nexus PDP answers each authorization query from its local copy of the data, so no hop in the decision path leaves the container.
+
+:::note Availability and relationship to the container PDP
+Nexus PDP is an additional deployment option. It does not replace the container PDP (`permitio/pdp-v2`), which remains supported and is the PDP to use for the capabilities listed as unsupported in [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
+
+Nexus PDP is generally available.
+:::
+
+## Image name and tags \{#image-name-and-tags}
+
+Nexus PDP releases up to 0.6.1 were published as `permitio/pdp-v3`. That repository receives no new tags; later builds are published only as `permitio/nexus-pdp`. To upgrade from `permitio/pdp-v3`, switch to `permitio/nexus-pdp` and pick a tag from it. Don't reuse a `pdp-v3` tag name: some tag names exist in both repositories and point to different images.
+
+`permitio/nexus-pdp` has no `latest` tag, and its tags can move: `0-beta` moves to each new beta or release build, and a numbered beta tag name can be published again for a later build. Pin by digest. Pick a tag such as `0.7.0-beta.12` and read its digest with `docker buildx imagetools inspect --format '{{.Manifest.Digest}}' permitio/nexus-pdp:0.7.0-beta.12`. The command prints `sha256:` followed by the digest of the multi-platform image, which runs on both `amd64` and `arm64`. Deploy `permitio/nexus-pdp@sha256:<digest>`, where `<digest>` is the part after `sha256:`.
+
+## Terms used on this page
+
+| Term | Meaning |
+| --- | --- |
+| **Container PDP** | The Edge PDP image `permitio/pdp-v2`. It runs an API server, the Open Policy Administration Layer (OPAL) client, and Open Policy Agent (OPA) in one container. See [Run an Edge PDP with Docker](/concepts/pdp/overview#run-an-edge-pdp-with-docker). |
+| **Control plane** | The Permit cloud service that stores your policies and data and sends updates to your PDPs. |
+| **Change stream** | The ordered, durable stream of data changes that the control plane sends to each Nexus PDP. |
+
+## Limits of the container PDP that Nexus PDP removes \{#why-a-new-runtime}
+
+The container PDP stores your authorization data inside OPA as a single in-memory JSON document. That storage model limits the container PDP in three ways.
+
+### Relationship queries run against a JSON document \{#it-is-not-a-graph-store}
+
+A JSON document has no indexes and no edges between records. The container PDP cannot optimize graph traversal for relationship-based access control (ReBAC) and derived roles. Those policies ask whether a user reaches a resource through a chain of roles and relationships.
+
+Nexus PDP stores relationship data in an embedded database built for graph traversal. OPA queries that database over the container's loopback interface while OPA evaluates the policy.
+
+### Container PDP memory grows with your data set \{#it-is-expensive-in-memory}
+
+The container PDP holds all authorization data in memory, so a large environment needs a large container PDP. The [OPA policy performance documentation](https://www.openpolicyagent.org/docs/policy-performance) states that raw JSON loaded into OPA uses about 20 times the memory of the same data in a compact serialized form.
+
+Nexus PDP stores the compact form on disk and keeps a cache in memory, sized from the container's memory limit. See [Nexus PDP resource footprint](/concepts/pdp/nexus-pdp-how-it-works#resource-footprint).
+
+### Container PDP updates need a second request \{#updates-cost-a-round-trip}
+
+The container PDP receives a notification that data changed, then fetches the changed data from the Permit API. After a disconnection, the container PDP fetches the data again, because the control plane does not track which updates each container PDP has applied.
+
+Nexus PDP receives each update with the changed data inside the message. The control plane keeps each Nexus PDP's unacknowledged changes until that Nexus PDP confirms that it applied them.
+
+## What Nexus PDP provides \{#what-it-gives-you}
+
+- **Decisions inside the container.** Every hop in a decision runs over loopback or reads local disk. No authorization query depends on reaching Permit.
+- **Memory sized from your limit.** The data set lives on disk, and the embedded database sizes its cache from the container's memory limit, and needs a limit of at least 2.5 GiB.
+- **Sync that resumes after a disconnection.** The control plane keeps changes for each Nexus PDP until that PDP acknowledges them, so a reconnecting Nexus PDP does not fetch its data set again.
+- **Decisions during control-plane outages.** When the control plane is unreachable, Nexus PDP keeps answering from its local copy and reports how stale that copy is on its health endpoint. In Nexus PDP 0.8.1 and later, it also stays ready by default and reports the staleness on each decision. See [Nexus PDP offline mode](/concepts/pdp/nexus-pdp-offline-mode).
+
+To see the processes inside the container, read [Nexus PDP architecture](/concepts/pdp/nexus-pdp-architecture). To see how Nexus PDP keeps its local copy current, read [How Nexus PDP syncs data](/concepts/pdp/nexus-pdp-how-it-works).
+
+## Choose between the container PDP and Nexus PDP \{#choosing-between-the-two}
+
+| Choose the **container PDP** when you need | Choose **Nexus PDP** when you need |
+| --- | --- |
+| Attribute-based access control (ABAC): condition sets, user sets, or resource sets | Large data sets without a matching memory footprint |
+| Policy as code or custom Rego bundles | Relationship queries served from a graph-capable store |
+| Read-your-own-writes with local facts | Decisions that never depend on reaching the Permit API |
+| URL-based enforcement or the Kong integration | Sync that resumes after long disconnections without fetching data again |
+| Custom data sources | A PDP without the Python runtime and the OPAL client |
+| A Prometheus `/metrics` endpoint, or a deployment without persistent storage | Observability through structured logs and detailed health endpoints |
+
+Both PDP types connect to the same Permit environment and enforce the role-based access control (RBAC) and ReBAC policies you author in Permit. You can run both side by side while you evaluate Nexus PDP.
+
+The set of capabilities Nexus PDP supports changes between releases. Check [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity) for the current list.
+
+## Next steps \{#related-documentation}
+
+- [Nexus PDP architecture](/concepts/pdp/nexus-pdp-architecture): the processes and ports inside the container, and the path of one request
+- [How Nexus PDP syncs data](/concepts/pdp/nexus-pdp-how-it-works): sync, consistency, cold start, and sizing
+- [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity): supported endpoints and capabilities compared with the container PDP
+- [Deploy Nexus PDP](/concepts/pdp/nexus-pdp-deployment): storage, probes, logs, and the security model
+- [Nexus PDP offline mode](/concepts/pdp/nexus-pdp-offline-mode): stale serving, starting without the control plane, the in-place reconnect, and the online heal, in 0.8.1 and later
+- [Nexus PDP configuration reference](/concepts/pdp/nexus-pdp-configuration): environment variables
+- [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks): measured latency, per-pod capacity, scale-out, and memory
+- [PDP overview](/concepts/pdp/overview): the Cloud PDP, Edge PDP, and Nexus PDP deployment types
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities): the managed Cloud PDP's capabilities, which Nexus PDP matches
+- [Monitor PDPs](/how-to/monitoring-pdps): PDP fleet visibility in the Permit dashboard

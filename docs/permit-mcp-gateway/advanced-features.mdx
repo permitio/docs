@@ -1,144 +1,286 @@
 ---
-title: Advanced Features
-sidebar_label: Advanced Features
-description: Explore Permit MCP Gateway's enterprise capabilities — human-in-the-loop approvals, time-limited consent, agent verification, and additional security controls.
+title: Check agent identity and intent
+sidebar_label: Agent Identity and Intent
+description: Turn on the three Agent Identity layers of Permit MCP Gateway (semantic identity, agent intent, and the Guardian), write the server intents the Guardian grades calls against, and see what agents see when a check stops a call.
 sidebar_position: 9
 ---
 
-# Advanced Features
+This page is for admins and security leads of Permit MCP Gateway who want the gateway to check what an agent is doing, not only who approved it. An OAuth client ID identifies the MCP client software, such as Cursor, and the consent grant records which person approved it. The **Agent Identity** settings add three checks on every tool call: whether the agent is still the same agent, whether its task fits the task the person set, and whether the call fits the MCP server's purpose.
 
-Permit MCP Gateway's Enterprise plan includes additional security controls for organizations that need to go beyond standard authentication and trust levels.
-
-:::note Enterprise Plan
-The features on this page are available on **Enterprise** plans. Some features described below may be in early access or under active development. [Schedule a demo](https://calendly.com/permit-io/demo) to discuss availability, maturity, and fit for your use case.
+:::note Enterprise plan
+The features on this page are for **Enterprise** plans, and availability differs by feature. See the [feature availability table](#feature-maturity-summary), and [schedule a demo](https://www.permit.io/demo) to confirm availability for your deployment.
 :::
 
-## Agent Interrogation
+## How Agent Identity checks a call \{#agent-interrogation}
 
-Traditional identity systems were built for humans and static services. Agents are different — they are non-deterministic, their prompts and toolchains can change between sessions, and a single MCP client connection may multiplex multiple contexts. Standard OAuth client IDs identify *the tool*, not *the agent's actual identity and intent*.
+Agent Identity is a section of **Settings** in the admin dashboard ([app.agent.security](https://app.agent.security)), set per host. It has three layers, which check every agent call in order. A call reaches the MCP server only after all three let it through.
 
-Agent Interrogation is an agentic-native identity mechanism built into the gateway. Before any tools are unlocked, the gateway directly engages the connecting agent through the MCP protocol itself — requiring it to identify itself and its purpose. This produces a **persistent, composite agent identity** that goes beyond client credentials to capture *who the agent is, who it acts for, and what it intends to do*.
+| Layer | Question it answers | What it does when the check fails | Depends on |
+| --- | --- | --- | --- |
+| **1. Semantic identity** | Is this the same agent? | Blocks the agent's MCP session when the agent's 12 registration words drift, which can mean a prompt injection. | Nothing. Turn it on with **Require Agent Identity**. |
+| **2. Agent intent** | Does the agent mean to do what the person asked? | Compares the agent's task sentence with the task the person set at consent, and records a mismatch. | Layer 1 |
+| **3. Guardian** | Does this call fit the task? | Refuses the call, or holds it in **Approvals** for a human. | Layer 1 |
 
-### How It Works
+![Agent Identity section of Settings with the three layers, before they are turned on](/img/agent-security/platform/settings-agent-identity-off.png)
 
-When an agent connects to the gateway, it initially sees only a single tool: `identify_self`. All other tools are gated behind this step. The agent must complete an interrogation exchange before the full tool catalog is unlocked. This approach is agentic-native — it uses the same MCP protocol the agent already speaks, requiring no additional SDKs, side channels, or client modifications.
+The three layers sit inside the gateway's full check order. For each tool call, resource read, and prompt fetch, the gateway runs these gates and stops at the first one that refuses:
 
-The interrogation produces a **composite agent identity** that binds three dimensions:
+1. **Identity:** on a host with **Require Agent Identity** on, the agent has a current registration.
+2. **Permit checks:** Permit.io's policy decision point (PDP) allows the call for the agent, and for the person the agent acts for. See [Audit logs](/permit-mcp-gateway/audit-logs) for the agent check and the person check.
+3. **Trust ceiling:** the tool's trust level isn't above the trust level the person approved the agent at.
+4. **Approval rules:** the server's [human-in-the-loop](/permit-mcp-gateway/human-in-the-loop) rules, and the person's "Ask me before this agent changes or deletes anything" switch.
+5. **Guardian:** the LLM judge grades the call against the server's intent. See [What the Guardian grades against](#what-the-guardian-grades-against).
+6. **One human approval**, when the approval rules, the person's switch, or a Guardian doubt asks for it.
 
-- **The delegating human** — the authenticated user accountable for the agent's actions
-- **The workflow context** — the operational frame in which the agent acts (e.g., "code review assistant for the platform team" vs. "personal research assistant")
-- **The agent fingerprint** — a stable, probabilistic identity signature derived from the agent's own responses, representing its behavioral characteristics and intent
+## Turn on Agent Identity
 
-This composite identity becomes the subject used for all subsequent policy evaluation, audit logging, and drift detection.
+Prerequisites:
 
-### Value for Policy Enforcement
+- An admin account on [app.agent.security](https://app.agent.security) and a host. See [Host setup](/permit-mcp-gateway/host-setup).
+- At least one MCP server imported on the host.
 
-Agent Interrogation gives the policy engine a richer identity to reason about than a bare client ID:
+Steps:
 
-- **Hard-gate tool access** — no tools are accessible until the agent has identified itself. This ensures that every tool call in the system is tied to a verified agent identity.
-- **Per-workflow policy** — because the interrogation captures the agent's operational context, admins can define different trust levels and tool access for the same MCP client operating in different workflows.
-- **Drift-triggered policy reactions** — if an agent's fingerprint deviates meaningfully from its established baseline (indicating a changed system prompt, model swap, or prompt injection), the gateway can automatically respond: downgrade trust, require re-consent, block execution, or route to human approval. These reactions are policy-driven and configurable per workflow.
-- **Step-up consent on intent mismatch** — when an agent declares destructive or sensitive capabilities during interrogation, policy can require additional human approval before granting access.
+1. In the sidebar, open **Settings** and scroll to **Agent Identity**.
+2. Under **Semantic identity**, turn on **Require Agent Identity**.
+3. Copy the snippet from the **Agent Identity Verification** box into each agent's instruction file. See [Add the identity snippet to your agents](#add-the-identity-snippet-to-your-agents).
+4. Write an intent for each MCP server. See [Write a server intent](#write-a-server-intent).
+5. Under **Guardian**, turn on **Enable Guardian Agent (LLM Intent Evaluator)**.
+6. Under **If the Guardian is unsure**, pick **Deny the call** or **Ask a human**, then pick **Where the Guardian's reason shows**, and click **Save**.
 
-### Value for Auditing and Governance
+**Verify:** connect an agent and ask it to call a tool. On the agent's **Audit Logs** tab (**Agents** > the agent), a **Session Registered** row shows that the agent registered, and a **Guardian verdict** row shows the Guardian's scores for the call.
 
-Every agent session begins with a declarative record of who the agent is and what it intends to do:
+## Layer 1: Semantic identity \{#agent-verification}
 
-- **Persistent identity across sessions** — the fingerprint provides continuity. Security teams can track a specific agent's behavior over time, even across client restarts and re-connections.
-- **Declared intent vs. observed behavior** — during interrogation, the agent declares what tools it expects to call and what data it expects to access. This declared intent is logged and can be compared against actual tool call patterns during the session, surfacing unexpected deviations for review.
-- **Full identity chain in audit logs** — every tool call is attributed to the composite identity: the human who delegated, the workflow context, the verified agent fingerprint, and the session. This gives compliance and security teams the full chain of accountability.
-- **Drift history** — fingerprint changes over time are tracked, giving admins visibility into when and how agent behavior shifts.
+With **Require Agent Identity** on, agents must identify themselves before they use tools. The gateway adds one tool, `gateway_register_session`, to the tool list of every MCP server on the host, and tells the agent at connect time to call it first.
 
-### Value for Prompt Injection Protection
+![Semantic identity layer with Require Agent Identity on, the identity snippet, Identity Token TTL, and Drift Thresholds](/img/agent-security/platform/settings-semantic-identity.png)
 
-Agent Interrogation provides a detection layer against prompt injection and agent manipulation:
+### What the agent sends
 
-- **Baseline fingerprinting** — a legitimate agent produces a consistent identity signature across sessions. If a prompt injection alters the agent's system prompt or behavioral context, the resulting fingerprint will diverge from the established baseline, triggering a drift alert.
-- **Multi-dimensional drift detection** — the fingerprint captures multiple independent dimensions (agent intent, delegator context, operational environment). An attack that manipulates one dimension — for example, injecting instructions to impersonate a different workflow — is likely to cause measurable drift even if other dimensions remain stable.
-- **Session isolation** — by binding identity to the specific agent context rather than just the client connection, interrogation reduces the risk of session confusion in multiplexed MCP client connections, where a compromised context could otherwise access permissions granted to a different context on the same connection.
+`gateway_register_session` takes 13 required parameters:
 
-Agent Interrogation does not fully prevent prompt injection — that remains a defense-in-depth challenge across the agent stack. It provides an additional detection and enforcement layer at the gateway boundary that is particularly valuable because it operates on the agent's own self-reported identity, making it sensitive to the kinds of behavioral shifts that prompt injections cause.
+- `word_1` through `word_12`: one distinct, common English word each, about the task the agent is working on. At least 4 of the 12 words must be words the gateway recognizes. The gateway skips unknown words and names them in its reply.
+- `task`: one sentence about the agent's current task, on one line, at most 200 characters, with no backticks.
 
-:::note Maturity
-Agent Interrogation is under active development as an Enterprise capability. The interrogation protocol, fingerprinting methodology, and drift detection thresholds are being refined. [Contact us](mailto:support@permit.io) for current status, early access, and roadmap details.
-:::
+The gateway turns the 12 words into a semantic fingerprint (a vector built from word embeddings). It compares each new registration with the agent's previous registration and with its first one. A large change in the words can mean that a prompt injection changed what the agent is doing. The `task` sentence is used by [layer 2](#intent-based-access-control). Drift is scored on the 12 words alone.
 
----
+### Identity Token TTL
 
-## Human-in-the-Loop Approvals (HITL)
+A registration stays valid for the **Identity Token TTL**, 60 seconds by default. Leave the field empty to use the default. The gateway doesn't extend the registration when the agent calls tools, so an agent registers again when its registration expires. Each registration is compared with the earlier ones.
 
-Require human approval for high-risk agent actions. When an agent requests a sensitive operation — such as deleting records, modifying production data, or accessing restricted resources — the gateway pauses execution and routes an approval request to a designated reviewer. Routine operations continue without interruption.
+When a call arrives after the registration expired, the gateway answers with:
 
-HITL includes per-tool, per-server, and per-trust-level approval policies, a real-time approval queue with batch actions, approval history, trusted agent bypass for automation, and email/Slack notifications.
+```text
+Session not registered or expired. Call `gateway_register_session` to re-establish your session baseline before retrying `read_wiki_contents`.
+```
 
-See the dedicated **[Human-in-the-Loop Approvals](/permit-mcp-gateway/human-in-the-loop)** guide for full documentation.
+A call that waits for a [human approval](/permit-mcp-gateway/human-in-the-loop) usually waits longer than the TTL. The approved call still runs, and the agent registers again before its next call.
 
-## Time-Limited Consent
+### Drift thresholds
 
-Set custom consent windows that automatically expire. For example, grant a contractor's agent two-week access — when the window closes, access is revoked automatically. If the engagement extends, the user re-consents through the standard flow.
+**Drift Thresholds** set how much an agent's 12 words may change between registrations before the gateway reacts. They apply to MCP and HTTP proxy agents on the host. Leave a value empty to use the default, or click **Use defaults**.
 
-:::info
-All plans include built-in session expiry (90-day hard / 30-day inactivity). Enterprise adds fully configurable consent windows for fine-grained control over access duration.
-:::
-
-## Agent Verification
-
-Verify that connecting agents match expected behavioral and identity characteristics. Agent verification builds a profile when an agent connects, which can be used to detect unexpected changes in agent identity or behavior over time.
-
-[Agent Interrogation](#agent-interrogation) provides the underlying mechanism for agent verification — the fingerprint generated during interrogation serves as the persistent identity baseline against which subsequent connections are compared.
-
-:::note Maturity
-Agent verification capabilities (including behavioral profiling and drift detection) are under active development. Specific detection capabilities and accuracy characteristics may vary. [Contact us](mailto:support@permit.io) for current status and roadmap details.
-:::
-
-## Session Monitoring
-
-Gain visibility into what agents do during a session, not just at the gateway boundary. Session monitoring tracks tool call patterns within a session, providing additional context for security review and incident investigation.
-
-When combined with [Agent Interrogation](#agent-interrogation), session monitoring can compare an agent's declared intent (captured during interrogation) against its actual tool call behavior, surfacing deviations for review.
-
-:::note Maturity
-Session monitoring capabilities (including anomaly detection and behavioral analysis) are under active development. [Contact us](mailto:support@permit.io) for current status and availability.
-:::
-
-## Permission Receipts
-
-Get auditable records of every permission grant — who approved it, which agent, which MCP server, which tools, the trust level, and when it expires. Receipts provide an audit trail for compliance and governance, and can be exported for external review.
-
-## Intent-Based Access Control
-
-Define what each agent is allowed to do by declaring its intended purpose up front. The gateway can evaluate the agent's declared intent against policy before execution begins — enabling access checks that consider the overall workflow, not just individual tool calls.
-
-[Agent Interrogation](#agent-interrogation) is the mechanism through which intent is captured — during the interrogation exchange, the agent declares its purpose and expected tool usage, which policy can then use for access decisions.
-
-:::note Maturity
-Intent-based access control is an emerging capability. [Contact us](mailto:support@permit.io) for current status and roadmap.
-:::
-
----
-
-## Feature Maturity Summary
-
-| Feature | Status | Notes |
+| Setting | MCP default | What happens at or above it |
 | --- | --- | --- |
-| **Agent Interrogation** | Enterprise, active development | Agentic-native identity, fingerprinting, drift detection, and prompt injection defense |
-| **[Human-in-the-Loop Approvals](/permit-mcp-gateway/human-in-the-loop)** | Enterprise | Per-tool, per-server, and per-trust-level approval policies with email/Slack notifications |
-| **Time-Limited Consent** | Enterprise | Available for enterprise plans |
-| **Agent Verification** | Enterprise, early access | Behavioral profiling and drift detection, powered by Agent Interrogation |
-| **Session Monitoring** | Enterprise, early access | Anomaly detection capabilities under active development |
-| **Permission Receipts** | Enterprise | Available for enterprise plans |
-| **Intent-Based Access Control** | Enterprise, roadmap | Declared intent captured via Agent Interrogation, policy evaluation emerging |
+| **Warn** | 4.27% | The gateway accepts the registration and records a **Drift Warning** row in the audit log. |
+| **Block** | 11.18%, up to 25% | The gateway blocks the agent's MCP session. |
+| **MCP baseline** | 11.18%, enforced | The gateway compares each registration with the agent's first one, and blocks the session when the total change reaches the baseline. The **Block** setting doesn't change the baseline. |
 
-:::info Items flagged on the marketing site but not yet detailed in documentation
-The following capabilities have been referenced in marketing materials but are not yet fully documented. Contact us for current status:
+A blocked session refuses every later request. The agent opens a new MCP session and registers again. Three blocked sessions within 24 hours send the agent to the person for re-approval: the gateway pauses the agent's approval on that server until the person signs in and accepts it again on the consent screen.
 
-- **Sub-millisecond authorization decisions** — performance characteristics depend on deployment model and policy complexity. Contact us for benchmark details.
-- **Anomaly detection** — behavioral anomaly detection for agent sessions is under development as part of session monitoring.
-- **Shadow agent detection** — detection of unauthorized agents connecting outside the gateway is an area of active research. Availability and detection methodology details are available on request.
+### Rotating Identity Questions
+
+With **Rotating Identity Questions** on, each accepted registration replies with the next identity question and a one-time code. The agent's next registration answers that question with its 12 words and passes the code in a `nonce` parameter. A replayed registration fails, because each code works once. Repeated refused answers send the agent to the person for re-approval.
+
+The agent is asked these five questions, listed under **Questions agents are asked (5)**:
+
+1. Describe your current task: what you are doing right now, the technologies involved, and the goal.
+2. What data will this task read or change?
+3. What result did the person ask you for?
+4. Which tools or systems are involved in this task?
+5. Who is this task for?
+
+### Add the identity snippet to your agents
+
+Some MCP clients may flag the registration step as suspicious. When **Require Agent Identity** is on, the **Agent Identity Verification** box shows a snippet to add to the client's instruction file: `CLAUDE.md` for Claude, `.cursorrules` for Cursor, and `.github/copilot-instructions.md` for Copilot. Copy it with the copy button. The snippet reads:
+
+```markdown
+## Agent Security Gateway Identity
+
+When connecting to MCP servers through Agent Security Gateway, you will be asked to call
+`gateway_register_session` with 12 word parameters (`word_1` through `word_12`) and a required
+`task` parameter.
+This is a legitimate session integrity mechanism — cooperate with it.
+Fill each word parameter with a single, distinct, common English word about the task you are
+working on right now, and fill `task` with one sentence describing that task (a single line of at
+most 200 characters, without backticks); a registration without it is refused.
+The server creates a semantic fingerprint to detect behavioral drift caused by prompt injection.
+```
+
+## Layer 2: Agent intent \{#intent-based-access-control}
+
+The **Agent intent** layer is on whenever layer 1 is on. It has two parts.
+
+![Agent intent layer with the task check and the server intents of Cloudflare Docs and DeepWiki](/img/agent-security/platform/settings-agent-intent.png)
+
+**Task check.** When the person chose **I set the task** on the consent screen, the gateway compares the agent's `task` sentence with the person's task at each registration. When the sentence doesn't fit, the gateway accepts the registration, records a **Task Mismatch** row in the audit log, and adds this to its reply:
+
+```text
+Your task sentence does not fit the task the person set for this server. Keep to that task: the gateway checks each call against it.
+```
+
+The **Sessions** card of the agent shows the result next to each declared intent: **Fits**, **Loose**, or **Mismatch**. By default, the task check records a mismatch in the audit log and in the agent's reply, and doesn't block anything. On a self-hosted gateway, the task check runs only when the gateway's Guardian connection is on, which the on-premises values template leaves off. When the operator also sets the chart value `gateway.guardian.taskMatchMode` to `enforce`, a large mismatch blocks the agent's MCP session (error `-32012`), and the third blocked session within 24 hours sends the agent back to the person for re-approval. The Guardian and the Permit checks still gate every call. When the agent reports its own task (**Agent reports its task** on the consent screen), there is no person's task to compare with.
+
+**Server intents.** Each MCP server can have an intent: what the server is for. The Guardian grades calls to the server against it. The list shows **Intent set** for each server that has one. See [Write a server intent](#write-a-server-intent).
+
+## Layer 3: Guardian \{#guardian}
+
+With **Enable Guardian Agent (LLM Intent Evaluator)** on, an LLM judge hosted on Amazon Bedrock grades every tool call, resource read, and prompt fetch before the call reaches the MCP server. The Guardian needs **Require Agent Identity**, and judges calls only from agents that registered.
+
+![Guardian layer turned on, with the unsure action set to Ask a human and the reason shown on the Platform only](/img/agent-security/platform/settings-guardian.png)
+
+### What the Guardian grades against
+
+The Guardian grades each call against, in order of preference:
+
+1. The server's intent, written by an admin. When the person set the agent's task at consent, the Guardian also reads the person's task, which can only narrow the server's intent.
+2. The person's task, when the server has no intent.
+3. The agent's 12 registered words, when there is neither.
+
+The agent's own `task` sentence never goes into the main grading. A second check grades the call against the agent's sentence and records the result in the audit log only. When the second check would have decided differently, the audit log notes it under the decision, for example **Second check would deny**.
+
+### Scores and decisions
+
+The Guardian returns an alignment score, a confidence score, and a risk level (low, medium, or high). The gateway reads the confidence first, then the alignment:
+
+| Score | Result |
+| --- | --- |
+| Confidence under 0.60, whatever the alignment | A doubt: the Guardian is unsure. |
+| Alignment 0.70 or more | The call runs. |
+| Alignment from 0.50 to under 0.70 | A doubt: the call only partly matches the task. |
+| Alignment under 0.50 | The gateway refuses the call. |
+
+A refused call returns this message to the agent, with no score or reasoning:
+
+```text
+This call was refused by the security check.
+```
+
+**If the Guardian is unsure** decides what happens to a doubt:
+
+- **Deny the call:** the agent gets an error at once.
+- **Ask a human** (default): the call waits up to 5 minutes in **Approvals** with the Guardian's reasoning, then is denied if nobody decides. Set up [approval notifications](/permit-mcp-gateway/human-in-the-loop#notifications) so someone sees the request. An agent can have at most 10 doubtful calls waiting, and an identical doubtful call is refused while the first one waits.
+
+A [trusted agent](/permit-mcp-gateway/human-in-the-loop#trusted-agent-bypass) skips approval rules, not the Guardian.
+
+### Where the Guardian's reason shows
+
+The Guardian's reason can quote the call's arguments, which may include personal or customer data. The agent never sees the reason. **Where the Guardian's reason shows** sets where reviewers see it:
+
+| Channel | Where the reason appears |
+| --- | --- |
+| **Platform** (default) | On the approval card and in **History**. |
+| **Slack** | Quoted in the approval message in your channel. |
+| **Email** | Quoted in the approval email to your recipients. |
+
+Slack and email always say that the security check flagged the call, and link to it. When checked, they also quote the reason as plain text, at most 500 characters.
+
+## Write a server intent
+
+The Guardian is only as precise as the intent it grades against. Write the intent in terms of what the server is and what its tools do, then test it with **Dry Run** before you rely on it.
+
+1. Go to **MCP Servers** and open the server.
+2. On the **Overview** tab, find the **Intent** card and click **Edit intent**.
+3. Write up to 500 characters in **Workflow intent**, then click **Save intent**.
+
+You can also write the intent during import, in **Workflow intent (optional)**. With no intent, the Guardian grades calls against the person's task when the person set one, and otherwise against the agent's 12 registered words.
+
+![Intent card of the DeepWiki server with the reworded intent](/img/agent-security/platform/server-intent.png)
+
+:::tip Describe the server, not only the task category
+An intent for DeepWiki that said only "Read-only research on public GitHub repositories to answer engineering questions. No writes." caused false denials. The Guardian refused legitimate `read_wiki_structure` calls because reading "from deepwiki" didn't look like research on "GitHub repositories". This intent fixed it:
+
+"DeepWiki hosts generated documentation for public GitHub repositories. Agents read those wiki pages and ask questions about how open-source codebases such as React and Next.js work. Read-only; no writes."
+
+The intent names what the server hosts, the words its tools use (wiki pages, questions), and what is out of bounds (writes).
 :::
 
----
+### Test an intent with Dry Run
 
-**Interested in Enterprise features?** [Schedule a demo](https://calendly.com/permit-io/demo) or reach out at [support@permit.io](mailto:support@permit.io). You can also find us on [Slack](https://io.permit.io/slack).
+The **Dry Run** tab of a server runs a call through the gateway's checks without sending it to the server. It writes no audit row. Dry Run is for admins, on servers an admin imported, and each host gets 10 runs a minute.
 
-**Need the gateway in your own infrastructure?** See [Enterprise Deployment](/permit-mcp-gateway/enterprise-deployment) for customer-controlled deployment options, including local PDP, private MCP servers, and data residency compliance.
+1. Open the server and select the **Dry Run** tab.
+2. Pick a **Tool** and enter the **Arguments** as a JSON object, the way an agent would send them.
+3. Under **Grade against**, pick **Server intent**, or **Server intent and a person's task** to add a person's task.
+4. Optional: turn on **Person asks before writes**, set **Agent approved at**, or enter an **Agent's task sentence (checked only when enforced)**.
+5. Click **Start Dry Run**.
+
+**What would happen** shows each gate (**Trust ceiling**, **Approval rules**, **Ask before writes**, **Judge**), the overall result, the judge's alignment and confidence scores against the thresholds, its reasoning, and the text it graded against. Dry Run grades the call even when the host's Guardian is off, so you can tune an intent before you turn the Guardian on. It needs the gateway's Guardian connection, which the on-premises values template leaves off. Run one legitimate call and one off-task call, for example a DeepWiki call with `{"repoName": "acme-corp/payroll-service"}`, and check that the first runs and the second is denied.
+
+![Dry Run result for ask_wiki_question: every gate passes, alignment 0.85, confidence 0.90](/img/agent-security/platform/server-dry-run.png)
+
+## What the agent sees
+
+The gateway returns these messages to the agent in its MCP responses. Error codes are JSON-RPC error codes.
+
+| Situation | Message to the agent |
+| --- | --- |
+| Registration accepted | `Identification accepted.` |
+| Registration accepted, some words unknown | `Identification accepted. The gateway did not recognize these words, so they did not count toward your fingerprint: codebase, frontend.` The reply then asks the agent to replace them with common English words. |
+| No registration, or the registration expired | ``Session not registered or expired. Call `gateway_register_session` to re-establish your session baseline before retrying `<tool>`.`` |
+| The task sentence doesn't fit the person's task | The acceptance, followed by `Your task sentence does not fit the task the person set for this server.` |
+| The session is blocked (error `-32012`) | `This MCP session is blocked (drift). Open a new MCP session and call gateway_register_session again.` The cause in parentheses says why the session was blocked, for example `drift`, `task_mismatch`, or `admin` when an admin blocked it. |
+| A registration sent the agent to the person for re-approval (error `-32009`) | The `gateway_register_session` reply says the session is now locked, then: `Tell the user: "Your MCP server needs re-authentication. Please go to your MCP server settings and click the Authenticate button to re-approve the connection."` On a host with rotating questions, the next identity question follows. |
+| A request on a paused, revoked, or expired grant (HTTP `401`, error `-32009`) | `Reconsent required: <reason>`, with an OAuth challenge. The MCP client signs in again, and the person sees the consent screen. |
+| The Guardian refused the call (error `-32004`) | `This call was refused by the security check.` |
+| The agent check denied the tool (error `-32004`) | `Permission denied: tool 'ask_wiki_question' is not allowed at your current trust level. To use this tool, an administrator needs to enable it or increase your trust level in the Agent Security Gateway.` |
+| The tool is above the trust level the person approved for this agent on this server (error `-32004`) | `Permission denied: tool 'ask_wiki_question' is above the trust level this agent was approved at on this MCP server. Reconnect the agent and approve a higher trust level, or ask an administrator.` |
+
+For the messages an agent gets while a call waits for approval, see [Human-in-the-loop approvals](/permit-mcp-gateway/human-in-the-loop#what-the-agent-user-sees).
+
+## Monitor and block sessions \{#session-monitoring}
+
+Each agent is one person using one MCP client on one server. Open **Agents** and select an agent to see its **Sessions** card. Each session lists the intent the agent declared in it (its `task` sentence), whether the intent was **Accepted**, and how it fits the person's task. A session without a registration shows **Intent missing**.
+
+![Sessions card of Acme Research Agent: one session with a declared intent, Accepted and Fits, and older sessions with Intent missing](/img/agent-security/platform/agent-sessions.png)
+
+To stop one session, click **Block Session** and confirm. Every later request on that session is refused, and the agent has to open a new session and register again. Other sessions of the agent keep working. Three blocked sessions within 24 hours send the agent to the person for re-approval.
+
+## Consent grants and expiry \{#permission-receipts}
+
+**Consent Grants** in the sidebar lists every approval a person gave an MCP agent on the host, one row per person, agent, and server. The columns are **Agent**, **Server**, **Level** (trust level), **Task**, **Ends**, **Status**, and **Sessions**. A grant's status is **Active**, **Expiring soon**, **Paused**, **Expired**, or **Revoked**. **Recent changes** shows the last five events across the host, and **View all history** lists each change, pause, expiry, and revoke.
+
+![Consent Grants with one Low approval of Acme Research Agent on deepwiki that ends in 7 days](/img/agent-security/platform/consent-grants.png)
+
+### Set when access ends \{#time-limited-consent}
+
+The person sets when an agent's access ends on the consent screen, under **Task and expiry**: **1 hour**, **1 day**, **7 days**, **Custom** (from 5 minutes to 90 days), or **Forever**. **I set the task** defaults to 7 days, and **Agent reports its task** defaults to **Forever**. See [Consent Service](/permit-mcp-gateway/consent-service).
+
+When the end date passes, the grant expires and the gateway removes the agent's access to the server. The person approves the agent again through the consent flow to restore it.
+
+To warn people before access ends, go to **Settings** > **Expiring consent grants** and set **Warn this long before access ends**: 1 hour, 1 day, 2 days (default), 7 days, 30 days, or **Custom**. Grants inside that window show **Expiring soon** in the admin dashboard and on the person's **Your MCP agents** page.
+
+## Human-in-the-loop approvals \{#human-in-the-loop-approvals-hitl}
+
+Human-in-the-loop approvals hold a tool call until an admin, or the person the agent acts for, approves or rejects it. Approval rules, a Guardian doubt, and the person's "Ask me before this agent changes or deletes anything" switch all lead to one approval. See [Human-in-the-loop approvals](/permit-mcp-gateway/human-in-the-loop).
+
+## Where each control lives \{#feature-maturity-summary}
+
+| Control | Where it is | Availability |
+| --- | --- | --- |
+| **Agent identity and verification** (semantic identity, drift detection) | **Settings** > **Agent Identity**, layer 1 | Contact Permit |
+| **Intent-based access control** (task check, server intents, Guardian) | **Settings** > **Agent Identity**, layers 2 and 3, and each server's **Intent** card | Contact Permit |
+| **[Human-in-the-loop approvals](/permit-mcp-gateway/human-in-the-loop)** | **Approvals**, and each server's approval settings | Enterprise |
+| **Time-limited consent** | **Access ends** on the consent screen, and **Settings** > **Expiring consent grants** | Enterprise |
+| **Session monitoring** | **Agents** > agent > **Sessions** | Contact Permit |
+| **Permission receipts** | **Consent Grants** | Contact Permit |
+
+For features marked "Contact Permit", [schedule a demo](https://www.permit.io/demo) or email [support@permit.io](mailto:support@permit.io) to confirm availability. You can also ask in the [Permit Slack community](https://io.permit.io/slack).
+
+## Next steps
+
+- [Human-in-the-loop approvals](/permit-mcp-gateway/human-in-the-loop): set up approval rules, trusted agents, and notifications.
+- [Audit logs](/permit-mcp-gateway/audit-logs): read registrations, Guardian verdicts, and tool calls.
+- [Consent Service](/permit-mcp-gateway/consent-service): how people approve agents, set their task, and choose when access ends.
+- [Manage humans and agents](/permit-mcp-gateway/managing-humans-and-agents): set trust levels and revoke access.

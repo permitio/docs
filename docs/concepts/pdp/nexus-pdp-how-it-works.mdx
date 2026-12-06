@@ -1,0 +1,171 @@
+---
+title: How Nexus PDP syncs data
+sidebar_label: How It Works
+description: "Learn how Permit Nexus PDP keeps its local copy of policy and data current, what consistency it guarantees, how cold start works, and how to size memory and disk."
+sidebar_position: 3
+---
+
+This page explains how Permit Nexus PDP, a self-hosted policy decision point (PDP), receives policy and data changes from Permit's control plane, what consistency that gives your application, and how to size the container. It is for operators and architects who run Nexus PDP. For what Nexus PDP is, see [Permit Nexus PDP](/concepts/pdp/nexus-pdp).
+
+In this page, the **container PDP** is the Edge PDP image `permitio/pdp-v2`, and the **control plane** is the Permit cloud service that sends policy and data updates to PDPs.
+
+## How policy and data stay in sync
+
+The NATS leaf node inside the Nexus PDP container keeps a persistent connection to Permit's control plane. The NATS leaf node copies four independent streams, called planes, to local disk:
+
+| Plane | Carries |
+| --- | --- |
+| **Change stream** | Transactions of authorization data: users, tenants, resource instances, and relationship tuples |
+| **Policy files** | The compiled Rego bundle that Open Policy Agent (OPA) evaluates |
+| **Policy schema** | Role and permission definitions from your policy |
+| **Snapshot** | A one-time bulk transfer of the whole data set, used only during a cold start |
+
+Each change arrives as a transaction: an ordered set of operations with a timestamp and a transaction ID. The message contains the changed data, so Nexus PDP does not fetch anything from Permit after it receives a change.
+
+### Change retention for each Nexus PDP \{#retention-is-per-pdp-and-server-side}
+
+Each Nexus PDP has its own durable position in the change stream. The control plane keeps a change until that Nexus PDP acknowledges that it applied the change. A Nexus PDP that restarts, disconnects, or falls behind resumes from its last acknowledged position and does not fetch its full data set again.
+
+### Gap detection and database rebuild \{#self-healing}
+
+Two background tasks keep the local copy complete:
+
+- **The gap detector** compares the Nexus PDP's position in the change stream with the oldest change the control plane still holds. If the Nexus PDP has fallen behind that oldest change, the stream cannot close the gap, and the gap detector requests a rebuild.
+- **The rebuild orchestrator** builds a new copy of the database in a separate directory, then swaps the new copy in atomically.
+
+While a rebuild runs, Nexus PDP answers requests from the existing database. The authorization port stays open, and Nexus PDP refuses no requests. The health endpoint reports that the Nexus PDP is serving stale data.
+
+:::info Nexus PDP serves stale data instead of no data
+When the control plane is unreachable, a running Nexus PDP keeps answering from its local copy. In Nexus PDP 0.8.1 and later, it also stays ready unless you set `PDP_MAX_STALE_SECS`, and reports how old the copy is on each decision. The outage then affects data freshness, not the availability of decisions, with two exceptions:
+
+- A Nexus PDP that restarts during the outage exits at startup and does not serve until the control plane is back, unless you allow an [offline start](/concepts/pdp/nexus-pdp-offline-mode#offline-boot).
+- A Nexus PDP stops serving if the outage outlasts [the heal's ceiling](/concepts/pdp/nexus-pdp-offline-mode#heal-ceiling): by default, 7 days after the control plane last accepted the Nexus PDP.
+
+Nexus PDP 0.8.0 and earlier report not ready when they lose the control plane. See [Nexus PDP offline mode](/concepts/pdp/nexus-pdp-offline-mode).
+:::
+
+## Consistency
+
+Nexus PDP has one consistency model, with no settings to change. Three mechanisms combine:
+
+1. **A durable, ordered change stream.** The control plane sends changes in order on a persisted stream and keeps each change for each Nexus PDP until that Nexus PDP acknowledges it. A Nexus PDP that falls behind the oldest retained change rebuilds its database from a snapshot.
+2. **Order-independent application.** Each fact carries a timestamp and a transaction ID. Nexus PDP applies a write only if it is strictly newer than the stored value. Because of this rule, the final state does not depend on the order in which Nexus PDP applies changes, so Nexus PDP can apply several transactions concurrently without an older write replacing a newer one.
+3. **Atomic transactions.** Nexus PDP applies all operations in a transaction together, so a decision never reads half of a multi-part change.
+
+Together, these mechanisms mean that two Nexus PDPs in the same environment that applied the same set of changes hold the same state, whatever the order or timing of delivery. Applying a change a second time has no effect.
+
+:::note What the Nexus PDP consistency model guarantees
+The consistency model is eventual consistency with a convergent merge. Nexus PDPs converge on the same state, no update is lost, and replayed updates are safe.
+
+Nexus PDP does not provide read-your-own-writes. Nexus PDP only reads your data: a fact that you write through the Permit API becomes visible after the change reaches the Nexus PDP. If your application must read a write immediately, use the container PDP with the [local facts uploader](/how-to/manage-data/local-facts-uploader).
+
+A Nexus PDP that restarts with a backlog of changes becomes ready and serves requests while it catches up. The `/health/detail` endpoint reports whether the Nexus PDP is serving stale data and for how long.
+:::
+
+## Propagation latency
+
+Nexus PDP delivers a change to the PDP in fewer steps than the container PDP:
+
+| | Container PDP (`pdp-v2`) | Nexus PDP (`nexus-pdp`) |
+| --- | --- | --- |
+| Change notification | WebSocket notification | Push delivery on a durable subscription for each PDP |
+| Data fetch | A second request to the Permit API | None. The message contains the change. |
+| Round trips for each change | 2 or more | 1 |
+| Changes made while the PDP is offline | Reconnect, then fetch the data again | Kept by the control plane; the PDP resumes at its last position |
+| Requests to the Permit API to fetch data | One for each update | None |
+
+Because Nexus PDP skips the fetch step, propagation depends only on the change stream, not on the PDP reaching the Permit API.
+
+:::caution No published Nexus PDP propagation figures
+Permit has not published measured propagation latency for Nexus PDP. The table above compares the number of steps, not measured time. If you have a latency target, [book a call with Permit](https://www.permit.io/demo) before you design around a specific number.
+:::
+
+## Cold start and warm resume
+
+Nexus PDP chooses a startup path from the contents of its persistent volume.
+
+### Warm resume: restart with an intact volume \{#warm-resume--a-restart-with-an-intact-volume}
+
+The embedded database, the event store, and every stream position are already on disk. Nexus PDP opens the database and resumes applying changes from its last acknowledged position, without a snapshot transfer and without fetching data again.
+
+Warm resume covers pod restarts, rolling updates, and short disconnections, because the control plane kept the disconnected Nexus PDP's changes.
+
+### Cold start: first boot or a gap the stream cannot close \{#cold-start--first-boot-or-an-unbridgeable-gap}
+
+Nexus PDP requests a snapshot of its environment in two cases: on first boot with an empty volume, and when the gap detector finds a gap that the change stream cannot close.
+
+The snapshot contains pre-built database files. Nexus PDP receives the files in chunks, verifies a SHA-256 checksum over the assembled payload, and loads the files directly into the storage engine instead of writing records one by one. The snapshot also carries the Rego bundle and the policy schema, so a cold-started Nexus PDP gets policy and data together.
+
+The snapshot records the change-stream position where Permit took it. Nexus PDP resumes the change stream from the next change, so no change is skipped, and a change applied twice has no effect.
+
+If the checksum does not match, a chunk is missing, or the snapshot is empty, the cold start fails. Nexus PDP does not start serving decisions from a partial data set.
+
+:::tip Give a Nexus PDP cold start time to finish
+A cold start transfers and loads your environment's whole data set, so it takes longer as your data grows. Configure a startup probe with enough time for your data set, and let the readiness probe gate traffic. The health endpoint on port `7001` answers during the whole cold start, and the authorization port `7000` opens only when Nexus PDP is ready. For probe settings, see [Nexus PDP health and readiness](/concepts/pdp/nexus-pdp-deployment#health-and-readiness).
+:::
+
+## Request handling at high volume \{#running-at-high-volume}
+
+Nexus PDP avoids per-request work that depends on other systems:
+
+- **No network hop in the decision path.** Every hop uses loopback or local disk.
+- **No control-plane request to authenticate.** Nexus PDP compares the request's bearer token with its own `PDP_API_KEY` in constant time.
+- **No dependency on Permit's availability for decisions.** A control-plane outage affects data freshness, not throughput or availability.
+- **Sync on separate tasks.** Change ingest runs on its own tasks, separate from request handling.
+- **The managed Cloud PDP's evaluation core.** Nexus PDP is built from the same authorization libraries as the managed Cloud PDP.
+
+:::note Measured Nexus PDP latency and capacity
+For measured server-side latency, per-pod capacity, and scale-out on RBAC and ReBAC checks, see [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks). On one 2 CPU pod, an RBAC check measured P99 5.59 ms at about 56 req/s, and the pod sustained 658 req/s.
+:::
+
+## Resource footprint
+
+Nexus PDP stores authorization data in a different place than the container PDP, which changes how you size the container.
+
+| | Container PDP (`pdp-v2`) | Nexus PDP (`nexus-pdp`) |
+| --- | --- | --- |
+| Authorization data | In OPA's in-memory document | On disk, in an embedded database |
+| Memory as data grows | Grows with your data set | Cache sized from the container's memory limit; at least 2304 MiB in 0.8.0 and later |
+| Processes | Rust API server, Python OPAL client (Horizon), and OPA | Rust binary, NATS leaf node, and OPA |
+| Python runtime | Required, for the Open Policy Administration Layer (OPAL) client | Not present |
+| Persistent storage | Not required | Required |
+
+On the container PDP, your authorization data is raw JSON in memory. The [OPA policy performance documentation](https://www.openpolicyagent.org/docs/policy-performance) states that raw JSON in OPA uses about 20 times the memory of the same data in a compact on-disk form. On Nexus PDP, the data set lives on disk in a compact form. The embedded database sizes its cache and write buffers from the container's memory limit, not from settings you choose. See [Nexus PDP storage engine settings](/concepts/pdp/nexus-pdp-configuration#storage-engine).
+
+:::caution Never give Nexus PDP less than 2.5 GiB of memory
+Below 2304 MiB (2.25 GiB), the embedded database can stop applying changes for good under a sustained write load, such as a large cold start or a backlog of changes. Nexus PDP then keeps answering from the data it already has, but later changes to your policy data don't take effect.
+
+In Nexus PDP 0.8.0 and later, Nexus PDP refuses to start with less than 2,415,919,104 bytes (2304 MiB) of memory. It measures the container's memory limit, or the host's memory when the container has none. It exits with code `78` before it contacts the control plane or opens a port, and logs one ERROR line that starts with `edge-pdp refuses to start` and names the memory it found, the cache and write-buffer sizes the embedded database would use, and the minimum. There is no setting to override it. Raise the memory limit and start the container again: a restart with the same limit exits the same way.
+
+2304 MiB is the point below which writes can stall, not a size to run at. Memory limits in decimal units count as written: `2400M` (2.4 billion bytes) is below the minimum, and `2500M` is above it. Give the Nexus PDP container a memory limit of 4 GiB to start, and more for a large data set: during a [rebuild](#self-healing), Nexus PDP briefly holds two databases' caches. Before you choose a size, load test against your own data set, including a cold start and a sustained burst of updates. A load test of permission checks alone doesn't write, so it doesn't show the problem.
+
+Older builds, such as `0.7.0-beta.26`, start below 2304 MiB and don't report a stall.
+:::
+
+### Watching for a stalled database \{#stalled-database}
+
+In Nexus PDP 0.8.0 and later, if the embedded database stops applying changes, Nexus PDP keeps answering from the data it already has, and reports it. Every 30 seconds, Nexus PDP writes one row to a namespace of its own, separate from your data. After three of these writes in a row don't finish within 10 seconds:
+
+- `GET /health` shows the `ingest` component as `down`. `ingest` never affects readiness, so Nexus PDP stays in rotation and keeps answering, with data that no longer changes.
+- `GET /health/detail`, with your API key, shows `stalled: true`, `stalled_since` (UTC, RFC 3339), and `stalled_seconds` under `ingest`.
+- Nexus PDP logs `embedded database writes are stalled` at ERROR. If you export OpenTelemetry metrics (`OTEL_EXPORTER_OTLP_ENDPOINT`), `edge_pdp.embedded_db.write_stalls` counts each stall.
+
+The first write that succeeds again sets `ingest` back to `up`, and Nexus PDP logs a WARN.
+
+If Nexus PDP logs `the async runtime has stopped running tasks` at ERROR, it is not answering at all, and an HTTP liveness probe on `GET /health` times out and restarts the container.
+
+Restart the container to recover, and raise its memory limit if a stall happens again.
+
+### Disk
+
+Two Nexus PDP paths must be on persistent storage: the embedded database (`EDGE_DB_PATH`) and the event store (`EDGE_DATA_DIR`). Plan for about twice the size of your data set, plus headroom. During a rebuild, the old and new database copies exist on disk together until Nexus PDP swaps in the new copy.
+
+The event store keeps a durable local copy of the changes Nexus PDP receives. In Nexus PDP 0.8.0 and later, Nexus PDP removes changes from it that it has applied, that the database it serves already covers, and that are at least an hour old (`EDGE_WAL_RETENTION_MIN_AGE_SECS`). It checks every 5 minutes (`EDGE_WAL_RETENTION_INTERVAL_SECS`), and always keeps the newest change. It never removes a change it hasn't applied, and removes nothing while it can't confirm that the database covers the changes. The event store can still grow, for example behind a change that stays unapplied, so monitor free space on the volume. A database built by an older build can keep every change until Nexus PDP next runs a cold start. Older builds keep every change, with no age or size limit.
+
+## Next steps \{#related-documentation}
+
+- [Permit Nexus PDP](/concepts/pdp/nexus-pdp): what Nexus PDP is and when to choose it
+- [Nexus PDP architecture](/concepts/pdp/nexus-pdp-architecture): the processes and ports inside the container
+- [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity): supported endpoints and capabilities
+- [Deploy Nexus PDP](/concepts/pdp/nexus-pdp-deployment): storage, probes, logs, and the security model
+- [Nexus PDP configuration reference](/concepts/pdp/nexus-pdp-configuration): environment variables
