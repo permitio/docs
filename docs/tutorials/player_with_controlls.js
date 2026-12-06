@@ -4,7 +4,7 @@ import { useRef } from "react";
 
 export const PlayerWithControlls = () => {
   let player = useRef(null);
-  return(
+  return (
     <>
       <ReactPlayer
         controls

@@ -23,7 +23,7 @@ function AdmonitionContainer({ type, className, children, id }) {
       className={clsx(
         ThemeClassNames.common.admonition,
         ThemeClassNames.common.admonitionType(type),
-        className
+        className,
       )}
       id={id}
     >
@@ -37,7 +37,7 @@ function AdmonitionHeading({ icon, title }) {
     <div
       className={clsx(
         "pm-admonition__heading",
-        !isDefaultTitle(title) && "pm-admonition__heading--custom"
+        !isDefaultTitle(title) && "pm-admonition__heading--custom",
       )}
     >
       <span className="pm-admonition__icon">{icon}</span>

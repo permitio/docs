@@ -37,7 +37,7 @@ export default function DocCardList(props) {
         className,
         "flex flex-col md:grid gap-6",
         cols === 2 && "md:grid-cols-2",
-        cols === 3 && "md:grid-cols-3"
+        cols === 3 && "md:grid-cols-3",
       )}
     >
       {filteredItems.map((item, index) => (

@@ -106,11 +106,7 @@ module.exports = [
     to: "/overview/how-does-it-work",
   },
   {
-    from: [
-      "/concepts/authorization-concepts",
-      "/concepts/glossary",
-      "/overview/permit-basics",
-    ],
+    from: ["/concepts/authorization-concepts", "/concepts/glossary", "/overview/permit-basics"],
     to: "/overview/glossary",
   },
   {
@@ -181,10 +177,7 @@ module.exports = [
     to: "/how-to/use-audit-logs/errors/no_matching_rules",
   },
   {
-    from: [
-      "/errors/no_matching_usersets",
-      "/features/audit-logs/errors/no_matching_usersets",
-    ],
+    from: ["/errors/no_matching_usersets", "/features/audit-logs/errors/no_matching_usersets"],
     to: "/how-to/use-audit-logs/errors/no_matching_usersets",
   },
   {
@@ -490,7 +483,7 @@ module.exports = [
       "/ai-security/mcp-permissions/overview/",
       "/ai-security/mcp-permissions/",
     ],
-    to: "/permit-mcp-gateway/guide/"
+    to: "/permit-mcp-gateway/guide/",
   },
   {
     // New Edge PDP was renamed to Nexus PDP. www.permit.io/nexus-pdp links

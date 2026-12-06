@@ -325,7 +325,7 @@ const config = {
             ["LinkedIn", siteLinks.LINKEDIN, "ri-linkedin-box-fill"],
           ].map(
             ([name, href, icon]) =>
-              `<li><a href="${href}" target="_blank" rel="noopener noreferrer" aria-label="Permit.io on ${name}"><i class="${icon}" aria-hidden="true"></i></a></li>`
+              `<li><a href="${href}" target="_blank" rel="noopener noreferrer" aria-label="Permit.io on ${name}"><i class="${icon}" aria-hidden="true"></i></a></li>`,
           ),
           "</ul>",
         ].join(""),
