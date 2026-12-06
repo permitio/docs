@@ -84,7 +84,10 @@ const config = {
         },
         blog: false, // disables docusaurus blog
         theme: {
-          customCss: require.resolve("./src/css/custom.scss"),
+          customCss: [
+            require.resolve("./src/css/tailwind.css"),
+            require.resolve("./src/css/custom.scss"),
+          ],
         },
       },
     ],
@@ -104,9 +107,9 @@ const config = {
       return {
         name: "docusaurus-tailwindcss",
         configurePostCss(postcssOptions) {
-          // Appends TailwindCSS and AutoPrefixer.
-          postcssOptions.plugins.push(require("tailwindcss"));
-          postcssOptions.plugins.push(require("autoprefixer"));
+          // Tailwind v4 adds vendor prefixes itself, and Docusaurus already runs
+          // postcss-preset-env, so autoprefixer is no longer added here.
+          postcssOptions.plugins.push(require("@tailwindcss/postcss"));
           return postcssOptions;
         },
       };

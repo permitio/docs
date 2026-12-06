@@ -52,7 +52,7 @@ export default function DocItemLayout({ children }) {
   const hideBreadcrumbs = frontMatter.hide_breadcrumbs;
   return (
     <div className="row">
-      <div className={clsx("col", "pm-doc-item__col", isFullWidthContainer && "!p-0")}>
+      <div className={clsx("col", "pm-doc-item__col", isFullWidthContainer && "p-0!")}>
         <ContentVisibility metadata={metadata} />
         <DocVersionBanner />
         <div

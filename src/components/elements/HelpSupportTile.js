@@ -6,10 +6,10 @@ export default function HelpSupportTile() {
     <div className="py-6 mt-8">
       <div className="flex">
         <span className="text-xl font-bold mr-2">Was this page helpful?</span>
-        <button className="bg-pm-primary text-pm-on-primary ml-2 px-4 rounded font-semibold border-none cursor-pointer">
+        <button className="bg-pm-primary text-pm-on-primary ml-2 px-4 rounded-sm font-semibold border-none cursor-pointer">
           Yes
         </button>
-        <button className="bg-pm-primary text-pm-on-primary ml-2 px-4 rounded font-semibold border-none cursor-pointer">
+        <button className="bg-pm-primary text-pm-on-primary ml-2 px-4 rounded-sm font-semibold border-none cursor-pointer">
           No
         </button>
       </div>
@@ -62,7 +62,7 @@ export default function HelpSupportTile() {
                 setEmail(e.target.value);
               }}
               placeholder="Email"
-              className="w-full border-none outline-none text-sm dark:bg-white dark:text-slate-900 dark:pl-4"
+              className="w-full border-none outline-hidden text-sm dark:bg-white dark:text-slate-900 dark:pl-4"
             />
             <button
               className="w-28 bg-white dark:bg-pm-primary text-pm-purple dark:text-pm-on-primary font-medium text-sm border-none cursor-pointer"

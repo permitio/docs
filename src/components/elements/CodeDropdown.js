@@ -17,7 +17,7 @@ export default function CodeDropdown({
 }) {
   const [isOpen, setOpen] = useState(open);
   const [currentKey, setCurrentKey] = useState(0);
-  const badgeClass = "text-xs font-semibold bg-pm-surface-3 text-pm-text px-1.5 py-0.5 rounded";
+  const badgeClass = "text-xs font-semibold bg-pm-surface-3 text-pm-text px-1.5 py-0.5 rounded-sm";
 
   return (
     <div className="flex flex-col">
