@@ -54,8 +54,8 @@ export default function HybridDeploymentDiagram({ className }) {
                 <i className="ri-scales-3-line" aria-hidden="true" /> Policy decision points
               </Link>
               <p className={styles.hybridPdpBody}>
-                Run beside your services and answer checks locally, without a round trip to the control
-                plane.
+                Run beside your services and answer checks locally, without a round trip to the
+                control plane.
               </p>
             </div>
             <ul className={styles.hybridList}>

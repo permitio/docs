@@ -141,7 +141,11 @@ export function TaskLinks({ items, category }) {
     <ul className={styles.tasks}>
       {items.map(({ label, href }) => (
         <li key={href} className={styles.taskItem}>
-          <Link to={href} className={styles.task} onClick={() => trackLandingClick(category, label)}>
+          <Link
+            to={href}
+            className={styles.task}
+            onClick={() => trackLandingClick(category, label)}
+          >
             <span>{label}</span>
             <i className="ri-arrow-right-line" aria-hidden="true" />
           </Link>
@@ -159,7 +163,11 @@ export function HelpLinks({ items, category }) {
         <li key={label} className={styles.helpItem}>
           <i className={clsx(icon, styles.helpIcon)} aria-hidden="true" />
           <span>
-            <Link to={href} className={styles.helpLink} onClick={() => trackLandingClick(category, label)}>
+            <Link
+              to={href}
+              className={styles.helpLink}
+              onClick={() => trackLandingClick(category, label)}
+            >
               {label}
               <ExternalMark href={href} />
             </Link>
@@ -183,21 +191,27 @@ export function CheckSnippet({ category }) {
         <span className={styles.snippetLabel}>Node.js</span>
         <span className={styles.snippetFile}>permit.check()</span>
       </div>
-      <pre className={styles.snippetCode} tabIndex={0} aria-label="Permission check with the Node.js SDK">
+      <pre
+        className={styles.snippetCode}
+        tabIndex={0}
+        aria-label="Permission check with the Node.js SDK"
+      >
         <code>
           <span className={styles.tkComment}>{"// Ask the PDP next to your service"}</span>
           {"\n"}
-          <span className={styles.tkKeyword}>const</span> permitted = <span className={styles.tkKeyword}>await</span>{" "}
-          permit.<span className={styles.tkFunction}>check</span>({"\n"}
+          <span className={styles.tkKeyword}>const</span> permitted ={" "}
+          <span className={styles.tkKeyword}>await</span> permit.
+          <span className={styles.tkFunction}>check</span>({"\n"}
           {"  "}
-          <span className={styles.tkString}>"john@permit.io"</span>, <span className={styles.tkComment}>{"// user"}</span>
+          <span className={styles.tkString}>{'"john@permit.io"'}</span>,{" "}
+          <span className={styles.tkComment}>{"// user"}</span>
           {"\n"}
           {"  "}
-          <span className={styles.tkString}>"read"</span>,{"           "}
+          <span className={styles.tkString}>{'"read"'}</span>,{"           "}
           <span className={styles.tkComment}>{"// action"}</span>
           {"\n"}
           {"  "}
-          <span className={styles.tkString}>"document"</span>
+          <span className={styles.tkString}>{'"document"'}</span>
           {"        "}
           <span className={styles.tkComment}>{"// resource"}</span>
           {"\n"});

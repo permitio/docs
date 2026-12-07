@@ -24,22 +24,22 @@
  */
 
 const KEY_PAGES = [
-	{ slug: 'home', path: '/' },
-	{ slug: 'quickstart', path: '/quickstart' },
-	{ slug: 'how-does-it-work', path: '/overview/how-does-it-work' },
-	{ slug: 'rbac-overview', path: '/how-to/build-policies/rbac/overview' },
-	{ slug: 'modeling-google-drive', path: '/modeling/google-drive' },
-	{ slug: 'nodejs-quickstart', path: '/sdk/nodejs/quickstart-nodejs' },
-	{ slug: 'api-reference', path: '/api/api-reference' },
-	{ slug: 'permit-mcp-gateway', path: '/permit-mcp-gateway' },
-	{ slug: 'ai-security-framework', path: '/ai-security/framework' },
-	{ slug: 'embeddable-uis-overview', path: '/embeddable-uis/overview' },
-	{ slug: 'audit-logs-types-and-filtering', path: '/how-to/use-audit-logs/types-and-filtering' },
-	{ slug: 'pdp-overview', path: '/concepts/pdp/overview' },
-	{ slug: 'faq', path: '/faq' },
-	// Intentionally unmatched route; docusaurus serve returns its 404.html
-	// with an HTTP 404 status for this, which callers should treat as expected.
-	{ slug: '404', path: '/this-page-does-not-exist', expectedStatus: 404 },
+  { slug: "home", path: "/" },
+  { slug: "quickstart", path: "/quickstart" },
+  { slug: "how-does-it-work", path: "/overview/how-does-it-work" },
+  { slug: "rbac-overview", path: "/how-to/build-policies/rbac/overview" },
+  { slug: "modeling-google-drive", path: "/modeling/google-drive" },
+  { slug: "nodejs-quickstart", path: "/sdk/nodejs/quickstart-nodejs" },
+  { slug: "api-reference", path: "/api/api-reference" },
+  { slug: "permit-mcp-gateway", path: "/permit-mcp-gateway" },
+  { slug: "ai-security-framework", path: "/ai-security/framework" },
+  { slug: "embeddable-uis-overview", path: "/embeddable-uis/overview" },
+  { slug: "audit-logs-types-and-filtering", path: "/how-to/use-audit-logs/types-and-filtering" },
+  { slug: "pdp-overview", path: "/concepts/pdp/overview" },
+  { slug: "faq", path: "/faq" },
+  // Intentionally unmatched route; docusaurus serve returns its 404.html
+  // with an HTTP 404 status for this, which callers should treat as expected.
+  { slug: "404", path: "/this-page-does-not-exist", expectedStatus: 404 },
 ];
 
 module.exports = { KEY_PAGES };

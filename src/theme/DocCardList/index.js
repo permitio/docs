@@ -1,4 +1,3 @@
-/* eslint-disable spellcheck/spell-checker */
 // Permit customisation of DocCardList: Tailwind grid with a `cols` prop (2 or 3)
 // and an `articleClassName` override for each card wrapper. docs/home.mdx
 // imports this file by relative path, so keep it at this location.
@@ -38,7 +37,7 @@ export default function DocCardList(props) {
         className,
         "flex flex-col md:grid gap-6",
         cols === 2 && "md:grid-cols-2",
-        cols === 3 && "md:grid-cols-3"
+        cols === 3 && "md:grid-cols-3",
       )}
     >
       {filteredItems.map((item, index) => (

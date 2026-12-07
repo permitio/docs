@@ -70,7 +70,10 @@ export default function DecisionFlowDiagram({ className, showExample = true }) {
             ["user", "john@permit.io"],
             ["action", "read"],
             ["resource", "document:q3-report  (tenant: default)"],
-            ["reason", "john@permit.io has the viewer role in tenant default, and viewer can read document"],
+            [
+              "reason",
+              "john@permit.io has the viewer role in tenant default, and viewer can read document",
+            ],
             ["decided by", "PDP in your VPC"],
           ]}
         />

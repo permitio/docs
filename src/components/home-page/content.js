@@ -11,25 +11,29 @@ export const homeActions = [
 export const homePaths = [
   {
     title: "Authorize your app and API",
-    description: "Model roles, attributes, and relationships, then call permit.check() from your backend.",
+    description:
+      "Model roles, attributes, and relationships, then call permit.check() from your backend.",
     href: "/quickstart",
     icon: "ri-shield-keyhole-line",
   },
   {
     title: "Secure AI agents with MCP Gateway",
-    description: "Put the gateway in front of MCP servers so every tool call is checked against policy and logged.",
+    description:
+      "Put the gateway in front of MCP servers so every tool call is checked against policy and logged.",
     href: "/permit-mcp-gateway",
     icon: "ri-robot-2-line",
   },
   {
     title: "Embed access requests and user management",
-    description: "Add Permit Elements to your app so users can request access and admins can manage their own teams.",
+    description:
+      "Add Permit Elements to your app so users can request access and admins can manage their own teams.",
     href: "/embeddable-uis/overview",
     icon: "ri-layout-masonry-line",
   },
   {
     title: "Deploy the PDP",
-    description: "Use the managed Cloud PDP, run a container PDP next to your services, or run Nexus PDP for large data sets in your network.",
+    description:
+      "Use the managed Cloud PDP, run a container PDP next to your services, or run Nexus PDP for large data sets in your network.",
     href: "/concepts/pdp/overview",
     icon: "ri-server-line",
   },
@@ -41,28 +45,32 @@ export const homeQueries = [
   {
     title: "Bulk check",
     method: "bulkCheck()",
-    description: "Evaluate many user, action, and resource checks in a single call, for lists, tables, and dashboards.",
+    description:
+      "Evaluate many user, action, and resource checks in a single call, for lists, tables, and dashboards.",
     href: "/how-to/enforce-permissions/bulk-check",
     icon: "ri-stack-line",
   },
   {
     title: "Get user permissions",
     method: "getUserPermissions()",
-    description: "Return everything a user can do across resources and tenants, including ABAC access, to drive your UI.",
+    description:
+      "Return everything a user can do across resources and tenants, including ABAC access, to drive your UI.",
     href: "/how-to/enforce-permissions/user-permissions",
     icon: "ri-user-settings-line",
   },
   {
     title: "Get authorized users",
     method: "authorized_users()",
-    description: "List the users who can perform an action on a resource, with the role assignments that grant it.",
+    description:
+      "List the users who can perform an action on a resource, with the role assignments that grant it.",
     href: "/how-to/enforce-permissions/authorized-users",
     icon: "ri-team-line",
   },
   {
     title: "Check in all tenants",
     method: "checkInAllTenants()",
-    description: "Find every tenant where a user can perform an action, without one check per tenant.",
+    description:
+      "Find every tenant where a user can perform an action, without one check per tenant.",
     href: "/how-to/enforce-permissions/all-tenants-check",
     icon: "ri-building-2-line",
   },
@@ -72,11 +80,26 @@ export const homeQueries = [
 export const homeSdks = [
   { name: "Node.js", registry: "npm", pkg: "permitio", href: "/sdk/nodejs/quickstart-nodejs" },
   { name: "Python", registry: "PyPI", pkg: "permit", href: "/sdk/python/quickstart-python" },
-  { name: "Java", registry: "Maven", pkg: "io.permit:permit-sdk-java", href: "/sdk/java/quickstart-java" },
+  {
+    name: "Java",
+    registry: "Maven",
+    pkg: "io.permit:permit-sdk-java",
+    href: "/sdk/java/quickstart-java",
+  },
   { name: ".NET", registry: "NuGet", pkg: "Permit", href: "/sdk/dotnet/quickstart-dotnet" },
-  { name: "Go", registry: "Go module", pkg: "github.com/permitio/permit-golang", href: "/sdk/golang/quickstart-golang" },
+  {
+    name: "Go",
+    registry: "Go module",
+    pkg: "github.com/permitio/permit-golang",
+    href: "/sdk/golang/quickstart-golang",
+  },
   { name: "Ruby", registry: "RubyGems", pkg: "permit-sdk", href: "/sdk/ruby/quickstart-ruby" },
-  { name: "PHP", registry: "Composer", pkg: "permitio/permit-php", href: "/sdk/php/quickstart-php" },
+  {
+    name: "PHP",
+    registry: "Composer",
+    pkg: "permitio/permit-php",
+    href: "/sdk/php/quickstart-php",
+  },
   {
     name: "Terraform",
     registry: "Terraform provider",
@@ -90,7 +113,10 @@ export const homeTasks = [
   { label: "Check a permission", href: "/how-to/enforce-permissions/check" },
   { label: "Sync users", href: "/how-to/sync-users" },
   { label: "Write an ABAC policy", href: "/how-to/build-policies/abac/building-abac-policy" },
-  { label: "Assign ReBAC resource roles", href: "/how-to/build-policies/rebac/building-rebac-policies" },
+  {
+    label: "Assign ReBAC resource roles",
+    href: "/how-to/build-policies/rebac/building-rebac-policies",
+  },
   { label: "Filter audit logs", href: "/how-to/use-audit-logs/types-and-filtering" },
   { label: "Manage policy with GitOps", href: "/integrations/gitops/overview" },
   { label: "Set up the MCP Gateway", href: "/permit-mcp-gateway/guide" },
@@ -125,7 +151,11 @@ export const helpChannels = [
 ];
 
 export const walkthroughActions = [
-  { label: "Start the first walkthrough", href: "/overview/configure-your-first-rbac-policy", primary: true },
+  {
+    label: "Start the first walkthrough",
+    href: "/overview/configure-your-first-rbac-policy",
+    primary: true,
+  },
   { label: "Quickstart", href: "/quickstart" },
 ];
 
@@ -148,7 +178,8 @@ export const walkthroughs = [
   },
   {
     title: "Run your first policy check",
-    description: "Add an enforcement point with permit.check() on the Cloud PDP, change permissions, and test again.",
+    description:
+      "Add an enforcement point with permit.check() on the Cloud PDP, change permissions, and test again.",
     href: "/overview/perform-policy-check-with-cloud-pdp",
   },
   {
@@ -158,7 +189,8 @@ export const walkthroughs = [
   },
   {
     title: "Create an ABAC policy",
-    description: "Define user sets and resource sets from attributes, then write policy rules on them.",
+    description:
+      "Define user sets and resource sets from attributes, then write policy rules on them.",
     href: "/overview/setup-attribute-based-access-control",
   },
   {
@@ -168,17 +200,20 @@ export const walkthroughs = [
   },
   {
     title: "Sync application data",
-    description: "Sync users, tenants, role assignments, resource instances, and relationship tuples.",
+    description:
+      "Sync users, tenants, role assignments, resource instances, and relationship tuples.",
     href: "/overview/sync-applications-data",
   },
   {
     title: "Run advanced authorization queries",
-    description: "Run bulk checks, filter objects, list authorized users, and get user permissions.",
+    description:
+      "Run bulk checks, filter objects, list authorized users, and get user permissions.",
     href: "/overview/advanced-authorization-queries",
   },
   {
     title: "Add access requests and approvals",
-    description: "Build the policy, configure Permit Elements, and embed access requests in your app.",
+    description:
+      "Build the policy, configure Permit Elements, and embed access requests in your app.",
     href: "/overview/access-requests-and-approvals",
   },
 ];

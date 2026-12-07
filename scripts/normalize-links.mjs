@@ -76,7 +76,7 @@ function main() {
   }
 
   console.log(
-    `\n${checkOnly ? "Would rewrite" : "Rewrote"} ${totalRewritten} link(s) across ${filesChanged} file(s) out of ${files.length} scanned.`
+    `\n${checkOnly ? "Would rewrite" : "Rewrote"} ${totalRewritten} link(s) across ${filesChanged} file(s) out of ${files.length} scanned.`,
   );
 
   if (checkOnly && totalRewritten > 0) {

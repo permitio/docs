@@ -15,7 +15,7 @@
  */
 import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { join, isAbsolute, dirname } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -46,7 +46,7 @@ const comparatorsPath = join(
   "playwright-core",
   "lib",
   "utils",
-  "comparators.js"
+  "comparators.js",
 );
 
 if (!existsSync(comparatorsPath)) {
@@ -129,6 +129,6 @@ console.log("");
 console.log(
   anyDiffAboveThreshold
     ? "Some images differ by more than 0.1% of pixels — review above."
-    : "All images identical or within 0.1% pixel diff."
+    : "All images identical or within 0.1% pixel diff.",
 );
 process.exit(anyDiffAboveThreshold ? 1 : 0);

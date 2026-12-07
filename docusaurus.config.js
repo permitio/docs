@@ -1,11 +1,5 @@
-/* eslint-disable spellcheck/spell-checker */
 // @ts-check
 // Note: type annotations allow type checking and IDEs autocompletion
-// require("@babel/register")({
-//   extensions: [".js", ".jsx"],
-//   presets: ["@babel/preset-env", "@babel/preset-react"],
-//   plugins: ["@babel/plugin-transform-modules-commonjs"],
-// });
 
 const path = require("path");
 
@@ -85,7 +79,10 @@ const config = {
         },
         blog: false, // disables docusaurus blog
         theme: {
-          customCss: require.resolve("./src/css/custom.scss"),
+          customCss: [
+            require.resolve("./src/css/tailwind.css"),
+            require.resolve("./src/css/custom.scss"),
+          ],
         },
       },
     ],
@@ -105,9 +102,9 @@ const config = {
       return {
         name: "docusaurus-tailwindcss",
         configurePostCss(postcssOptions) {
-          // Appends TailwindCSS and AutoPrefixer.
-          postcssOptions.plugins.push(require("tailwindcss"));
-          postcssOptions.plugins.push(require("autoprefixer"));
+          // Tailwind v4 adds vendor prefixes itself, and Docusaurus already runs
+          // postcss-preset-env, so autoprefixer is no longer added here.
+          postcssOptions.plugins.push(require("@tailwindcss/postcss"));
           return postcssOptions;
         },
       };
@@ -326,7 +323,7 @@ const config = {
             ["LinkedIn", siteLinks.LINKEDIN, "ri-linkedin-box-fill"],
           ].map(
             ([name, href, icon]) =>
-              `<li><a href="${href}" target="_blank" rel="noopener noreferrer" aria-label="Permit.io on ${name}"><i class="${icon}" aria-hidden="true"></i></a></li>`
+              `<li><a href="${href}" target="_blank" rel="noopener noreferrer" aria-label="Permit.io on ${name}"><i class="${icon}" aria-hidden="true"></i></a></li>`,
           ),
           "</ul>",
         ].join(""),
