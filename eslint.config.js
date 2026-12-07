@@ -6,8 +6,10 @@ const prettierRecommended = require("eslint-plugin-prettier/recommended");
 
 module.exports = defineConfig([
   includeIgnoreFile(path.join(__dirname, ".gitignore"), { gitignoreResolution: true }),
-  // SDK example snippets: CodeBlock.js loads them as raw text and shows them on doc pages.
-  globalIgnores(["src/sdks/"]),
+  // src/sdks/: SDK example snippets that CodeBlock.js loads as raw text for doc pages.
+  // .claude/: local Claude Code worktrees, excluded from git via .git/info/exclude,
+  // which includeIgnoreFile does not read.
+  globalIgnores(["src/sdks/", ".claude/"]),
   {
     files: ["**/*.{js,jsx,mjs,cjs}"],
     ...react.configs.flat.recommended,
