@@ -87,10 +87,33 @@ In Nexus PDP 0.8.5 and later, Nexus PDP forwards to the Permit API that the Perm
   - A request body can be at most 10 MiB, or Nexus PDP answers `413`.
   - At most 64 requests are forwarded at once, and Nexus PDP answers `503` to more.
   - If the Permit API can't be reached, Nexus PDP answers `502`.
+- The legacy `/sdk` routes are not forwarded.
 
-:::note Writes through Nexus PDP don't wait for the change yet
-As of November 2026, a write forwarded through `/facts` returns as soon as the Permit API accepts it. Nexus PDP ignores `X-Wait-timeout` and `X-Timeout-Policy`. The change reaches Nexus PDP through the control plane like any other change, so an authorization check made right after the write can still see the previous data. The legacy `/sdk` routes are not forwarded.
-:::
+### Writes that wait for Nexus PDP to apply them \{#read-your-own-writes}
+
+In Nexus PDP 0.8.4 and later, a write on one of the following `/facts` routes returns once this Nexus PDP has applied the change, as on the container PDP (read-your-own-writes). An authorization check on the same Nexus PDP right after the write sees the change. Other Nexus PDPs in the environment can answer from the previous data until the change reaches them. The same routes under `/v2/facts/{project}/{environment}/` wait too.
+
+- `POST users`, `PUT users/{id}`, and `PATCH users/{id}`
+- `POST tenants`
+- `POST users/{id}/roles` and `DELETE users/{id}/roles`
+- `POST role_assignments` and `DELETE role_assignments`
+- `POST resource_instances` and `PATCH resource_instances/{id}`
+- `POST relationship_tuples`
+
+Nexus PDP never applies a write itself. The Permit API makes the write, and the change reaches Nexus PDP through the control plane like any other change. Nexus PDP holds its answer until it has applied the change or the wait ends. Nexus PDP reads two headers on these writes, as the container PDP does:
+
+| Header | Without the header | Value |
+| --- | --- | --- |
+| `X-Wait-timeout` | `PDP_LOCAL_FACTS_WAIT_TIMEOUT`, `10` by default | Seconds to wait for Nexus PDP to apply the change. `0` doesn't wait. A negative value or `inf` waits with no limit of its own. Nexus PDP ends any wait after about 600 seconds. |
+| `X-Timeout-Policy` | `PDP_LOCAL_FACTS_TIMEOUT_POLICY`, `ignore` by default | The answer when the wait ends before Nexus PDP has applied the change: `ignore` returns the Permit API's answer, and `fail` answers `424`, as the container PDP does. |
+
+- On these routes, an invalid value in either header answers `400` (`INVALID_WAIT_TIMEOUT` or `INVALID_TIMEOUT_POLICY`), and Nexus PDP forwards nothing.
+- A `424` doesn't mean that the write failed. The Permit API made the write, and the change still reaches Nexus PDP.
+- If the Permit API refuses the write, Nexus PDP returns the Permit API's answer at once. If the Permit API's answer doesn't say how many changes the write made, or if 1024 writes are already waiting, Nexus PDP answers at once under the timeout policy.
+- Nexus PDP reads the Permit API's whole answer to these writes before it waits. If that answer doesn't end within the request's 75 seconds, Nexus PDP answers `504` (`API_ANSWER_TIMEOUT`). If the connection fails first, or the answer is over 10 MiB, Nexus PDP answers `502` (`API_ANSWER_BROKEN` or `API_ANSWER_TOO_LARGE`). In these cases, the write may already have been made. The wait starts after Nexus PDP has read the answer, so it adds to the 75 seconds.
+- On these writes, Nexus PDP also sends the Permit API `X-Request-ID`, an ID that Nexus PDP generates, and `X-Permit-Count-Changes: true`, unless `X-Wait-timeout` is `0`. On `DELETE users/{id}/roles` and `DELETE role_assignments`, Nexus PDP adds `return_deleted=true` to the query, as the container PDP does.
+- Other forwarded requests return as soon as the Permit API answers, and Nexus PDP ignores both headers on them.
+- Nexus PDP 0.8.3 forwards these writes but doesn't wait for them, and ignores both headers.
 
 ## Storage and ports
 
@@ -120,6 +143,8 @@ Nexus PDP also uses ports `7002`, `7003`, `8181`, `4222`, and `8222` internally,
 | `EDGE_CHILD_TERMINATION_TIMEOUT_SECS` | `30` | Seconds that OPA and the NATS leaf node have to stop after `SIGTERM` before Nexus PDP sends `SIGKILL`. |
 | `EDGE_WAL_RETENTION_INTERVAL_SECS` | `300` | Seconds between two passes that remove old changes from the event store. In 0.8.0 and later. See [Disk](/concepts/pdp/nexus-pdp-how-it-works#disk). |
 | `EDGE_WAL_RETENTION_MIN_AGE_SECS` | `3600` | Minimum age, in seconds, of a change before Nexus PDP may remove it from the event store. Nexus PDP removes only changes it has applied and that the database it serves covers, and always keeps the newest. In 0.8.0 and later. |
+| `PDP_LOCAL_FACTS_WAIT_TIMEOUT` | `10` | Seconds that a [write that waits](#read-your-own-writes) without an `X-Wait-timeout` header waits for Nexus PDP to apply the change. `0` doesn't wait, and a negative value or `inf` waits with no limit of its own, up to about 600 seconds. Read from the container environment only. A value that is not a number stops Nexus PDP at startup. In 0.8.4 and later. |
+| `PDP_LOCAL_FACTS_TIMEOUT_POLICY` | `ignore` | The answer to a [write that waits](#read-your-own-writes) without an `X-Timeout-Policy` header when the wait ends before Nexus PDP has applied the change: `ignore` returns the Permit API's answer, and `fail` answers `424`. Read from the container environment only. Another value stops Nexus PDP at startup. In 0.8.4 and later. |
 
 Set the Kubernetes `terminationGracePeriodSeconds` to at least `EDGE_DRAIN_TIMEOUT_SECS` plus `EDGE_CHILD_TERMINATION_TIMEOUT_SECS`, which is 40 seconds at the defaults. See [Nexus PDP deployment requirements](/concepts/pdp/nexus-pdp-deployment#deployment-requirements).
 
