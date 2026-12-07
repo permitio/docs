@@ -1,15 +1,15 @@
 ---
 title: Deploy Nexus PDP
 sidebar_label: Deployment
-description: "Run Permit Nexus PDP with Docker or Kubernetes, meet its storage, memory, port, probe, and shutdown requirements, and verify the deployment."
+description: "Run Permit Nexus PDP with Docker or Kubernetes, meet its storage, memory, CPU, port, probe, and shutdown requirements, and verify the deployment."
 sidebar_position: 5
 ---
 
-Run Permit Nexus PDP (`permitio/nexus-pdp`), a self-hosted policy decision point (PDP), with Docker or on Kubernetes, and verify that it answers permission checks. This page lists the storage, memory, port, probe, and shutdown requirements, gives a runnable command and a pod spec, and covers the Nexus PDP logs and security properties an operator needs. For what Nexus PDP is, see [Permit Nexus PDP](/concepts/pdp/nexus-pdp).
+Run Permit Nexus PDP (`permitio/nexus-pdp`), a self-hosted policy decision point (PDP), with Docker or on Kubernetes, and verify that it answers permission checks. This page lists the storage, memory, CPU, port, probe, and shutdown requirements, gives a runnable command and a pod spec, and covers the Nexus PDP logs and security properties an operator needs. For what Nexus PDP is, see [Permit Nexus PDP](/concepts/pdp/nexus-pdp).
 
 ## Prerequisites
 
-- Nexus PDP enabled for your Permit account. Nexus PDP is in early access as of September 2026; to request access, [book a call with Permit](https://www.permit.io/demo).
+- Nexus PDP enabled for your Permit account.
 - The Nexus PDP API key of the Permit environment the Nexus PDP serves. Once Permit activates Nexus PDP for an environment, select that environment in the Permit dashboard and copy the Nexus PDP API key. As of November 2026, the action is named **Copy Nexus PDP API Key**. It is in the user menu and the environment card's menu, and it needs edit permission on the environment. The ordinary environment API key from [Get your API key](/overview/get-api-key) does not work with Nexus PDP: the container fails at startup. Services that query Nexus PDP send the same Nexus PDP API key as their SDK `token` (the `Authorization: Bearer` value); Nexus PDP rejects the environment API key with HTTP `401`. The Permit API (`permit.api`) also accepts the Nexus PDP API key, with the same access as the environment API key, so one SDK client configured with the Nexus PDP API key runs both permission checks and Permit API calls. Protect the Nexus PDP API key as you protect the environment API key.
 - A container platform that provides persistent volumes, such as Kubernetes.
 
@@ -22,13 +22,15 @@ Nexus PDP has operational requirements that the container PDP (the Edge PDP imag
 | Image | `permitio/nexus-pdp`, pinned by digest (`permitio/nexus-pdp@sha256:<digest>`) | `permitio/nexus-pdp` has no `latest` tag, so a pull without a tag fails. Tags can move: `0-beta` moves to each new beta or release build, and a numbered beta tag name can be published again for a later build. A new build can rename configuration variables. See [Nexus PDP configuration reference](/concepts/pdp/nexus-pdp-configuration). |
 | One container per environment | Set `PDP_API_KEY` to the Nexus PDP API key of one Permit environment | Nexus PDP has no multi-environment mode. The Nexus PDP API key binds the container to exactly one environment. |
 | Persistent storage | Mount a persistent volume at `/var/lib/edge-pdp`, which holds the embedded database and the event store at default paths | On ephemeral storage, every restart runs a full cold start with a snapshot transfer of your whole data set. |
-| Memory | 4 GiB to start. An environment with about 20 million facts needs more: its cold start peaked above 5 GiB. | At default storage-engine settings, a container with a few hundred MiB is killed for running out of memory (OOM) at startup. With about 20 million facts, cold start peaked at 5.26 to 6.71 GiB under a 10 GiB limit, and lower limits were not tested. See [Nexus PDP resource footprint](/concepts/pdp/nexus-pdp-how-it-works#resource-footprint) and [Nexus PDP memory benchmarks](/concepts/pdp/nexus-pdp-benchmarks#memory). |
+| Memory limit (`resources.limits.memory`) | 4 GiB to start, and never below 2.5 GiB. An environment with about 20 million facts needs more: its cold start peaked above 5 GiB. | In Nexus PDP 0.8.0 and later, below 2304 MiB Nexus PDP refuses to start and exits with code `78`. Older builds start, and their embedded database can stop applying changes without reporting it. See [Watching for a stalled database](/concepts/pdp/nexus-pdp-how-it-works#stalled-database). A large data set needs more memory during a cold start or a rebuild than afterward, and the container is killed if either passes the limit. With about 20 million facts, cold start peaked at 5.26 to 6.71 GiB under a 10 GiB limit, and lower limits were not tested. See [Nexus PDP resource footprint](/concepts/pdp/nexus-pdp-how-it-works#resource-footprint) and [Nexus PDP memory benchmarks](/concepts/pdp/nexus-pdp-benchmarks#memory). |
+| CPU (`resources.limits.cpu`) | 2 CPUs to start, with the CPU request equal to the limit. Add CPU or instances for a higher check rate | With less CPU than your peak check rate needs, latency rises under load. In the benchmarks, going from 2 to 4 CPUs raised capacity by 1.56 to 1.95 times. See [Size a Nexus PDP deployment](/concepts/pdp/nexus-pdp-benchmarks#sizing). |
 | Volume permissions | The volume is writable by user ID and group ID `10001` | Nexus PDP runs as the non-root user `10001` and cannot write its database or event store. |
+| Credentials directory | `PDP_RUNTIME_DIR` (default `/tmp/edge-pdp`) is a directory that the user Nexus PDP runs as (user ID `10001`) can write, owned by that user or by root (a Kubernetes `emptyDir` mount point is root-owned and writable by every user), not a symbolic link, not on the persistent volume, and used by one Nexus PDP only. On Kubernetes, mount an `emptyDir` with `medium: Memory` there, into the Nexus PDP container only, as in the example below. | Nexus PDP keeps the NATS credentials it receives from the Permit control plane at startup in this directory, never on the persistent volume. Startup fails with an error that names `PDP_RUNTIME_DIR` if Nexus PDP cannot create or write the directory, or if the directory belongs to another user, is a symbolic link, is under `EDGE_DATA_DIR` or `EDGE_DB_PATH`, or is already used by another Nexus PDP. |
 | Exposed ports | `7000` (authorization API) and `7001` (health) only | Other ports bind to loopback inside the container and are not reachable from outside. |
 | Termination grace period | `terminationGracePeriodSeconds: 40` or higher | 40 seconds is the sum of the default shutdown budgets `EDGE_DRAIN_TIMEOUT_SECS` (10) and `EDGE_CHILD_TERMINATION_TIMEOUT_SECS` (30). With a shorter grace period, Kubernetes kills the NATS leaf node before its on-disk event store finishes flushing. |
 | Liveness probe | `GET /health` on port `7001` | A liveness probe on port `7000` fails during the cold start and restarts the container. See [Health and readiness](#health-and-readiness). |
 | Readiness probe | `GET /health/ready` on port `7001` | Traffic reaches a Nexus PDP that cannot answer yet. |
-| Startup probe | Enough time for a cold start of your data set | A cold start takes longer as your data grows. A short startup probe restarts a first boot that is still loading data. |
+| Startup probe | `GET /health/ready` on port `7001`, with `failureThreshold` × `periodSeconds` longer than your cold start plus headroom. A cold start takes longer with more data and fewer CPUs, so time one with your own data set before you set the probe | A cold start takes longer as your data grows. A short startup probe restarts a first boot that is still loading data. |
 
 ## Run Nexus PDP with Docker
 
@@ -40,19 +42,20 @@ docker run -d --name nexus-pdp \
   -e PDP_API_KEY="$NEXUS_PDP_API_KEY" \
   -v nexus-data:/var/lib/edge-pdp \
   --memory 4g \
+  --cpus 2 \
   permitio/nexus-pdp@sha256:<digest>
 ```
 
 ## Kubernetes pod settings for Nexus PDP
 
-This pod-spec excerpt sets the ports, probes, memory request, volume, and shutdown budget from the requirements table. `fsGroup: 10001` makes the mounted volume writable by the non-root user that Nexus PDP runs as. Create the `nexus-pdp-api-key` secret with the environment's Nexus PDP API key under the key `PDP_API_KEY`, which the pod spec reads, reusing the shell variable from the Docker step:
+This pod-spec excerpt sets the ports, probes, CPU and memory requests and limits, volumes, and shutdown budget from the requirements table: the persistent data volume at `/var/lib/edge-pdp`, and an in-memory `emptyDir` at `/tmp/edge-pdp` for `PDP_RUNTIME_DIR`. `fsGroup: 10001` makes the persistent data volume writable by the non-root user that Nexus PDP runs as. Create the `nexus-pdp-api-key` secret with the environment's Nexus PDP API key under the key `PDP_API_KEY`, which the pod spec reads, reusing the shell variable from the Docker step:
 
 ```bash
 kubectl create secret generic nexus-pdp-api-key \
   --from-literal=PDP_API_KEY="$NEXUS_PDP_API_KEY"
 ```
 
-Then size the `nexus-pdp-data` claim for your data set, and add a startup probe with enough time for a cold start:
+Then size the `nexus-pdp-data` claim for your data set (see [Disk](/concepts/pdp/nexus-pdp-how-it-works#disk)), and set the startup probe's `failureThreshold` from a timed cold start of your data set. A startup probe shorter than your cold start restarts the container before the cold start finishes, so treat the excerpt's `failureThreshold: 30` (300 s) as a placeholder:
 
 ```yaml
 terminationGracePeriodSeconds: 40
@@ -66,6 +69,10 @@ containers:
       - containerPort: 7001 # health
     resources:
       requests:
+        cpu: "2"
+        memory: 4Gi
+      limits:
+        cpu: "2"
         memory: 4Gi
     env:
       - name: PDP_API_KEY
@@ -77,13 +84,23 @@ containers:
       httpGet: { path: /health, port: 7001 }
     readinessProbe:
       httpGet: { path: /health/ready, port: 7001 }
+    startupProbe:
+      httpGet: { path: /health/ready, port: 7001 }
+      periodSeconds: 10
+      failureThreshold: 30 # 300 s: set from a timed cold start of your data set
     volumeMounts:
       - name: nexus-data
         mountPath: /var/lib/edge-pdp
+      - name: nexus-runtime # NATS credentials, kept in memory
+        mountPath: /tmp/edge-pdp
 volumes:
   - name: nexus-data
     persistentVolumeClaim:
       claimName: nexus-pdp-data
+  - name: nexus-runtime
+    emptyDir:
+      medium: Memory
+      sizeLimit: 1Mi
 ```
 
 :::tip Run Nexus PDP locally on macOS
@@ -102,10 +119,12 @@ Nexus PDP serves health endpoints on the management port, `7001`. Point every pr
 | Endpoint | Authentication | Behavior |
 | --- | --- | --- |
 | `GET /health` | None | Always returns `200` and the status of each component. Answers during startup, including a cold start. |
-| `GET /health/ready` | None | Returns `200` only when every component that gates readiness is up, and `503` otherwise. |
+| `GET /health/ready` | None | Returns `200` only when every component that gates readiness is up, and `503` otherwise. In Nexus PDP 0.8.1 and later, it also returns `200` once Nexus PDP serves, while it [serves stale data](/concepts/pdp/nexus-pdp-offline-mode#stale-serving). |
 | `GET /health/detail` | Bearer token equal to `PDP_API_KEY` | Returns full diagnostic detail for each component. |
 
-Nine components gate readiness: the control-plane link (`nats_leaf`), the four sync planes (`wal_mirror`, `kv_source`, `policy_files_source`, `policy_data_source`), the embedded database (`embedded_db`), Open Policy Agent (OPA) (`opa`), and both loopback servers (`query_loopback`, `bundle_server`).
+In Nexus PDP 0.8.1 and later, ten components gate readiness at startup: the NATS leaf node (`nats_leaf`), its link to the control plane (`hub_link`), the four sync planes (`wal_mirror`, `kv_source`, `policy_files_source`, `policy_data_source`), the embedded database (`embedded_db`), Open Policy Agent (OPA) (`opa`), and both loopback servers (`query_loopback`, `bundle_server`). In Nexus PDP 0.8.0 and earlier, nine components gate readiness: the same list without `hub_link`, where `nats_leaf` also reports the link to the control plane.
+
+In Nexus PDP 0.8.1 and later, losing the control plane does not turn readiness off once Nexus PDP serves. When `hub_link`, `wal_mirror`, or `kv_source` goes down, `GET /health/ready` keeps returning `200` with `"state": "serving_stale"`. Any other gating component going down returns `503`, and so does `hub_link` reading `rejected`, when the control plane refuses this Nexus PDP. See [Stale serving while the control plane is unreachable](/concepts/pdp/nexus-pdp-offline-mode#stale-serving). Nexus PDP 0.8.0 and earlier report not ready when they lose the control plane.
 
 :::warning Probe port 7001, not port 7000
 The Nexus PDP authorization port, `7000`, also answers `GET /health` and `GET /healthy`. Nexus PDP keeps `/healthy` so tooling written for the container PDP works. Don't point probes at port `7000`:
@@ -122,11 +141,11 @@ Call `GET /health/detail` on port `7001` with the header `Authorization: Bearer 
 
 - restart counts and exit codes for the OPA and NATS leaf node child processes,
 - the Nexus PDP's position in the change stream compared with the oldest change the control plane still holds,
-- whether the Nexus PDP is serving stale data, and for how long,
+- whether the Nexus PDP is serving stale data, and for how long (in Nexus PDP 0.8.1 and later, the fields `state`, `stale_on`, `stale_seconds`, and `stale_limit_exceeded`; see [Health fields that report staleness](/concepts/pdp/nexus-pdp-offline-mode#health-fields)),
 - whether decision-log shipping is configured and working.
 
-:::note Staleness and decision-log failures do not gate Nexus PDP readiness
-A Nexus PDP that serves stale data, or that cannot ship decision logs, stays ready and keeps answering authorization queries.
+:::note Staleness and decision-log failures do not gate Nexus PDP readiness by default
+A Nexus PDP that serves stale data, or that cannot ship decision logs, stays ready and keeps answering authorization queries. In Nexus PDP 0.8.1 and later, you can make a stale Nexus PDP report not ready after a time you choose with `PDP_MAX_STALE_SECS`. See [Limit how long a stale Nexus PDP stays ready](/concepts/pdp/nexus-pdp-offline-mode#max-stale).
 :::
 
 ## Logs
@@ -150,18 +169,18 @@ Four properties of the container decide how you place, scope, and isolate a Nexu
 
 | Property | What it means for your deployment |
 |---|---|
-| [Request authentication](#request-authentication) | Every caller needs the container's own `PDP_API_KEY`. The key also has environment-level access to the Permit API, so give it the same protection as the environment API key. |
+| [Request authentication](#request-authentication) | Every caller needs the container's own Nexus PDP API key. The key also has environment-level access to the Permit API, so give it the same protection as the environment API key. |
 | [One environment per container](#one-environment) | Run one container per Permit environment, and route each service to the container for its environment. |
 | [Child process isolation](#child-process-environment) | Variables you set on the container do not all reach OPA and the NATS leaf node. Set Nexus PDP variables, not OPA or NATS variables. |
-| [Blast radius](#blast-radius) | A compromised container exposes one environment. Apply the network policy and secret scope of that environment to it. |
+| [Blast radius](#blast-radius) | A compromised container started with `PDP_API_KEY` exposes one environment. A container started with a project or organization API key also holds that key, which reaches every environment of its project or organization. Apply the network policy and secret scope that match the key you start the container with. |
 
 ### Request authentication uses the container's own API key \{#request-authentication}
 
-Nexus PDP compares the bearer token on each authorization request, in constant time, with the container's `PDP_API_KEY`. The Nexus PDP binary does not include a Permit API client, so Nexus PDP never contacts the Permit API to authenticate or authorize a request.
+Nexus PDP compares the bearer token on each authorization request, in constant time, with its own Nexus PDP API key: the `PDP_API_KEY` value, or the key it got at startup with a project or organization API key. Nexus PDP never contacts the Permit API to authenticate a request or to answer an authorization request. In Nexus PDP 0.8.3 and later, Nexus PDP calls the Permit API outside the decision path: at startup when it starts with a project or organization API key (see [Start with a project or organization API key](/concepts/pdp/nexus-pdp-configuration#start-with-a-project-or-organization-api-key)), and when it relays a request that a service sends to `/cloud` or `/facts`.
 
 ### One Nexus PDP container serves one environment \{#one-environment}
 
-Nexus PDP fixes its environment at startup from `PDP_API_KEY`, and accepts only that key. Any other key, including the environment API key of the same environment, does not authenticate against the container, and a caller cannot direct a request at data outside the container's environment.
+Nexus PDP fixes its environment at startup from its Nexus PDP API key, and accepts only that key. Any other key, including the environment API key of the same environment, does not authenticate against the container, and a caller cannot direct a request at data outside the container's environment.
 
 ### Child processes start with a cleared environment \{#child-process-environment}
 
@@ -169,14 +188,16 @@ Nexus PDP starts OPA and the NATS leaf node with an empty environment, except fo
 
 Nexus PDP writes credential files with `0600` permissions, creates them without following symbolic links, and references them by path in generated configuration files.
 
-### A compromised Nexus PDP exposes one environment \{#blast-radius}
+### What a compromised Nexus PDP exposes \{#blast-radius}
 
-A Nexus PDP container holds the data and credentials of its own environment only. An attacker who controls one Nexus PDP container gets that environment's authorization data, not data from other environments.
+A Nexus PDP container started with `PDP_API_KEY` holds the data and credentials of its own environment only. An attacker who controls that Nexus PDP container gets that environment's authorization data, not data from other environments.
+
+A Nexus PDP started with `PDP_PROJECT_API_KEY` or `PDP_ORG_API_KEY` keeps that key in its environment variables for as long as it runs. The key has write access to every environment of its project or organization, so an attacker who controls that container can reach those environments through the Permit API. See [Start with a project or organization API key](/concepts/pdp/nexus-pdp-configuration#start-with-a-project-or-organization-api-key).
 
 ## Next steps \{#related-documentation}
 
 - [Nexus PDP configuration reference](/concepts/pdp/nexus-pdp-configuration): environment variables for storage, ports, logging, and memory
 - [How Nexus PDP syncs data](/concepts/pdp/nexus-pdp-how-it-works): sync, consistency, cold start, and sizing
-- [Nexus PDP architecture](/concepts/pdp/nexus-pdp-architecture): the processes and ports inside the container
 - [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity): supported endpoints and capabilities
+- [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks): measured check latency and capacity, and how to size a deployment
 - [Monitor PDPs](/how-to/monitoring-pdps): PDP fleet visibility in the Permit dashboard
