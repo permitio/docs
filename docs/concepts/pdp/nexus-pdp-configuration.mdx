@@ -1,7 +1,7 @@
 ---
 title: Nexus PDP configuration reference
 sidebar_label: Configuration
-description: "Look up the environment variables that configure Permit Nexus PDP (permitio/nexus-pdp): credentials, storage, ports, logging, offline mode, and storage-engine tuning."
+description: "Look up the environment variables that configure Permit Nexus PDP (permitio/nexus-pdp): credentials, request forwarding to the Permit API, storage, ports, logging, offline mode, and storage-engine tuning."
 sidebar_position: 7
 ---
 
@@ -22,7 +22,7 @@ The container PDP (the Edge PDP image `permitio/pdp-v2`) uses a different set of
 | `PDP_ORG_API_KEY` | None | An organization API key. Use it with `PDP_ACTIVE_PROJECT` and `PDP_ACTIVE_ENV` instead of `PDP_API_KEY`. In 0.8.3 and later. |
 | `PDP_ACTIVE_PROJECT` | None | The ID or key of the project, with `PDP_ORG_API_KEY`. Ignored with `PDP_PROJECT_API_KEY`. In 0.8.3 and later. |
 | `PDP_ACTIVE_ENV` | None | The ID or key of the environment this Nexus PDP serves, with `PDP_PROJECT_API_KEY` or `PDP_ORG_API_KEY`. In 0.8.3 and later. |
-| `PDP_BACKEND_URL` | `https://api.permit.io` | The Permit API that Nexus PDP asks for the environment's Nexus PDP API key when it starts with a project or organization key. It must use `https`, except for `localhost` and loopback addresses, and can't include credentials, a query, or a fragment. Nexus PDP checks the value at startup even when you set `PDP_API_KEY`, and an invalid value stops it. In 0.8.3 and later. |
+| `PDP_BACKEND_URL` | `https://api.permit.io` | The Permit API that Nexus PDP asks for the environment's Nexus PDP API key when it starts with a project or organization key. It must use `https`, except for `localhost` and loopback addresses, and can't include credentials, a query, or a fragment. Nexus PDP checks the value at startup even when you set `PDP_API_KEY`, and an invalid value stops it. In 0.8.3 and later. Nexus PDP 0.8.3 and 0.8.4 also [forward `/cloud` and `/facts` requests](#requests-forwarded-to-the-permit-api) to `PDP_BACKEND_URL`. In 0.8.5 and later, `PDP_BACKEND_URL` doesn't change where Nexus PDP forwards them. |
 
 The Nexus PDP API key, set as `PDP_API_KEY` or fetched with a project or organization API key, is the only credential Nexus PDP uses once it runs. The Nexus PDP API key:
 
@@ -69,6 +69,62 @@ If Nexus PDP cannot get the Nexus PDP API key, it stops at startup. For a refusa
 
 If the Permit API is unreachable or busy, Nexus PDP retries for up to two minutes, then stops so that your orchestrator restarts it.
 
+## Requests forwarded to the Permit API
+
+In Nexus PDP 0.8.3 and later, Nexus PDP forwards two families of requests to the Permit API, as the container PDP does. SDKs that send writes through the PDP, such as with `proxy_facts_via_pdp`, work against Nexus PDP. Nexus PDP 0.8.2 and earlier don't serve these routes.
+
+In Nexus PDP 0.8.5 and later, Nexus PDP forwards to the Permit API that the Permit control plane names when Nexus PDP signs up: `https://api.permit.io` for Permit's cloud. No environment variable sets that URL, and `PDP_BACKEND_URL` doesn't change it. When a later sign-up names another URL, Nexus PDP uses it without a restart. Until the control plane names a Permit API, Nexus PDP answers every forwarded request that carries the Nexus PDP API key with `503` (`API_URL_UNKNOWN`) and sends nothing. Nexus PDP 0.8.3 and 0.8.4 forward to `PDP_BACKEND_URL`.
+
+| Request to Nexus PDP | Forwarded to |
+| --- | --- |
+| `/cloud/{path}` | `{Permit API}/v1/{path}` |
+| `/facts/{path}` | `{Permit API}/v2/facts/{project}/{environment}/{path}`, for this Nexus PDP's own project and environment |
+| `/v2/facts/{project}/{environment}/{path}` | The same as `/facts/{path}`. Nexus PDP uses its own project and environment, whatever the request names. |
+
+- A request to these routes must carry the environment's Nexus PDP API key as its bearer token, as for the authorization API: the `PDP_API_KEY` value, or the Nexus PDP API key that Nexus PDP got with a [project or organization API key](#start-with-a-project-or-organization-api-key). Without that key, Nexus PDP answers `401`, with no body, and sends nothing to the Permit API.
+- Nexus PDP forwards the request's method, path, query string, and body. Of the request's headers, Nexus PDP forwards only `Authorization` and `Content-Type`. A [write that waits](#read-your-own-writes) also carries headers that Nexus PDP adds.
+- Nexus PDP returns the Permit API's answer unchanged, apart from connection (hop-by-hop) headers and `Set-Cookie` and `Strict-Transport-Security`, which describe the Permit API's own host. Nexus PDP removes those headers. The Permit API's own `Access-Control-*` headers pass through unchanged, but Nexus PDP adds no cross-origin resource sharing (CORS) headers of its own, so a browser can't call these routes cross-origin. See [Cross-origin requests on Nexus PDP](/concepts/pdp/nexus-pdp-feature-parity#cors).
+- Nexus PDP accepts `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, and `DELETE` on these routes, and answers `405`, with no body, to other methods.
+- The legacy `/sdk` routes are not forwarded.
+
+Forwarding has its own HTTP client and limits, so a slow or unreachable Permit API never delays authorization checks. When forwarding hits one of these conditions, Nexus PDP answers by itself, with a JSON body that holds `error_code` and `message`:
+
+| Condition | Nexus PDP answers |
+| --- | --- |
+| The Permit API hasn't started its answer within 75 seconds | `504` (`API_TIMEOUT`). If the answer has started by then, Nexus PDP closes the connection before the answer ends, except on a [write that waits](#read-your-own-writes). |
+| The request body is over 10 MiB | `413` (`BODY_TOO_LARGE`) |
+| 64 requests are already being forwarded | `503` (`PROXY_BUSY`) |
+| The Permit API can't be reached | `502` (`API_UNREACHABLE`) |
+| In 0.8.5 and later, the control plane hasn't named a Permit API | `503` (`API_URL_UNKNOWN`), and Nexus PDP sends nothing |
+| A `/facts` request comes in before Nexus PDP has read its project from the Permit API, and that read fails or takes more than 10 seconds, including when the Permit API can't be reached | `503` (`PROJECT_UNAVAILABLE`). The next `/facts` request reads the project again. |
+| The path leaves its route through `.` or `..` segments, or holds `%2F`, `%5C`, or `%2E` (an encoded `/`, `\`, or `.`) | `400` (`PATH_OUTSIDE_ROUTE`) |
+
+### Writes that wait for Nexus PDP to apply them \{#read-your-own-writes}
+
+In Nexus PDP 0.8.4 and later, a write on one of the following `/facts` routes returns once this Nexus PDP has applied the change, as on the container PDP (read-your-own-writes). An authorization check on the same Nexus PDP right after the write sees the change. Other Nexus PDPs in the environment can answer from the previous data until the change reaches them. The same routes under `/v2/facts/{project}/{environment}/` wait too.
+
+- `POST users`, `PUT users/{id}`, and `PATCH users/{id}`
+- `POST tenants`
+- `POST users/{id}/roles` and `DELETE users/{id}/roles`
+- `POST role_assignments` and `DELETE role_assignments`
+- `POST resource_instances` and `PATCH resource_instances/{id}`
+- `POST relationship_tuples`
+
+Nexus PDP never applies a write itself. The Permit API makes the write, and the change reaches Nexus PDP through the control plane like any other change. Nexus PDP holds its answer until it has applied the change or the wait ends. Nexus PDP reads two headers on these writes, as the container PDP does:
+
+| Header | Without the header | Value |
+| --- | --- | --- |
+| `X-Wait-timeout` | `PDP_LOCAL_FACTS_WAIT_TIMEOUT`, `10` by default | Seconds to wait for Nexus PDP to apply the change. `0` doesn't wait. A negative value or `inf` waits with no limit of its own. Nexus PDP ends any wait after about 600 seconds. |
+| `X-Timeout-Policy` | `PDP_LOCAL_FACTS_TIMEOUT_POLICY`, `ignore` by default | The answer when the wait ends before Nexus PDP has applied the change: `ignore` returns the Permit API's answer, and `fail` answers `424`, as the container PDP does. |
+
+- On these routes, an invalid value in either header answers `400` (`INVALID_WAIT_TIMEOUT` or `INVALID_TIMEOUT_POLICY`), and Nexus PDP forwards nothing.
+- A `424` doesn't mean that the write failed. The Permit API made the write, and the change still reaches Nexus PDP.
+- If the Permit API refuses the write, Nexus PDP returns the Permit API's answer at once. If the Permit API's answer doesn't say how many changes the write made, or if 1024 writes are already waiting, Nexus PDP answers at once under the timeout policy.
+- Nexus PDP reads the Permit API's whole answer to these writes before it waits. If that answer doesn't end within the request's 75 seconds, Nexus PDP answers `504` (`API_ANSWER_TIMEOUT`). If the connection fails first, or the answer is over 10 MiB, Nexus PDP answers `502` (`API_ANSWER_BROKEN` or `API_ANSWER_TOO_LARGE`). In these cases, the write may already have been made. The wait starts after Nexus PDP has read the answer, so it adds to the 75 seconds.
+- On these writes, Nexus PDP also sends the Permit API `X-Request-ID`, an ID that Nexus PDP generates, and `X-Permit-Count-Changes: true`, unless `X-Wait-timeout` is `0`. On `DELETE users/{id}/roles` and `DELETE role_assignments`, Nexus PDP adds `return_deleted=true` to the query, as the container PDP does.
+- Other forwarded requests return as soon as the Permit API answers, and Nexus PDP ignores both headers on them.
+- Nexus PDP 0.8.3 forwards these writes but doesn't wait for them, and ignores both headers.
+
 ## Storage and ports
 
 | Variable | Default | Description |
@@ -97,6 +153,8 @@ Nexus PDP also uses ports `7002`, `7003`, `8181`, `4222`, and `8222` internally,
 | `EDGE_CHILD_TERMINATION_TIMEOUT_SECS` | `30` | Seconds that OPA and the NATS leaf node have to stop after `SIGTERM` before Nexus PDP sends `SIGKILL`. |
 | `EDGE_WAL_RETENTION_INTERVAL_SECS` | `300` | Seconds between two passes that remove old changes from the event store. In 0.8.0 and later. See [Disk](/concepts/pdp/nexus-pdp-how-it-works#disk). |
 | `EDGE_WAL_RETENTION_MIN_AGE_SECS` | `3600` | Minimum age, in seconds, of a change before Nexus PDP may remove it from the event store. Nexus PDP removes only changes it has applied and that the database it serves covers, and always keeps the newest. In 0.8.0 and later. |
+| `PDP_LOCAL_FACTS_WAIT_TIMEOUT` | `10` | Seconds that a [write that waits](#read-your-own-writes) without an `X-Wait-timeout` header waits for Nexus PDP to apply the change. `0` doesn't wait, and a negative value or `inf` waits with no limit of its own, up to about 600 seconds. Read from the container environment only. A value that is not a number stops Nexus PDP at startup. In 0.8.4 and later. |
+| `PDP_LOCAL_FACTS_TIMEOUT_POLICY` | `ignore` | The answer to a [write that waits](#read-your-own-writes) without an `X-Timeout-Policy` header when the wait ends before Nexus PDP has applied the change: `ignore` returns the Permit API's answer, and `fail` answers `424`. Read from the container environment only. Another value stops Nexus PDP at startup. In 0.8.4 and later. |
 
 Set the Kubernetes `terminationGracePeriodSeconds` to at least `EDGE_DRAIN_TIMEOUT_SECS` plus `EDGE_CHILD_TERMINATION_TIMEOUT_SECS`, which is 40 seconds at the defaults. See [Nexus PDP deployment requirements](/concepts/pdp/nexus-pdp-deployment#deployment-requirements).
 
