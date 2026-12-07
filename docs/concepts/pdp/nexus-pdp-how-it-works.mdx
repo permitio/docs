@@ -15,7 +15,7 @@ The NATS leaf node inside the Nexus PDP container keeps a persistent connection 
 
 | Plane | Carries |
 | --- | --- |
-| **Change stream** | Transactions of authorization data: users, tenants, resource instances, and relationship tuples |
+| **Change stream** | Transactions of authorization data: users, tenants, resource instances, role assignments, and relationship tuples |
 | **Policy files** | The compiled Rego bundle that Open Policy Agent (OPA) evaluates |
 | **Policy schema** | Role and permission definitions from your policy |
 | **Snapshot** | A one-time bulk transfer of the whole data set, used only during a cold start |
@@ -115,22 +115,22 @@ Nexus PDP avoids per-request work that depends on other systems:
 - **The managed Cloud PDP's evaluation core.** Nexus PDP is built from the same authorization libraries as the managed Cloud PDP.
 
 :::note Measured Nexus PDP latency and capacity
-For measured server-side latency, per-pod capacity, and scale-out on RBAC and ReBAC checks, see [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks). On one 2 CPU pod, an RBAC check measured P99 5.59 ms at about 56 req/s, and the pod sustained 658 req/s.
+For measured server-side latency, per-pod capacity, and scale-out on RBAC and ReBAC checks, see [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks). On one 2 CPU pod, an RBAC check measured P99 5.59 ms at about 56 req/s, and the pod sustained 658 req/s. Going from 2 to 4 CPU raised capacity by 1.56 to 1.95 times. Each Nexus PDP instance answers from its own full copy of the data, so you add capacity with more CPU or more instances. To plan how many instances to run, see [Size a Nexus PDP deployment](/concepts/pdp/nexus-pdp-benchmarks#sizing).
 :::
 
 ## Resource footprint
 
-Nexus PDP stores authorization data in a different place than the container PDP, which changes how you size the container.
+Nexus PDP stores authorization data in a different place than the container PDP, which changes how you size the container. Memory and disk follow your data set. CPU and the number of instances follow your check rate: see [Size a Nexus PDP deployment](/concepts/pdp/nexus-pdp-benchmarks#sizing).
 
 | | Container PDP (`pdp-v2`) | Nexus PDP (`nexus-pdp`) |
 | --- | --- | --- |
 | Authorization data | In OPA's in-memory document | On disk, in an embedded database |
-| Memory as data grows | Grows with your data set | Cache sized from the container's memory limit; at least 2304 MiB in 0.8.0 and later |
+| Memory as data grows | Grows with your data set | Cache sized from the container's memory limit; at least 2304 MiB in 0.8.0 and later. Peaks while Nexus PDP loads a snapshot |
 | Processes | Rust API server, Python OPAL client (Horizon), and OPA | Rust binary, NATS leaf node, and OPA |
 | Python runtime | Required, for the Open Policy Administration Layer (OPAL) client | Not present |
 | Persistent storage | Not required | Required |
 
-On the container PDP, your authorization data is raw JSON in memory. The [OPA policy performance documentation](https://www.openpolicyagent.org/docs/policy-performance) states that raw JSON in OPA uses about 20 times the memory of the same data in a compact on-disk form. On Nexus PDP, the data set lives on disk in a compact form. The embedded database sizes its cache and write buffers from the container's memory limit, not from settings you choose. See [Nexus PDP storage engine settings](/concepts/pdp/nexus-pdp-configuration#storage-engine).
+On the container PDP, your authorization data is raw JSON in memory. The [OPA policy performance documentation](https://www.openpolicyagent.org/docs/policy-performance) states that raw JSON in OPA uses about 20 times the memory of the same data in a compact on-disk form. On Nexus PDP, the data set lives on disk in a compact form. The embedded database sizes its cache and write buffers from the container's memory limit, not from settings you choose. See [Nexus PDP storage engine settings](/concepts/pdp/nexus-pdp-configuration#storage-engine). Memory still grows with the data set, and peaks while Nexus PDP loads a snapshot: during a cold start, and during a [rebuild](#self-healing), when the old database keeps serving with its cache while the new one loads. In the [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks#memory), memory in use while serving checks was about 0.14 to 0.18 GiB with a small data set and a 4 GiB memory limit. With about 20 million facts and a 10 GiB memory limit, memory peaked at about 2.2 to 3.1 GiB while serving checks, and at about 5.3 to 6.7 GiB while a pod loaded its snapshot at startup, so a 4 GiB memory limit would not fit these peaks. Lower limits were not tested with that data set. The embedded database sizes its read cache from the memory limit, so memory in use, its peaks, and latency under a lower limit may differ. Memory was sampled every 15 seconds, so the peaks are lower bounds.
 
 :::caution Never give Nexus PDP less than 2.5 GiB of memory
 Below 2304 MiB (2.25 GiB), the embedded database can stop applying changes for good under a sustained write load, such as a large cold start or a backlog of changes. Nexus PDP then keeps answering from the data it already has, but later changes to your policy data don't take effect.
@@ -158,14 +158,18 @@ Restart the container to recover, and raise its memory limit if a stall happens 
 
 ### Disk
 
-Two Nexus PDP paths must be on persistent storage: the embedded database (`EDGE_DB_PATH`) and the event store (`EDGE_DATA_DIR`). Plan for about twice the size of your data set, plus headroom. During a rebuild, the old and new database copies exist on disk together until Nexus PDP swaps in the new copy.
+Two Nexus PDP paths must be on persistent storage: the embedded database (`EDGE_DB_PATH`) and the event store (`EDGE_DATA_DIR`). At the default paths, both are on the volume mounted at `/var/lib/edge-pdp`. Size the volume from your snapshot size, plus headroom. You don't see the snapshot size before the first cold start, so for a first estimate use a measured data point: in the [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks#memory), with about 20 million facts, the data directory reached 7.44 GiB. That figure comes from the beta build `0.7.0-beta.50`, which copies the snapshot's files during a cold start, so a cold start on Nexus PDP 0.8.1 and later can peak lower. No rebuild ran in those measurements, and a rebuild needs room for one more database copy, so give the volume more than that, then monitor free space after the first cold start.
+
+- **During a cold start**, the volume holds the snapshot as Nexus PDP receives it and the database built from it. In Nexus PDP 0.8.1 and later, Nexus PDP moves the snapshot's files into the new database instead of copying them, so a cold start needs about two times the snapshot, plus room for the database's own files. Nexus PDP 0.8.0 and earlier also keep an unpacked copy of the snapshot's files, so a cold start needs about three times the snapshot.
+- **After a killed cold start**, for example one killed by the memory limit or a short startup probe, Nexus PDP 0.8.1 and later clean up on the next start. Every start removes the unpacked files and the received snapshot that the killed cold start left. Nexus PDP removes the killed cold start's partial database before its next cold start, or after its next successful start. Don't empty the volume: emptying it also removes the old database, which Nexus PDP can serve stale while it cold-starts. Nexus PDP 0.8.0 and earlier leave the killed cold start's copies on the volume, and each new attempt writes new ones. On those builds, if restarts fill the volume, fix the cause, then empty the volume so the next start runs a clean cold start.
+- **During a [rebuild](#self-healing)**, and during a restart that serves the old database stale while it cold-starts, the old database stays on the volume until Nexus PDP swaps in the new copy. In Nexus PDP 0.8.1 and later, Nexus PDP first checks that about 2.2 times the old database's size is free: the new copy plus 20%, and the snapshot as it is received. Size the volume at a little over 3.2 times the snapshot. If `EDGE_DB_PATH` is on a volume of its own, about 2.2 times the snapshot is enough on that volume, and the snapshot as it is received goes on the `EDGE_DATA_DIR` volume. Without the room, a rebuild doesn't run, and Nexus PDP keeps serving the old database, stale, and reports `rebuild_blocked` (see [Health fields that report staleness](/concepts/pdp/nexus-pdp-offline-mode#health-fields)). A restart without the room removes the old database and cold-starts with the port closed. For Nexus PDP 0.8.0 and earlier, give the volume at least four times the snapshot size.
 
 The event store keeps a durable local copy of the changes Nexus PDP receives. In Nexus PDP 0.8.0 and later, Nexus PDP removes changes from it that it has applied, that the database it serves already covers, and that are at least an hour old (`EDGE_WAL_RETENTION_MIN_AGE_SECS`). It checks every 5 minutes (`EDGE_WAL_RETENTION_INTERVAL_SECS`), and always keeps the newest change. It never removes a change it hasn't applied, and removes nothing while it can't confirm that the database covers the changes. The event store can still grow, for example behind a change that stays unapplied, so monitor free space on the volume. A database built by an older build can keep every change until Nexus PDP next runs a cold start. Older builds keep every change, with no age or size limit.
 
 ## Next steps \{#related-documentation}
 
 - [Permit Nexus PDP](/concepts/pdp/nexus-pdp): what Nexus PDP is and when to choose it
-- [Nexus PDP architecture](/concepts/pdp/nexus-pdp-architecture): the processes and ports inside the container
 - [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity): supported endpoints and capabilities
+- [Nexus PDP benchmarks](/concepts/pdp/nexus-pdp-benchmarks): measured check latency and capacity, and how to size a deployment
 - [Deploy Nexus PDP](/concepts/pdp/nexus-pdp-deployment): storage, probes, logs, and the security model
 - [Nexus PDP configuration reference](/concepts/pdp/nexus-pdp-configuration): environment variables
