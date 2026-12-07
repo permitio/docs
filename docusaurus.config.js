@@ -1,10 +1,5 @@
 // @ts-check
 // Note: type annotations allow type checking and IDEs autocompletion
-// require("@babel/register")({
-//   extensions: [".js", ".jsx"],
-//   presets: ["@babel/preset-env", "@babel/preset-react"],
-//   plugins: ["@babel/plugin-transform-modules-commonjs"],
-// });
 
 const path = require("path");
 
