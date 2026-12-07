@@ -153,7 +153,9 @@ const sidebars = {
                 "concepts/pdp/nexus-pdp-how-it-works",
                 "concepts/pdp/nexus-pdp-feature-parity",
                 "concepts/pdp/nexus-pdp-deployment",
+                "concepts/pdp/nexus-pdp-offline-mode",
                 "concepts/pdp/nexus-pdp-configuration",
+                "concepts/pdp/nexus-pdp-benchmarks",
               ],
             },
           ],
@@ -443,6 +445,22 @@ const sidebars = {
             },
           ],
         },
+      ],
+    },
+    // Use case that combines the gateways and the Permit platform for fleets
+    // of AI coding agents.
+    {
+      type: "category",
+      label: "Software Factory Security",
+      className: "category-as-header",
+      collapsed: false,
+      collapsible: false,
+      items: [
+        "software-factory-security/index",
+        "software-factory-security/reference-architecture",
+        "software-factory-security/rollout",
+        "software-factory-security/policies",
+        "software-factory-security/compliance",
       ],
     },
     {
@@ -761,6 +779,7 @@ const sidebars = {
           label: "Proxies & API Gateways",
           items: [
             "integrations/gateways/aws-api-gateway",
+            "integrations/gateways/envoy",
             "integrations/gateways/kong",
             "integrations/gateways/mulesoft",
             "integrations/gateways/nginx",
@@ -876,7 +895,6 @@ const sidebars = {
                 },
               ],
             },
-            "api/pdp-webhooks",
             {
               type: "doc",
               id: "how-to/monitoring-pdps/monitoring-pdps",
