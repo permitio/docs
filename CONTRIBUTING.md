@@ -38,6 +38,8 @@ cd permit-docs
 yarn
 ```
 
+Installing needs macOS, Windows, or x86_64 Linux with glibc 2.35 or newer. On other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, the install script of the `@untitaker/hyperlink` link checker finds no prebuilt binary and the install fails.
+
 1. Start the Local Server
 
 ```bash
