@@ -42,8 +42,11 @@ export default function GitHubExamples() {
     )
       .then((response) => response.json())
       .then((data) => {
+        if (!Array.isArray(data.items)) {
+          console.error("Error fetching repos:", data.message);
+          return;
+        }
         setRepos(data.items);
-        setTotalCount(data.total_count);
       })
       .catch((error) => console.error("Error fetching repos:", error));
   }, []);
