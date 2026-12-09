@@ -1,4 +1,3 @@
-/* eslint-disable spellcheck/spell-checker */
 // Permit customisation of the DocCard presentation layer.
 // Upstream DocCard (index.js) still resolves href, title and description; this
 // replaces only the card markup: an optional `item.svgIcon` (a Remixicon <i>)

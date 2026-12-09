@@ -1,7 +1,14 @@
 import React from "react";
-import PropTypes from "prop-types";
 import "./WhatsNext.css";
 
+/**
+ * Closing "what's next" box for a tutorial step, with a progress bar.
+ *
+ * @param {object} props
+ * @param {number} props.progress Progress percentage, 0 to 100.
+ * @param {string} [props.customText] Text under the progress bar.
+ * @param {import("react").ReactNode} [props.children] MDX or other React elements to render.
+ */
 function WhatsNext({ progress, customText = "Keep going! You’re doing great!", children }) {
   return (
     <div className={"container-whats-next"}>
@@ -19,11 +26,5 @@ function WhatsNext({ progress, customText = "Keep going! You’re doing great!",
     </div>
   );
 }
-
-WhatsNext.propTypes = {
-  progress: PropTypes.number.isRequired, // Progress percentage
-  customText: PropTypes.string, // Optional custom text
-  children: PropTypes.node, // MDX or other React elements to render
-};
 
 export default WhatsNext;

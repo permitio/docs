@@ -44,7 +44,6 @@ async function waitForImages(page) {
     const height = document.documentElement.scrollHeight;
     for (let y = 0; y < height; y += step) {
       window.scrollTo(0, y);
-      // eslint-disable-next-line no-await-in-loop
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
     window.scrollTo(0, 0);
@@ -65,7 +64,7 @@ async function waitForImages(page) {
           // whole capture - 4s is generous for a same-origin/static asset.
           setTimeout(resolve, 4000);
         });
-      })
+      }),
     );
   });
 
@@ -96,16 +95,22 @@ for (const keyPage of KEY_PAGES) {
         const expectedStatus = keyPage.expectedStatus ?? 200;
         const response = await page.goto(siteUrl + keyPage.path);
         if (!response || (response.status() >= 400 && response.status() !== expectedStatus)) {
-          throw new Error(`HTTP ${response ? response.status() : "no response"} for ${keyPage.path}`);
+          throw new Error(
+            `HTTP ${response ? response.status() : "no response"} for ${keyPage.path}`,
+          );
         }
 
         await page.waitForFunction(waitForDocusaurusHydration);
 
         // Confirm the theme actually applied before capturing - a silent
         // mismatch here would make "before" and "after" shots incomparable.
-        const appliedTheme = await page.evaluate(() => document.documentElement.getAttribute("data-theme"));
+        const appliedTheme = await page.evaluate(() =>
+          document.documentElement.getAttribute("data-theme"),
+        );
         if (appliedTheme !== theme) {
-          throw new Error(`theme mismatch for ${keyPage.path}: expected data-theme="${theme}", got "${appliedTheme}"`);
+          throw new Error(
+            `theme mismatch for ${keyPage.path}: expected data-theme="${theme}", got "${appliedTheme}"`,
+          );
         }
 
         await waitForImages(page);

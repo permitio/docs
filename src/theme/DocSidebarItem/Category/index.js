@@ -4,55 +4,42 @@
  * This source code is licensed under the MIT license found in the
  * LICENSE file in the root directory of this source tree.
  */
-import React, {useEffect, useMemo} from 'react';
-import clsx from 'clsx';
+import React, { useEffect, useMemo } from "react";
+import clsx from "clsx";
 import {
   ThemeClassNames,
   useThemeConfig,
   usePrevious,
   Collapsible,
   useCollapsible,
-} from '@docusaurus/theme-common';
+} from "@docusaurus/theme-common";
 // isSamePath has no public export in theme-common 3.10.2; the upstream
 // 3.10.2 DocSidebarItem/Category imports it from /internal the same way.
-import {isSamePath} from '@docusaurus/theme-common/internal';
+import { isSamePath } from "@docusaurus/theme-common/internal";
 import {
   isActiveSidebarItem,
   findFirstSidebarItemLink,
   useDocSidebarItemsExpandedState,
   useVisibleSidebarItems,
-} from '@docusaurus/plugin-content-docs/client';
-import Link from '@docusaurus/Link';
-import {translate} from '@docusaurus/Translate';
-import useIsBrowser from '@docusaurus/useIsBrowser';
-import DocSidebarItems from '@theme/DocSidebarItems';
-import DocSidebarItemLink from '@theme/DocSidebarItem/Link';
-import styles from './styles.module.css';
+} from "@docusaurus/plugin-content-docs/client";
+import Link from "@docusaurus/Link";
+import { translate } from "@docusaurus/Translate";
+import useIsBrowser from "@docusaurus/useIsBrowser";
+import DocSidebarItems from "@theme/DocSidebarItems";
+import DocSidebarItemLink from "@theme/DocSidebarItem/Link";
+import styles from "./styles.module.css";
 // If we navigate to a category and it becomes active, it should automatically
 // expand itself
-function useAutoExpandActiveCategory({
-  isActive,
-  collapsed,
-  updateCollapsed,
-  activePath,
-}) {
+function useAutoExpandActiveCategory({ isActive, collapsed, updateCollapsed, activePath }) {
   const wasActive = usePrevious(isActive);
   const previousActivePath = usePrevious(activePath);
   useEffect(() => {
     const justBecameActive = isActive && !wasActive;
-    const stillActiveButPathChanged =
-      isActive && wasActive && activePath !== previousActivePath;
+    const stillActiveButPathChanged = isActive && wasActive && activePath !== previousActivePath;
     if ((justBecameActive || stillActiveButPathChanged) && collapsed) {
       updateCollapsed(false);
     }
-  }, [
-    isActive,
-    wasActive,
-    collapsed,
-    updateCollapsed,
-    activePath,
-    previousActivePath,
-  ]);
+  }, [isActive, wasActive, collapsed, updateCollapsed, activePath, previousActivePath]);
 }
 /**
  * When a collapsible category has no link, we still link it to its first child
@@ -76,26 +63,26 @@ function useCategoryHrefWithSSRFallback(item) {
     return findFirstSidebarItemLink(item);
   }, [item, isBrowser]);
 }
-function CollapseButton({collapsed, categoryLabel, onClick}) {
+function CollapseButton({ collapsed, categoryLabel, onClick }) {
   return (
     <button
       aria-label={
         collapsed
           ? translate(
               {
-                id: 'theme.DocSidebarItem.expandCategoryAriaLabel',
+                id: "theme.DocSidebarItem.expandCategoryAriaLabel",
                 message: "Expand sidebar category '{label}'",
-                description: 'The ARIA label to expand the sidebar category',
+                description: "The ARIA label to expand the sidebar category",
               },
-              {label: categoryLabel},
+              { label: categoryLabel },
             )
           : translate(
               {
-                id: 'theme.DocSidebarItem.collapseCategoryAriaLabel',
+                id: "theme.DocSidebarItem.collapseCategoryAriaLabel",
                 message: "Collapse sidebar category '{label}'",
-                description: 'The ARIA label to collapse the sidebar category',
+                description: "The ARIA label to collapse the sidebar category",
               },
-              {label: categoryLabel},
+              { label: categoryLabel },
             )
       }
       aria-expanded={!collapsed}
@@ -105,14 +92,11 @@ function CollapseButton({collapsed, categoryLabel, onClick}) {
     />
   );
 }
-function CategoryLinkLabel({label}) {
+function CategoryLinkLabel({ label }) {
   return <span className={styles.categoryLinkLabel}>{label}</span>;
 }
 export default function DocSidebarItemCategory(props) {
-  const visibleChildren = useVisibleSidebarItems(
-    props.item.items,
-    props.activePath,
-  );
+  const visibleChildren = useVisibleSidebarItems(props.item.items, props.activePath);
   if (visibleChildren.length === 0) {
     return <DocSidebarItemCategoryEmpty {...props} />;
   } else {
@@ -120,26 +104,19 @@ export default function DocSidebarItemCategory(props) {
   }
 }
 function isCategoryWithHref(category) {
-  return typeof category.href === 'string';
+  return typeof category.href === "string";
 }
 // If a category doesn't have any visible children, we render it as a link
-function DocSidebarItemCategoryEmpty({item, ...props}) {
+function DocSidebarItemCategoryEmpty({ item, ...props }) {
   // If the category has no link, we don't render anything
   // It's not super useful to render a category you can't open nor click
   if (!isCategoryWithHref(item)) {
     return null;
   }
   // We remove props that don't make sense for a link and forward the rest
-  const {
-    type,
-    collapsed,
-    collapsible,
-    items,
-    linkUnlisted,
-    ...forwardableProps
-  } = item;
+  const { type, collapsed, collapsible, items, linkUnlisted, ...forwardableProps } = item;
   const linkItem = {
-    type: 'link',
+    type: "link",
     ...forwardableProps,
   };
   return <DocSidebarItemLink item={linkItem} {...props} />;
@@ -152,16 +129,16 @@ function DocSidebarItemCategoryCollapsible({
   index,
   ...props
 }) {
-  const {items, label, collapsible, className, href} = item;
+  const { items, label, collapsible, className, href } = item;
   const {
     docs: {
-      sidebar: {autoCollapseCategories},
+      sidebar: { autoCollapseCategories },
     },
   } = useThemeConfig();
   const hrefWithSSRFallback = useCategoryHrefWithSSRFallback(item);
   const isActive = isActiveSidebarItem(item, activePath);
   const isCurrentPage = isSamePath(href, activePath);
-  const {collapsed, setCollapsed} = useCollapsible({
+  const { collapsed, setCollapsed } = useCollapsible({
     // Active categories are always initialized as expanded. The default
     // (`item.collapsed`) is only used for non-active categories.
     initialState: () => {
@@ -171,7 +148,7 @@ function DocSidebarItemCategoryCollapsible({
       return isActive ? false : item.collapsed;
     },
   });
-  const {expandedItem, setExpandedItem} = useDocSidebarItemsExpandedState();
+  const { expandedItem, setExpandedItem } = useDocSidebarItemsExpandedState();
   // Use this instead of `setCollapsed`, because it is also reactive
   const updateCollapsed = (toCollapsed = !collapsed) => {
     setExpandedItem(toCollapsed ? null : index);
@@ -184,12 +161,7 @@ function DocSidebarItemCategoryCollapsible({
     activePath,
   });
   useEffect(() => {
-    if (
-      collapsible &&
-      expandedItem != null &&
-      expandedItem !== index &&
-      autoCollapseCategories
-    ) {
+    if (collapsible && expandedItem != null && expandedItem !== index && autoCollapseCategories) {
       setCollapsed(true);
     }
   }, [collapsible, expandedItem, index, setCollapsed, autoCollapseCategories]);
@@ -220,37 +192,40 @@ function DocSidebarItemCategoryCollapsible({
       className={clsx(
         ThemeClassNames.docs.docSidebarItemCategory,
         ThemeClassNames.docs.docSidebarItemCategoryLevel(level),
-        'menu__list-item',
+        "menu__list-item",
         {
-          'menu__list-item--collapsed': collapsed,
+          "menu__list-item--collapsed": collapsed,
         },
         className,
-      )}>
+      )}
+    >
       <div
-        className={clsx('menu__list-item-collapsible', {
-          'menu__list-item-collapsible--active': isCurrentPage,
-        })}>
+        className={clsx("menu__list-item-collapsible", {
+          "menu__list-item-collapsible--active": isCurrentPage,
+        })}
+      >
         <Link
-          className={clsx(styles.categoryLink, 'menu__link', {
-            'menu__link--sublist': collapsible,
-            'menu__link--sublist-caret': !href && collapsible,
-            'menu__link--active': isActive,
+          className={clsx(styles.categoryLink, "menu__link", {
+            "menu__link--sublist": collapsible,
+            "menu__link--sublist-caret": !href && collapsible,
+            "menu__link--active": isActive,
           })}
           onClick={handleItemClick}
-          aria-current={isCurrentPage ? 'page' : undefined}
-          role={collapsible && !href ? 'button' : undefined}
+          aria-current={isCurrentPage ? "page" : undefined}
+          role={collapsible && !href ? "button" : undefined}
           aria-expanded={collapsible && !href ? !collapsed : undefined}
-          href={collapsible ? hrefWithSSRFallback ?? '#' : hrefWithSSRFallback}
-          {...props}>
+          href={collapsible ? (hrefWithSSRFallback ?? "#") : hrefWithSSRFallback}
+          {...props}
+        >
           {/* Permit customisation: Remixicon from sidebar customProps.icon */}
           {item?.customProps?.icon && (
             <i
               className={`ri-${item.customProps.icon}`}
               style={{
-                paddingInlineEnd: '8px',
-                width: '16.11px',
-                height: '16.16px',
-                inlineSize: 'inherit',
+                paddingInlineEnd: "8px",
+                width: "16.11px",
+                height: "16.16px",
+                inlineSize: "inherit",
               }}
             />
           )}

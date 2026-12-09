@@ -62,7 +62,6 @@ export default function NextStepCallout({ variant }) {
   const Content = VARIANTS[variant];
   if (!Content) {
     if (process.env.NODE_ENV !== "production") {
-      // eslint-disable-next-line no-console
       console.warn(`NextStepCallout: unknown variant "${variant}"`);
     }
     return null;

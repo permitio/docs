@@ -105,7 +105,7 @@ for (const d of orphans) problems.push(`in no sidebar: ${d.id} (${d.source})`);
 for (const [id, s] of shared) problems.push(`in ${s.size} sidebars (${[...s].join(", ")}): ${id}`);
 
 const counts = Object.fromEntries(
-  actual.map((s) => [s, [...membership.values()].filter((set) => set.has(s)).length])
+  actual.map((s) => [s, [...membership.values()].filter((set) => set.has(s)).length]),
 );
 
 if (problems.length) {
@@ -117,5 +117,5 @@ console.log(
     `(${Object.entries(counts)
       .map(([s, n]) => `${s} ${n}`)
       .join(", ")}); ` +
-    `${listed.length - membership.size} allowed orphans.`
+    `${listed.length - membership.size} allowed orphans.`,
 );
