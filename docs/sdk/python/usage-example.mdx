@@ -53,6 +53,19 @@ permit = Permit(
 - The SDK authenticates with the API key, and can't send a user name or password in a URL. In `permit` 3.1 or later, a `pdp` or `api_url` that holds an `@`, as `https://user:password@pdp.example.com` does, or that doesn't parse as a URL, makes every request to that address raise `ValueError` before the SDK sends anything. The client is still created. The error message names the setting and doesn't show the URL. This `ValueError` isn't a `PermitError`, so a handler for `PermitError` doesn't catch it. Set the URL without the user name and password.
 - In `permit` 3.1 or later, a request that runs past `pdp_timeout` or `api_timeout` raises `PermitConnectionError` whose message names the request and the timeout. With logs on, the SDK logs the error at the `ERROR` level. That `PermitConnectionError` is also an `asyncio.TimeoutError`. In `permit` 3.0, the same request raises a bare `asyncio.TimeoutError`, so a handler for `asyncio.TimeoutError` catches the timeout in both releases.
 - Without a timeout, a request can take up to aiohttp's default of five minutes.
+- In `permit` 3.1 or later, `ssl_context` takes an `ssl.SSLContext`, which the client uses for every HTTPS connection: to the Permit API, Elements, and the PDP. Use it to trust a private CA, such as the one that signed your PDP's or proxy's certificate. The same context verifies the Permit API, so start from the default store and add the CA, rather than building a context from the CA file alone. A context that doesn't verify the server's certificate and hostname raises a `ValidationError` when you create the client. Without `ssl_context`, the client trusts Python's default certificate store.
+
+```py
+import ssl
+
+from permit import Permit
+
+context = ssl.create_default_context()
+context.load_verify_locations(cafile="/path/to/private-ca.pem")
+
+# permit 3.1 or later
+permit = Permit(token="<YOUR_API_KEY>", pdp="https://pdp.example.com", ssl_context=context)
+```
 
 ### Turn on SDK logs \{#logs}
 
@@ -124,6 +137,8 @@ With the blocking client, use `with Permit(...) as permit:` and call `permit.clo
 - Close a client once no request is in flight. A request in flight when `close()` runs fails.
 - The blocking client, `permit.sync.Permit`, runs its calls on an event loop in a background daemon thread, which it starts on its first call. Its `close()` waits for the calls that other threads have in flight, then closes the connections and stops the thread. Don't call the blocking client from code that runs on that thread, such as a callback scheduled on its loop: the call raises `RuntimeError`.
 - With `proxy_facts_via_pdp` on, the client that `wait_for_sync()` yields uses the connections of the client you call it on. Close the client you called `wait_for_sync()` on. The yielded client's `close()` does nothing.
+- Under steady traffic, a client keeps sending its requests over the connections it has open, to the server instances it reached first. A PDP scaled out behind a Kubernetes Service, or another load balancer that places connections rather than requests, gets requests from an existing client only after that client's connections close, after 4 seconds idle, or after a burst of concurrent requests opens new ones. Before `permit` 3.1, each request opened its own connection. A load balancer that places each request, such as an HTTP ingress or a service mesh proxy, isn't affected.
+- When a server closes a kept connection just as a request goes out on it, the SDK sends a PDP query, such as `permit.check()`, again, once, within what is left of its timeout. It never sends a `POST` or `PATCH` of `permit.api` or `permit.elements` again, such as a create or a facts write sent through the PDP: the call raises `PermitConnectionError`, and the server may have applied it, so read the object back before you send the request again.
 
 ## Pass keys and IDs unencoded \{#keys-and-ids}
 
@@ -221,7 +236,7 @@ resource: ResourceRead = await permit.api.resources.get("document")
 
 ## Handle API errors \{#error-handling}
 
-If the Permit API returns an error status code, the SDK raises a `PermitApiError`. Read the HTTP status code from `status_code`. A missing object returns status code 404, and a create call with an existing key returns status code 409. The SDK also raises the subclasses `PermitNotFoundError` for 404 and `PermitAlreadyExistsError` for 409, which you can catch directly.
+If the Permit API returns an error status code, the SDK raises a `PermitApiError`. Read the HTTP status code from `status_code`. A missing object returns status code 404, and a create call with an existing key returns status code 409. The SDK also raises the subclasses `PermitNotFoundError` for 404 and `PermitAlreadyExistsError` for 409, which you can catch directly. In `permit` 3.1 or later, the SDK raises these subclasses whatever error code the Permit API sends. In `permit` 3.0, a 404 or 409 whose error code the SDK doesn't know raises a plain `PermitApiError`. The `status_code` check in the example works in both releases.
 
 ```py
 from permit import Permit, PermitApiError
