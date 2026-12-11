@@ -55,7 +55,7 @@ Call `permit.check()` from your Node.js backend to decide whether a user can per
 ## Headings and URLs
 
 - Use sentence case for new headings ("Create a resource"). Existing Title Case headings can stay until the page is rewritten.
-- **Never rename a file or change `id` or `slug`.** URLs are part of our public API. Titles and sidebar labels can change.
+- **Never rename a file or change `id` or `slug`.** URLs are part of our public API. Titles and sidebar labels can change. The one exception is a case-only rename to lowercase: Netlify serves every page at its lowercase URL and redirects mixed-case paths to it with a 301, so the public URL stays the same. Name new files and directories in lowercase.
 - **Keep heading anchors that other pages link to.** Before you change a heading's text, search `docs/` for `#<anchor>`. If anything links to it, keep the old anchor with an explicit id:
 
   ```mdx
@@ -191,7 +191,7 @@ These override the generic rules above.
 - **Confirmed product claims:** Permit.io is HIPAA compliant and SOC 2 Type II attested. PDP performance figures (thousands of checks per second, sub-millisecond latency, under 10 ms at p95, millions of decisions a day from a single PDP instance) are confirmed. A sidecar PDP over loopback has "no network latency".
 - **Fun-fact admonitions stay** when they cite a primary source. They are the one allowed exception to "no clichés".
 - **Names:** Permit Elements, Permit MCP Gateway, Mix and Match Policies (the Policies landing page), Nexus PDP, and X (not Twitter).
-- **URLs never change.** No file renames, and no `id` or `slug` changes. Keep linked anchors with `\{#old-id}` when a heading changes.
+- **URLs never change.** No file renames other than case-only renames to lowercase, and no `id` or `slug` changes. Keep linked anchors with `\{#old-id}` when a heading changes.
 - **Code samples stay byte-identical** in content edits unless they are verifiably wrong. A code fix goes in its own commit that says what was wrong.
 
 ### Scoring rubric
@@ -217,7 +217,7 @@ Score a page 0 to 2 on each dimension. A page is publishable with no zeroes and 
 - [ ] No filler words, no em-dashes, no curly quotes in new text.
 - [ ] Every claim names its mechanism, and no number, customer, or compliance claim is unverified.
 - [ ] Glossary terms are used as listed.
-- [ ] No file, `id`, or `slug` changed; renamed headings keep linked anchors.
+- [ ] No file renamed (except case-only renames to lowercase) and no `id` or `slug` changed; renamed headings keep linked anchors.
 - [ ] The page has one primary reader and one content type, and a how-to or tutorial ends with a success check.
 - [ ] Every section makes sense when quoted alone: no "it", "this", or "above" without a noun.
 - [ ] Warnings state the condition and the consequence. Link text names the destination.
