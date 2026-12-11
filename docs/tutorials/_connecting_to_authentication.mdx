@@ -42,35 +42,40 @@ As mentioned above this is the first argument expected by [`permit.check()`](/ov
 
 ## Example applications using Permit.io and an AuthN solution
 
-- [Home-brewed authentication for a Python Flask app using Hasura and PostgreSQL](https://github.com/permitio/permit-hasura-python-example)
+- [Home-brewed authentication for a Python Flask app using Hasura and PostgreSQL](https://github.com/permitio/examples/tree/main/hasura-python)
 
   ```python
-  @app.route("/login", methods=["POST"])
+  # Inside create_app(); permit is a permit.sync.Permit client
+  @app.post("/login")
   def login_handler():
-      args = AuthArgs.from_request(request.get_json())
-      user_response = client.find_user_by_email(args.email)
-      user = user_response["data"]["user"][0]
+      args = _action_input(LoginArgs)
+      user = client.find_user_by_email(args.email)
+      stored_hash = UNKNOWN_USER_HASH if user is None else user["password"]
       try:
-          Password.verify(user.get("password"), args.password)
-          rehash_and_save_password_if_needed(user, args.password)
-          return JsonWebToken(generate_token(user)).to_json()
-      except VerifyMismatchError:
-          return {"message": "Invalid credentials"}, 401
+          Password.verify(stored_hash, args.password)
+      except (VerificationError, InvalidHashError):
+          return _message("Invalid credentials", 401)
+      if user is None:
+          return _message("Invalid credentials", 401)
+      if Password.check_needs_rehash(user["password"]):
+          client.update_password(user["id"], Password.hash(args.password))
+      return jsonify({"token": generate_token(user, jwt_secret)}), 200
 
-  @app.route("/animals", methods=["GET"])
+  @app.get("/animals")
   def list_animals():
       try:
-          token = get_token_from_header()
-          # We used the email as our unique identifier (in Prod a UUID would be better)
-          id = token["email"]
-          # enforce app-level access with Permit (permit is a permit.sync.Permit client)
-          if permit.check(id, "list", "animals"):
-              user_response = client.list_animals()
-              return jsonify(user_response["data"]["user"])
-          else:
-              return make_response(jsonify({"message": "Not allowed"})), 403
-      except jwt.DecodeError:
-          return {"message": "Invalid token"}, 401
+          token = get_token_from_header(jwt_secret)
+      except AuthError as error:
+          return _message(str(error), 401)
+      # The email is the user's key in Permit (in production, a stable ID is better)
+      user_key = token["email"]
+      try:
+          allowed = permit.check(user_key, "list", "animals")
+      except (PermitConnectionError, TimeoutError):
+          return _message("The authorization service is unavailable", 503)
+      if not allowed:
+          return _message("Not allowed", 403)
+      return jsonify(client.list_animals()), 200
   ```
 
 - Authentication for a Node.js Express app using Auth0

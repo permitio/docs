@@ -19,8 +19,8 @@ You build three flows:
 - A [Permit.io account](https://app.permit.io/) and your environment API key. See [Get your API key](/overview/get-api-key).
 - Docker, to run an Edge policy decision point (PDP). The policies in this tutorial use attribute-based access control (ABAC), which the Cloud PDP doesn't evaluate. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
 - A Langflow instance. See the [Langflow installation guide](https://docs.langflow.org/get-started-installation).
-- The Permit components for Langflow. Langflow doesn't include them. Get the component files from the [permit-langflow-framework repository](https://github.com/permitio/permit-langflow-framework) and add them to Langflow as custom components. See [Custom components](https://docs.langflow.org/components-custom-components) in the Langflow docs. The `permit-langflow` 0.1.0 package on PyPI pins `langflow==1.1.4.post1`, so check the pin against your Langflow version before you install it. Two of the components need a patch before the flows can allow anything: see [Patch the components before you build the flows](#building-the-flows).
-- Python 3.9 or later, to generate the RS256-signed JSON Web Tokens (JWTs) and the JSON Web Key Set (JWKS) endpoint that the JWT Validator component needs. See [Create the test JWTs and the JWKS endpoint](#create-the-test-jwts-and-the-jwks-endpoint).
+- The Permit components for Langflow, which Langflow doesn't include. They are in the [components/permit folder of the ai-langflow example](https://github.com/permitio/examples/tree/main/ai-langflow/components/permit) in the permitio/examples repository, one file per component, and need Langflow 1.13 or later. Install `permit` and `pyjwt[crypto]` into Langflow's environment, copy the folder into a folder on `LANGFLOW_COMPONENTS_PATH`, and restart Langflow. See [Custom components](https://docs.langflow.org/components-custom-components) in the Langflow docs.
+- Python 3.13, to generate the RS256-signed JSON Web Tokens (JWTs) and the JSON Web Key Set (JWKS) endpoint that the JWT Validator component needs. See [Create the test JWTs and the JWKS endpoint](#create-the-test-jwts-and-the-jwks-endpoint).
 - An OpenAI API key for the agent components, and an [Astra DB](https://www.datastax.com/products/datastax-astra) database with a `flights` collection for the Flight Search flow.
 
 ### Tools and services \{#tools--services}
@@ -51,6 +51,10 @@ OPENAI_API_KEY=sk-...
 | `JWKS_URL` | **JWKS URL** field of JWT Validator |
 | `OPENAI_API_KEY` | The agent and OpenAI components |
 
+:::tip Run the finished example with Docker Compose
+The [ai-langflow example](https://github.com/permitio/examples/tree/main/ai-langflow) runs everything on this page without manual setup. Run `cp .env.example .env`, set `PERMIT_API_KEY`, then `docker compose up --build` in `examples/ai-langflow`. Compose starts the PDP, writes the policy and the test users, serves the JWKS at `http://localhost:8080/jwks.json`, and starts Langflow on `http://localhost:7860` with the components and the three flows loaded. `docker compose logs jwks` prints the test tokens. Inside Compose, the flows use `http://pdp:7000` as the PDP URL and `http://jwks:8080/jwks.json` as the JWKS URL. The example's flows put a Prompt Template where this page puts the Astra, URL, and API Request components, so they run without OpenAI or Astra DB.
+:::
+
 ## Plan the access model \{#planning-our-policies}
 
 The assistant searches flights, answers questions about flight policies, and books tickets. User attributes decide what each user can do.
@@ -78,7 +82,7 @@ An ABAC user set is a named condition over user attributes. Permit evaluates the
 | --- | --- | --- |
 | membership tier access | `membership_tier_access` | `user.verified` equals `true` |
 | regional restrictions | `regional_restrictions` | `user.region` equals `domestic` |
-| sensitive data access | `sensitive_data_access` | `user.membership_tier` equals `premium` |
+| sensitive data access | `sensitive_data_access` | `user.membership_tier` array contains `premium` |
 
 ## Configure the policy in Permit \{#permit-schema-setup}
 
@@ -142,12 +146,12 @@ Open **Policy > ABAC Rules**, click **ABAC User Sets**, and create the three set
 
 ![User Set form named regional restrictions with the key regional_restrictions and the condition user.region equals domestic](/img/ai-security/integrations/langflow/6.jpg)
 
-**sensitive data access:** one condition, `user.membership_tier` equals `premium`.
+**sensitive data access:** one condition, `user.membership_tier` **array contains** `premium`. `membership_tier` is an array attribute, so use `array contains`, which Permit sends as `array_contains`.
 
 ![User Set form named sensitive data access with the key sensitive_data_access and the condition user.membership_tier equals premium](/img/ai-security/integrations/langflow/7.jpg)
 
-:::warning The sensitive data access set does not match the test users
-`membership_tier` is an array attribute, and `equals` compares the whole value, so `user.membership_tier` equals `premium` does not match a user whose `membership_tier` is `["premium"]`. No test user in this tutorial matches `sensitive data access`, and the actions granted to that set alone never reach a test user. The three flows in this tutorial don't depend on it: `regional restrictions` grants `flight:search`, `flight:info`, and `booking:create`. To make the set match, either store `membership_tier` as a string attribute, or keep the array and build the condition with the `array contains` operator, which Permit sends as `array_contains`. For array conditions in the dashboard, see [Ownership via list on resource](/how-to/build-policies/abac/patterns#ownership-via-list-on-resource).
+:::warning Use array contains for array attributes
+`equals` compares the whole value, so `user.membership_tier` equals `premium` never matches a user whose `membership_tier` is `["premium"]`. The three flows in this tutorial don't depend on `sensitive data access`, because `regional restrictions` grants `flight:search`, `flight:info`, and `booking:create`, but with `equals` the actions granted to that set alone never reach a test user. For array conditions in the dashboard, see [Ownership via list on resource](/how-to/build-policies/abac/patterns#ownership-via-list-on-resource).
 :::
 
 ### 4. Grant permissions in the Policy Editor \{#grant-permissions-in-the-policy-editor}
@@ -197,7 +201,7 @@ The JWT Validator component reads only the `sub` claim from the token. The Permi
 }
 ```
 
-`user-001` matches `membership tier access` and `regional restrictions`. `user-002` matches none of the three user sets, so the PDP denies every check for that user.
+`user-001` matches all three user sets. `user-002` matches none of the three user sets, so the PDP denies every check for that user.
 
 ## Create the test JWTs and the JWKS endpoint \{#create-the-test-jwts-and-the-jwks-endpoint}
 
@@ -211,7 +215,7 @@ For a local run, generate one RSA key pair, publish its public key as a JWKS fil
    pip install "pyjwt[crypto]"
    ```
 
-2. Save this script as `make_test_jwt.py`:
+2. Save this script as `make_test_jwt.py`. The example has a version of it, [`example/make_test_jwt.py`](https://github.com/permitio/examples/blob/main/ai-langflow/example/make_test_jwt.py), that keeps the private key in a file so the tokens stay valid when the JWKS server restarts:
 
    ```python
    import json
@@ -255,10 +259,11 @@ For a local run, generate one RSA key pair, publish its public key as a JWKS fil
 
    Copy both tokens. You paste them into the Text Input component of each flow.
 
-4. Serve `jwks.json` over HTTP from the folder that holds it, so the JWT Validator can fetch it:
+4. Serve `jwks.json` over HTTP, so the JWT Validator can fetch it. Serve only a folder that holds `jwks.json`, never one that holds a private key or a `.env` file, and bind the server to `127.0.0.1`:
 
    ```bash
-   python -m http.server 8080
+   mkdir -p jwks && mv jwks.json jwks/
+   python -m http.server 8080 --bind 127.0.0.1 --directory jwks
    ```
 
 5. Verify that the JWKS endpoint answers:
@@ -280,16 +285,16 @@ The Permissions Check and Data Protection components send checks to the PDP. Run
 1. Pull the PDP image:
 
    ```bash
-   docker pull permitio/pdp-v2:latest
+   docker pull permitio/pdp-v2:0.9.16
    ```
 
-2. Start the PDP container. Replace `<YOUR_API_KEY>` with your environment API key.
+2. Start the PDP container on `127.0.0.1` only. Replace `<YOUR_API_KEY>` with your environment API key.
 
    ```bash
-   docker run -it -p 7766:7000 \
+   docker run -it -p 127.0.0.1:7766:7000 \
      --env PDP_DEBUG=True \
      --env PDP_API_KEY=<YOUR_API_KEY> \
-     permitio/pdp-v2:latest
+     permitio/pdp-v2:0.9.16
    ```
 
 3. Verify that the PDP is up:
@@ -306,17 +311,12 @@ For more deployment options, see the [PDP overview](/concepts/pdp/overview).
 
 Each flow starts with the same two identity components: a **Text Input** for the JWT and a **JWT Validator** that turns the JWT into a user key. The **User ID** output of JWT Validator connects to the **User ID** input of Permissions Check.
 
-Permissions Check has two outputs, **Allowed** and **Denied**. When the PDP allows the check, **Allowed** carries the text `Permission granted for <user> to <action> on <resource>` and **Denied** is empty. When the PDP denies the check, **Denied** carries `Permission denied for <user> to <action> on <resource>` and **Allowed** is empty. The **If-Else** component routes on that text: its **Text Input** takes the **Allowed** output, and its **True** and **False** outputs drive the allowed and denied paths.
+Permissions Check has two outputs, **Allowed** and **Denied**. When the PDP allows the check, **Allowed** carries the text `Permission granted for <user> to <action> on <resource>` and **Denied** is empty. When the PDP denies the check, **Denied** carries `Permission denied for <user> to <action> on <resource>` and **Allowed** is empty. A PDP that can't be reached raises an error instead of answering as a denial.
+
+The **If-Else** component routes on that text: its **Text Input** takes the **Allowed** output. The allowed path connects to **Case True**, and the **Denied** output of Permissions Check connects to **Case False**. Its **True** and **False** outputs drive the allowed and denied Chat Outputs. If-Else has no **Message** input. **Case True** and **Case False** are advanced fields: show them with the node's **Controls** before you connect them, because the canvas drops an edge into a hidden input. Without **Case True**, If-Else passes on the `Permission granted ...` sentence instead of the message.
 
 :::warning
 Permissions Check emits text, not a boolean. An If-Else set to **Operator** `equals` and **Match Text** `True` never matches either output, so every request takes the False branch and the allowed path never runs. Set **Operator** to `contains` and **Match Text** to `Permission granted`.
-:::
-
-:::danger Patch the components before you build the flows
-Two components in [permit-langflow-framework](https://github.com/permitio/permit-langflow-framework) don't reach the PDP as this page describes. Patch both in your copy of the component files, or the flows always deny.
-
-- **Permissions Check never calls the PDP.** `components/permissions_check.py` registers only `allowed_result` and `denied_result` as output methods, and sets `self._permission_result` inside `validate_auth()`, which no output method calls. `_permission_result` therefore keeps the `False` it gets in `__init__`, so **Allowed** stays empty and **Denied** fires for every user, whatever the policy says. Fix: `await self.validate_auth()` at the start of `allowed_result` and `denied_result`, and make both methods `async`.
-- **Data Protection raises on the PDP response.** `components/data_protection.py` iterates the return value of `permit.get_user_permissions()` as objects and reads `p.resource_id`. That method returns a dictionary, so the loop iterates its keys and the component raises `AttributeError: 'str' object has no attribute 'resource'`. Fix: read the resource keys out of the dictionary instead of iterating it as a list of objects.
 :::
 
 ## Flight Search flow \{#flight-search-flow}
@@ -357,7 +357,8 @@ Add these components to the canvas:
 - **Text Input**: connected from the **Allowed** output of Permissions Check
 - **Operator**: `contains`
 - **Match Text**: `Permission granted`
-- **Message**: connected from Chat Input
+- **Case True**: connected from the allowed path
+- **Case False**: connected from the **Denied** output of Permissions Check
 
 **Astra Assistant Agent**
 - **Model**: an OpenAI chat model your `OPENAI_API_KEY` can reach, for example `gpt-4o-mini`
@@ -397,7 +398,7 @@ Add these components to the canvas:
 1. Connect **Text Input** to the **JWT Token** input of **JWT Validator**.
 2. Connect the **User ID** output of **JWT Validator** to the **User ID** input of **Permissions Check**.
 3. Connect the **Allowed** output of **Permissions Check** to the **Text Input** input of **If-Else**.
-4. Connect **Chat Input** to the **Message** input of **If-Else**.
+4. Show **Case True** and **Case False** on **If-Else** with its **Controls**. Connect **Chat Input** to **Case True**, and the **Denied** output of **Permissions Check** to **Case False**.
 5. Connect the **True** output of **If-Else** to **Astra Assistant Agent**, then to **Astra DB**, then to **Parse DataFrame**, then to the allowed **Chat Output**.
 6. Connect the **False** output of **If-Else** to the denied **Chat Output**.
 
@@ -444,6 +445,8 @@ The Flight Information flow answers questions about travel policies, baggage all
 - **Text Input**: connected from the **Allowed** output of Permissions Check
 - **Operator**: `contains`
 - **Match Text**: `Permission granted`
+- **Case True**: connected from Chat Input
+- **Case False**: connected from the **Denied** output of Permissions Check
 
 **Astra Assistant Agent**
 - **Model**: `gpt-4o-mini`
@@ -484,7 +487,7 @@ The Flight Information flow answers questions about travel policies, baggage all
 1. Connect **Text Input** to the **JWT Token** input of **JWT Validator**.
 2. Connect the **User ID** output of **JWT Validator** to the **User ID** input of **Permissions Check**.
 3. Connect the **Allowed** output of **Permissions Check** to the **Text Input** input of **If-Else**.
-4. Connect **Chat Input** to the **Message** input of **If-Else**.
+4. Show **Case True** and **Case False** on **If-Else** with its **Controls**. Connect **Chat Input** to **Case True**, and the **Denied** output of **Permissions Check** to **Case False**.
 5. Connect the **True** output of **If-Else** to **Astra Assistant Agent**, then to **URL**, then to **Parse DataFrame**, then to the allowed **Chat Output**.
 6. Connect the **False** output of **If-Else** to the denied **Chat Output**.
 
@@ -505,7 +508,7 @@ Example questions:
 The Flight Booking flow completes a booking, which changes data in an external system. The flow applies two perimeters:
 
 - **Secure external access:** Permissions Check allows the booking API call only when the PDP allows `create` on `booking`.
-- **Response enforcement:** Data Protection outputs the `booking` resource instance IDs the user can `create`, and Filter Data keeps only those IDs in the response.
+- **Response enforcement:** Data Protection outputs the `booking` IDs the user can `create`, and Filter Data keeps only those IDs in the response.
 
 ### Flight Booking components \{#components-used}
 
@@ -515,7 +518,7 @@ The Flight Booking flow completes a booking, which changes data in an external s
 | Chat Input | Receives the booking request |
 | JWT Validator | Verifies the JWT and outputs the user key |
 | Permissions Check | Checks `create` on `booking` for the user |
-| Data Protection | Outputs the IDs of `booking` resource instances the user can `create` |
+| Data Protection | Outputs the `booking` IDs, from its **Filter IDs** input, that the user can `create` |
 | If-Else | Routes the request on the Permissions Check result |
 | API Request | Calls your booking API |
 | Astra Assistant Agent | Processes the booking request |
@@ -538,7 +541,10 @@ The Flight Booking flow completes a booking, which changes data in an external s
 - **User ID**: connected from the **User ID** output of JWT Validator
 - **Action**: `create`
 - **Resource Type**: `booking`
+- **Filter IDs**: the booking IDs to check, as a list or comma-separated, for example the IDs your booking API returns
 - **PDP URL** and **API Key**: the same values as Permissions Check
+
+With **Filter IDs**, Data Protection checks those keys in one `permit.bulk_check()`, which evaluates every kind of rule. Without it, the component lists instances from `permit.get_user_permissions()`, which only covers what the user's roles reach (RBAC and ReBAC). This policy is ABAC, so set **Filter IDs**.
 
 **API Request**
 - **URL**: your booking API endpoint, for example `https://<your-booking-api>/v1/bookings`. Use a mock endpoint while you test.
@@ -561,12 +567,12 @@ The Flight Booking flow completes a booking, which changes data in an external s
 
 1. Connect **Text Input** to the **JWT Token** input of **JWT Validator**.
 2. Connect the **User ID** output of **JWT Validator** to the **User ID** input of both **Permissions Check** and **Data Protection**.
-3. Connect the **Allowed** output of **Permissions Check** to the **Text Input** input of **If-Else**, and **Chat Input** to the **Message** input of **If-Else**.
+3. Connect the **Allowed** output of **Permissions Check** to the **Text Input** input of **If-Else**. Show **Case True** and **Case False** with its **Controls**, connect **Chat Input** to **Case True**, and the **Denied** output of **Permissions Check** to **Case False**.
 4. Connect the **True** output of **If-Else** to **API Request**, then to **Astra Assistant Agent**, then to the **Chat Output**.
 5. Connect the **False** output of **If-Else** to the denied **Chat Output**.
 6. Connect the **API Request** response to the **JSON** input of **Filter Data**, and the **Allowed IDs** output of **Data Protection** to the **Filter Criteria** input of **Filter Data**.
 
-Data Protection calls the PDP for the user's permissions and emits the list of `booking` instance IDs that the user can `create`. Filter Data drops every top-level key of its **JSON** input that is not in that list, so a response keyed by booking ID comes out holding only the bookings the user is allowed to create. A user the PDP denies never reaches the booking API, because the **False** branch of If-Else skips **API Request**.
+Data Protection checks the IDs from **Filter IDs** with the PDP and emits, as a comma-separated Message, the `booking` IDs that the user can `create`. Filter Data drops every top-level key of its **JSON** input that is not in that list, so a response keyed by booking ID comes out holding only the bookings the user is allowed to create. A user the PDP denies never reaches the booking API, because the **False** branch of If-Else skips **API Request**.
 
 ### Flight Booking results \{#example-scenario}
 
@@ -579,26 +585,28 @@ Request: "Book me a flight from NYC to LA for next Monday."
 
 ## Run the flows and verify access \{#running-the-demo--verifying-behavior}
 
+To skip these steps, run the [ai-langflow example](https://github.com/permitio/examples/tree/main/ai-langflow) with `docker compose up --build`, as in [Run the finished example with Docker Compose](#planning-our-policies), and go to step 5.
+
 1. Start the Edge PDP. Replace `<YOUR_API_KEY>` with your environment API key:
 
    ```bash
-   docker run -it -p 7766:7000 \
+   docker run -it -p 127.0.0.1:7766:7000 \
      --env PDP_DEBUG=True \
      --env PDP_API_KEY=<YOUR_API_KEY> \
-     permitio/pdp-v2:latest
+     permitio/pdp-v2:0.9.16
    ```
 
-2. Start the JWKS server from the folder that holds `jwks.json`:
+2. Start the JWKS server, serving only the folder that holds `jwks.json`:
 
    ```bash
-   python -m http.server 8080
+   python -m http.server 8080 --bind 127.0.0.1 --directory jwks
    ```
 
-3. Install and start Langflow. For other installation options, see the [Langflow installation guide](https://docs.langflow.org/get-started-installation):
+3. Install and start Langflow 1.13 or later with the Permit components. For other installation options, see the [Langflow installation guide](https://docs.langflow.org/get-started-installation):
 
    ```bash
-   uv pip install langflow
-   uv run langflow run
+   uv pip install langflow permit "pyjwt[crypto]"
+   LANGFLOW_COMPONENTS_PATH=/path/to/components uv run langflow run
    ```
 
 4. Check that each Permit component uses these values: **PDP URL** `http://localhost:7766`, **API Key** your Permit environment API key, and **JWKS URL** `http://localhost:8080/jwks.json`.
@@ -635,6 +643,6 @@ Open [audit logs](/how-to/use-audit-logs/types-and-filtering) in the Permit dash
 
 - Read how the four perimeters fit together in the [Four-Perimeter Framework](/ai-security/framework).
 - Learn how user sets and conditions work in [Build ABAC policies](/how-to/build-policies/abac/building-abac-policy).
-- Review the component inputs and outputs in the [permit-langflow-framework README](https://github.com/permitio/permit-langflow-framework).
+- Review the component inputs and outputs in the [ai-langflow example's README](https://github.com/permitio/examples/tree/main/ai-langflow#the-components).
 - Read the [flight booking agent walkthrough on the Permit blog](https://www.permit.io/blog/building-a-secure-flight-booking-ai-agent-with-langflow).
 - Ask questions in the [Permit Slack community](https://io.permit.io/slack).

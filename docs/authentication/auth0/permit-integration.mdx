@@ -10,7 +10,7 @@ For background on combining RBAC with Auth0, read the Permit blog post [Add RBAC
 
 ## Prerequisites
 
-- An [Auth0 account](https://auth0.com/signup) and an application that signs users in with Auth0. The examples use the `@auth0/nextjs-auth0` SDK.
+- An [Auth0 account](https://auth0.com/signup) and an application that signs users in with Auth0. The examples use the `@auth0/nextjs-auth0` SDK, version 4.
 - A [Permit.io account](https://app.permit.io/) and your environment API key. See [Get your API key](/overview/get-api-key).
 - The Permit Node.js SDK installed in your app: `npm install permitio`.
 
@@ -26,43 +26,43 @@ Create the roles, resources, and permissions that your application checks. You c
 
 Permit decides what a user can do. Auth0 still decides who the user is. Your app needs both parts:
 
-- **Frontend:** redirect users who aren't signed in to the Auth0 login page. In the demo app, `_app.tsx` wraps the app in `UserProvider`, and `index.tsx` reads the user with `useUser`:
+- **Frontend:** redirect users who aren't signed in to the Auth0 login page. In the demo app, `index.tsx` reads the user with `useUser`. In `@auth0/nextjs-auth0` v4, `useUser()` works without a provider, so `_app.tsx` needs no `UserProvider`:
 
 ```tsx
-// index.tsx
+// pages/index.tsx
+import { useUser } from "@auth0/nextjs-auth0";
 //...
 const { user, isLoading } = useUser();
 //...
 ```
 
-```tsx
-// _app.tsx
-//...
-<UserProvider>
-	<Component {...pageProps} />
-</UserProvider>
-//...
-```
-
-- **Backend:** validate the Auth0 session and read the user from it. In the demo app, `pages/api/auth/[...auth0].ts` handles the Auth0 routes, and each API route calls `getSession`:
+- **Backend:** validate the Auth0 session and read the user from it. In the demo app, `lib/auth0.ts` creates the Auth0 client, `proxy.ts` mounts the Auth0 routes (`/auth/login`, `/auth/callback`, `/auth/logout`, and `/auth/profile`), and each API route calls `getSession`:
 
 ```ts
-// pages/api/auth/[...auth0].ts
-import { handleAuth } from "@auth0/nextjs-auth0";
+// lib/auth0.ts
+import { Auth0Client } from "@auth0/nextjs-auth0/server";
 
-export default handleAuth();
+export const auth0 = new Auth0Client();
+```
+
+```ts
+// proxy.ts
+import type { NextRequest } from "next/server";
+import { auth0 } from "@/lib/auth0";
+
+export function proxy(request: NextRequest) {
+  return auth0.middleware(request);
+}
 ```
 
 ```ts
 // pages/api/tasks.ts
-import { getSession } from "@auth0/nextjs-auth0";
-//...
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
-	const session = await getSession(req, res); // if the user is not logged in, session will be null
-	if (!session?.user) {
-    	res.status(401).json({ message: 'unauthorized' });
-    	return;
-  	}
+  const session = await auth0.getSession(req); // null when the user isn't signed in
+  if (session === null) {
+    res.status(401).json({ message: "unauthorized" });
+    return;
+  }
 //...
 ```
 
@@ -80,41 +80,42 @@ const permitted = await permit.check(
 
 `permit.check()` returns a promise. Await it before you use the result.
 
-In the demo app, `pages/api/tasks.ts` creates the Permit client and checks every task request, using the HTTP method as the action. The client reads the API key from the `PERMIT_SDK_TOKEN` environment variable:
+In the demo app, `pages/api/tasks.ts` checks every task request, using the HTTP method as the action. The Permit client reads the API key from `PERMIT_API_KEY` and sends checks to the PDP at `PERMIT_PDP_URL`:
 
 ```ts
 // pages/api/tasks.ts
 import { Permit } from "permitio";
 
-export const permit = new Permit({
-	pdp: "https://cloudpdp.api.permit.io",
-	token: process.env.PERMIT_SDK_TOKEN,
+const permit = new Permit({
+  token: process.env.PERMIT_API_KEY,
+  pdp: process.env.PERMIT_PDP_URL,
 });
-export default withApiAuthRequired(async function handler(
-	req: NextApiRequest,
-	res: NextApiResponse<Task | Task[] | Response>
-) {
-	// Auth0 is checking if the user is logged in (who the user is)
-	const session = await getSession(req, res);
-	if (!session?.user) {
-		res.status(401).json({ message: "unauthorized" });
-		return;
-	}
-	// Permit is checking if the user has the right permissions (what the user can do)
-	const isAllowedForOperation = await permit.check(
-		(session?.user?.sub as string) || "", // the user identifier (Permit user id / or Permit user key, in this example we set the Auth0 user id as the key)
-		req.method?.toLowerCase() as string, // the action (can be: get, post, delete)
-		"task" // our resource key
-	);
-	if (!isAllowedForOperation) {
-		res.status(403).json({ message: "forbidden" });
-		return;
-	}
-	//... handle the request
-});
+
+export default async function tasks(req: NextApiRequest, res: NextApiResponse) {
+  // Auth0 checks who the user is
+  const session = await auth0.getSession(req);
+  if (session === null) {
+    res.status(401).json({ message: "unauthorized" });
+    return;
+  }
+  const method = req.method ?? "GET";
+  let allowed: boolean;
+  try {
+    // Permit checks what the user can do. The Auth0 user ID is the Permit user key.
+    allowed = await permit.check(session.user.sub, method.toLowerCase(), "task");
+  } catch {
+    res.status(502).json({ message: "permission check failed" });
+    return;
+  }
+  if (!allowed) {
+    res.status(403).json({ message: "forbidden" });
+    return;
+  }
+  //... handle the request
+}
 ```
 
-The route returns HTTP 401 when there is no Auth0 session and HTTP 403 when Permit denies the action.
+The route returns HTTP 401 when there is no Auth0 session, HTTP 403 when Permit denies the action, and HTTP 502 when the PDP can't be reached.
 
 ## 4. Add Auth0 roles to the user's tokens \{#31-sync-auth0-with-permit}
 
@@ -146,6 +147,32 @@ exports.onExecutePostLogin = async (event, api) => {
 7. Click the back arrow to return to the trigger. In the Post Login flow, drag your action into the flow.
 8. Click **Apply**.
 
+9. Keep the claim in the session. `@auth0/nextjs-auth0` v4 stores only the standard ID token claims in the session and drops custom ones, so add a `beforeSessionSaved` hook to the Auth0 client that keeps the roles claim:
+
+```ts
+// lib/auth0.ts
+import { Auth0Client } from "@auth0/nextjs-auth0/server";
+import type { SessionData } from "@auth0/nextjs-auth0/types";
+
+const ROLES_CLAIM = "my_app_name/roles";
+
+async function keepRolesClaim(session: SessionData): Promise<SessionData> {
+  const { sub, name, nickname, picture, email } = session.user;
+  const roles = session.user[ROLES_CLAIM];
+  return {
+    ...session,
+    user: { sub, name, nickname, picture, email, [ROLES_CLAIM]: roles },
+  };
+}
+
+export const auth0 = new Auth0Client({
+  signInReturnToPath: "/postLogin",
+  beforeSessionSaved: keepRolesClaim,
+});
+```
+
+`signInReturnToPath` sends each user to a `/postLogin` page after login, where step 5 runs the sync.
+
 After the user signs in again, `session.user` includes the roles under the `my_app_name/roles` claim. Replace `my_app_name` with a namespace for your app, and use the same claim name in step 5:
 
 ```js
@@ -164,44 +191,44 @@ auth0User {
 
 ## 5. Sync the user and roles to Permit after login \{#sync-the-user-and-roles}
 
-Permit can only match a user to roles after the user exists in Permit. After login, sync the user with `permit.api.syncUser()`, then assign each Auth0 role with `permit.api.assignRole()`. Use the Auth0 user ID as the user key, so the key matches the one you pass to `permit.check()`.
+Permit can only match a user to roles after the user exists in Permit. After login, sync the user with `permit.api.users.sync()`, then assign each Auth0 role with `permit.api.users.assignRole()`. Use the Auth0 user ID as the user key, so the key matches the one you pass to `permit.check()`.
 
 ```ts
-// sync the user with Permit
-const userObj = {
-	key: auth0User.sub, // the user's key needs to be unique, you can use the Auth0 user id, we will use it to perform the permit checks.
-	email: auth0User.email,
-	first_name: auth0User.name,
-	attributes: {}, // you can add more attributes here, mostly used for ABAC
-};
-
-const permitUser = await permit.api.syncUser(userObj);
-
-auth0User["my_app_name/roles"].map(async (roleKey) => {
-	// assign the roles to the user
-	await permit.api.assignRole({
-		user: userObj.key, // the user's key
-		role: roleKey, // the role key
-		tenant: "default", // the tenant key; use `default` if you don't use multi-tenancy
-	});
+// sync the user with Permit; the Auth0 user ID is the key permit.check() uses
+await permit.api.users.sync({
+  key: auth0User.sub,
+  email: auth0User.email,
+  first_name: auth0User.name,
+  attributes: {}, // add attributes here for ABAC
 });
+
+// assign each role, one at a time
+for (const roleKey of auth0User["my_app_name/roles"] ?? []) {
+  await permit.api.users.assignRole({
+    user: auth0User.sub,
+    role: roleKey,
+    tenant: "default", // use `default` if you don't use multi-tenancy
+  });
+}
 ```
 
-In the demo app, the Auth0 login handler returns the user to a `/postLogin` page, and that page's `getServerSideProps` runs the sync. Read [Sync Auth0 with Permit in the demo application](/authentication/auth0/auth0-demo-app#41-sync-auth0-with-permit), or the full [postLogin page on GitHub](https://github.com/permitio/permit-next-todo-starter/blob/auth0-integration/pages/postLogin/index.tsx).
+In the demo app, the Auth0 client returns the user to a `/postLogin` page, and that page's `getServerSideProps` runs the sync. Read [Sync Auth0 with Permit in the demo application](/authentication/auth0/auth0-demo-app#41-sync-auth0-with-permit), or the full [postLogin page on GitHub](https://github.com/permitio/examples/blob/main/next-todo-auth0/pages/postLogin/index.tsx).
 
 ### Keep role changes made in Permit
 
 The sync in step 5 assigns every Auth0 role on each login. If you remove a role in Permit while the user still has it in Auth0, the next login assigns the role again. To sync roles only the first time a user signs in, return early when the user already exists in Permit:
 
 ```ts
-const session = await getSession(req, res);
-// check if user exists in permit
-const user = await permit.api.getUser(session?.user?.sub);
-if (user) {
-	console.log("user exists");
-	redirect(res, 302, "/");
-	return { props: {} };
+const session = await auth0.getSession(req);
+try {
+  // a user who exists answers 200; a new one answers 404
+  await permit.api.users.get(session.user.sub);
+  return { redirect: { destination: "/", permanent: false } };
+} catch (error) {
+  const status = (error as { response?: { status?: number } }).response?.status;
+  if (status !== 404) throw error;
 }
+// the user is new: run the sync
 ```
 
 With this check, role changes you make later in Auth0 don't reach Permit through the login sync. Choose one system to own role changes after the first login. See [Where to manage roles](/authentication/permit-and-authentication#where-to-manage-roles).
@@ -222,7 +249,7 @@ This test uses the roles from the demo app: `manager` can `get` and `post` tasks
 When you delete a user from your app, delete the user from both Auth0 and Permit. Add a Permit delete call to your remove user function, with the same user key you synced:
 
 ```ts
-const removedUser = await permit.api.deleteUser(userObj.key);
+await permit.api.users.delete(userKey);
 ```
 
 ## Next steps
