@@ -11,19 +11,19 @@ For background on passkeys and fine-grained authorization, read the Permit blog 
 
 ## What you build
 
-- Passkey sign-in with Hanko Cloud, enforced by Next.js middleware.
+- Passkey sign-in with Hanko Cloud, enforced by a Next.js proxy for pages and by the API routes for the API.
 - A Permit policy where every user can read and create notes, and only admins can update and delete them.
 - A sync route that adds each Hanko user to Permit with the `user` role.
 - An ABAC rule that lets users update and delete the notes they own.
 
-The app is written in Next.js. Permit has SDKs for other languages, so you can apply the same pattern in another stack. The full code is in the [permit-hanko repository](https://www.github.com/permitio/permit-hanko/).
+The app is written in Next.js. Permit has SDKs for other languages, so you can apply the same pattern in another stack. The full code is in the [hanko-notes example](https://github.com/permitio/examples/tree/main/hanko-notes) in the permitio/examples repository.
 
 ## Prerequisites
 
-- A [Hanko Cloud account](https://cloud.hanko.io/login).
+- A [Hanko Cloud account](https://cloud.hanko.io/login), or Docker to run Hanko locally.
 - A [Permit.io account](https://app.permit.io/).
-- Node.js and npm.
-- For the ABAC section: Docker, to run a local policy decision point (PDP).
+- Docker with Compose, which runs a local policy decision point (PDP) next to the app.
+- For dev mode: Node.js 24 and pnpm (`corepack enable`).
 
 :::note Already using Hanko?
 If your application already signs users in with Hanko, skip to [Set up basic role-based authorization](#setup-basic-role-based-authorization).
@@ -31,30 +31,42 @@ If your application already signs users in with Hanko, skip to [Set up basic rol
 
 ## Run the demo application \{#cloning-the-demo-application}
 
-Clone the [demo application](https://www.github.com/permitio/permit-hanko/) to follow the steps with working code.
+Clone the [demo application](https://github.com/permitio/examples/tree/main/hanko-notes) to follow the steps with working code.
 
-1. Clone the application:
+1. Clone the examples repository and open the demo's folder:
 
 ```bash
-git clone git@github.com:permitio/permit-hanko.git
-cd permit-hanko
+git clone https://github.com/permitio/examples
+cd examples/hanko-notes
 ```
 
-2. Install the dependencies:
+2. Copy the settings file:
 
-```
-npm install
-```
-
-3. Run the application:
-
-```
-npm run dev
+```bash
+cp .env.example .env
 ```
 
-The application shows a configuration error page until you set the Hanko API URL in the next section.
+3. Run the application in one of two ways:
 
-![Configuration error page listing the NEXT_PUBLIC_HANKO_API_URL environment variable](/ui-videos/integrations/authentication/hankopermit/1.png)
+   - With Docker Compose. Compose starts the PDP, runs the `setup` service, which writes the final policy of this tutorial to your Permit environment, then starts the app on `http://localhost:3000`:
+
+     ```bash
+     docker compose up --build
+     ```
+
+   - In dev mode, to build the policy by hand as this tutorial does. Start only the PDP, without `setup`, then the app:
+
+     ```bash
+     pnpm install
+     docker compose up pdp
+     pnpm dev
+     ```
+
+Without `HANKO_API_URL`, every page shows a configuration error that asks for it. You set it in the next section. Without `PERMIT_API_KEY`, Compose refuses to start, and in dev mode the API answers HTTP 503 with a configuration error.
+
+:::tip Run Hanko locally instead of Hanko Cloud
+The `local-hanko` Compose profile runs Hanko and its database, and Mailpit, which catches the sign-in emails. It needs no Hanko Cloud account. In `.env`, set `HANKO_API_URL=http://localhost:8000` and `HANKO_SERVER_API_URL=http://hanko:8000`, then run `docker compose --profile local-hanko up --build`. The sign-in codes show at `http://localhost:8025`.
+:::
 
 ## Set up Hanko passkey authentication \{#setting-up-hanko-passkey-authentication}
 
@@ -72,85 +84,87 @@ You can run Hanko locally or use Hanko Cloud. These steps use Hanko Cloud.
 
 ![Hanko project General settings with the read-only API URL field](/ui-videos/integrations/authentication/hankopermit/4.jpg)
 
-4. Create a file named `.env.local` in the root of the application and add the API URL. Replace the example value with your project's API URL:
+4. Add the API URL to the `.env` file. Replace the example value with your project's API URL. The app reads it at runtime:
 
-```
-NEXT_PUBLIC_HANKO_API_URL=https://a0ae8d5d-9505-415f-ad70-51839c285726.hanko.io
+```bash
+HANKO_API_URL=https://a0ae8d5d-9505-415f-ad70-51839c285726.hanko.io
 ```
 
 5. Restart the application. The configuration error is gone, and the login page appears.
 
-![Hanko passkey login page in the notes app](/ui-videos/integrations/authentication/hankopermit/5.jpg)
+![Hanko sign-in element in the notes app, with an email field, a Continue button and a Sign in with a passkey button](/ui-videos/integrations/authentication/hankopermit/5.png)
 
 ### How the app uses Hanko
 
-The login page renders the Hanko authentication component from the Hanko JavaScript SDK. See [`app/auth/login/page.tsx`](https://github.com/permitio/permit-hanko/blob/main/src/app/auth/login/page.tsx):
+The login page renders the Hanko authentication component from the Hanko JavaScript SDK. See [`src/app/auth/login/page.tsx`](https://github.com/permitio/examples/blob/main/hanko-notes/src/app/auth/login/page.tsx):
 
-```javascript
-<Paper sx={{ p: 2 }}>
-  <HankoAuth />
+```tsx
+<Paper variant="outlined" sx={{ p: 2 }}>
+  {hankoApi === undefined ? null : <HankoAuth hankoApi={hankoApi} />}
 </Paper>
 ```
 
-The middleware in [`middleware.ts`](https://github.com/permitio/permit-hanko/blob/main/src/middleware.ts) reads the `hanko` cookie, verifies the token against the Hanko JSON Web Key Set (JWKS), and uses the token's `sub` claim as the user ID. If the token is missing or invalid, the middleware sends the user to the login page:
+`verifySessionToken` in [`src/lib/hanko.ts`](https://github.com/permitio/examples/blob/main/hanko-notes/src/lib/hanko.ts) verifies the JWT in the `hanko` cookie against the Hanko JSON Web Key Set (JWKS), and uses the token's `sub` claim as the user ID:
 
-```
-const authenticateUser = async (req: NextRequest): Promise<string> => {
-if (!hankoApiUrl) {
-return "";
-}
-
-// Get Hanko token from cookie
-const hanko = req.cookies.get("hanko")?.value;
-
-...
-
-// Authenticate user using Hanko
-const user = await authenticateUser(req);
-
-// Redirect to login page if user is not authenticated
-if (!user) {
-urlToRedirect.pathname = LOGIN_URL;
-return NextResponse.rewrite(urlToRedirect);
+```ts
+export async function verifySessionToken(token: string | undefined): Promise<HankoUser | null> {
+  if (token === undefined || token === "") return null;
+  try {
+    const { payload } = await jwtVerify(token, signingKeys());
+    if (payload.sub === undefined || payload.sub === "") return null;
+    return { id: payload.sub, email: emailOf(payload) };
+  } catch (error) {
+    if (INVALID_TOKEN.some((type) => error instanceof type)) return null;
+    throw error;
+  }
 }
 ```
+
+The proxy in [`src/proxy.ts`](https://github.com/permitio/examples/blob/main/hanko-notes/src/proxy.ts) authenticates page requests only. It sends a visitor without a valid Hanko session to the login page:
+
+```ts
+export async function proxy(request: NextRequest) {
+  //...
+  const user = await verifySessionToken(request.cookies.get(SESSION_COOKIE)?.value);
+  if (pathname === LOGIN_PATH) {
+    return user === null ? NextResponse.next() : NextResponse.redirect(new URL("/", request.url));
+  }
+  if (user === null) return NextResponse.redirect(new URL(LOGIN_PATH, request.url));
+  return NextResponse.next();
+}
+```
+
+The API routes verify the session themselves with `requireUser` in `src/lib/api.ts`, and answer HTTP 401 without one.
 
 ## Set up basic role-based authorization \{#setup-basic-role-based-authorization}
 
-The notes API in [`/app/api/notes/route.ts`](https://github.com/permitio/permit-hanko/blob/main/src/app/api/notes/route.ts) has four handlers: `GET`, `POST`, `PUT`, and `DELETE`. They read, create, update, and delete notes.
+The notes API has four handlers. [`src/app/api/notes/route.ts`](https://github.com/permitio/examples/blob/main/hanko-notes/src/app/api/notes/route.ts) has `GET` and `POST`, which read and create notes. [`src/app/api/notes/[id]/route.ts`](https://github.com/permitio/examples/blob/main/hanko-notes/src/app/api/notes/%5Bid%5D/route.ts) has `PUT` and `DELETE`, which update and delete a note.
 
-The handlers don't check permissions themselves. The same [`middleware.ts`](https://github.com/permitio/permit-hanko/blob/main/src/middleware.ts) file sends every request to the PDP's `/allowed` endpoint, which is the endpoint that [`permit.check()`](/how-to/enforce-permissions/check/) calls:
+Each handler checks permissions itself. It calls `authorize()` in [`src/lib/api.ts`](https://github.com/permitio/examples/blob/main/hanko-notes/src/lib/api.ts), which calls [`permit.check()`](/how-to/enforce-permissions/check/):
 
-```
-const response = await fetch(`${pdpUrl}/allowed`, {
-    method: "POST",
-    headers: {
-        Authorization: `Bearer ${permitApiKey}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-},
-body: JSON.stringify({
-    user: user,
-    action,
-    resource: resource,
-    context: {},
-    }),
-});
+```ts
+const resource = {
+  type: "notes",
+  tenant: "default",
+  ...(note?.id === undefined ? {} : { key: note.id }),
+  ...(note === undefined ? {} : { attributes: { owner: note.owner } }),
+};
+allowed = await getPermit().check(user.id, action, resource);
 ```
 
-The request passes three values to the PDP:
+The check passes three values to the PDP:
 
 | Value | In the demo app |
 |---|---|
 | `user` | The Hanko user ID from the verified token |
 | `action` | The HTTP method in lowercase: `get`, `post`, `put`, or `delete` |
-| `resource` | The resource type from the request path (`notes`). For requests other than `GET`, the middleware also sends the JSON request body, the note, as resource attributes. |
+| `resource` | The `notes` resource type in the `default` tenant. For `PUT` and `DELETE`, also the note's key and its `owner` attribute. The owner is the stored note's owner, never a value from the request body, so a user can't pass someone else's note off as their own. |
 
-:::warning The middleware allows every request until you set a Permit API key
-When `PERMIT_API_KEY` is not set, the middleware skips the check and allows all requests. Set the key before you test the policy.
-:::
+A denied check answers HTTP 403 with `You are not allowed to access this resource.` A PDP that doesn't answer gives HTTP 503.
 
 ### Create the policy in Permit
+
+The Compose `setup` service (`scripts/policy.ts`) creates the whole final policy of this tutorial for you: the roles, the `notes` resource with its `owner` attribute, the `owned_notes` resource set, and the `user` role's `put` and `delete` rules on it. To follow the RBAC-first steps below, skip `setup`: run `docker compose up pdp` and the app in dev mode.
 
 1. Sign in to the [Permit dashboard](https://app.permit.io/) and open the environment you want to use.
 2. Open **Policy**, go to the **Roles** tab, and create two roles: `admin` and `user`.
@@ -168,58 +182,49 @@ When `PERMIT_API_KEY` is not set, the middleware skips the check and allows all 
 ### Add your Permit credentials to the app
 
 1. Copy your environment API key. See [Get your API key](/overview/get-api-key).
-2. Add the key to the `.env.local` file:
+2. Add the key to the `.env` file:
 
-```
+```bash
 PERMIT_API_KEY=<YOUR_COPIED_API_KEY>
 ```
 
-3. Set the PDP URL. This section uses the Cloud PDP:
+The app sends its checks to the local PDP. In dev mode it uses `http://localhost:7766`, and Compose sets `http://pdp:7000` for the app container.
 
-```bash
-PERMIT_PDP_URL=https://cloudpdp.api.permit.io
-```
-
-If you leave `PERMIT_PDP_URL` unset, the middleware uses the Cloud PDP by default.
-
-4. Restart the application so it loads the environment variables.
+3. Restart the application so it loads the environment variables.
 
 ## Sync Hanko users to Permit.io
 
 The PDP can only match a user to a role if the user exists in Permit. The demo app syncs each user after Hanko sign-in: the Hanko component calls the `/api/permit` route when the authentication flow completes. The route gives every new user the `user` role in the `default` tenant, so new users start with the least privilege in the policy.
 
-The code is in `src/app/api/permit/route.ts`:
+The code is in `src/app/api/permit/route.ts`. It takes the user ID and email from the verified Hanko token, not from the request:
 
-```
-const response = await permit.api.syncUser({
+```ts
+try {
+  // users.get answers 404 for a user Permit doesn't know yet
+  await permit.api.users.get(id);
+  return NextResponse.json({ key: id, created: false });
+} catch (error) {
+  if (permitStatus(error) !== 404) return syncFailed(error);
+}
 
-key,
-  email,
-  attributes: {
-    roles: ["user"],
-  },
-});
-
-await permit.api.roleAssignments.assign({
-
-role: "user",
-  tenant: "default",
-  user: key,
-
-});
+await permit.api.users.sync({ key: id, email });
+await permit.api.roleAssignments.assign({ user: id, role: "user", tenant: "default" });
 ```
 
-The route first looks the user up with `permit.api.getUser()`. It runs the sync and the role assignment only for users that don't exist in Permit yet.
+The route runs the sync and the role assignment only for users that don't exist in Permit yet, so a user Permit already knows keeps their roles.
 
 ## Verify the RBAC policy \{#check-the-permissions}
 
-1. Open `http://localhost:3000` and sign in with Hanko. Create a passkey when Hanko asks for one.
+1. Open `http://localhost:3000` and choose **Create account** in the Hanko component. Your Hanko Cloud project's settings decide whether Hanko also asks for a password or a second factor. Create a passkey when Hanko asks for one.
 2. Create a note. The note appears in the list.
+
+![Hanko Notes list with note cards, each with edit and delete buttons; the signed-in user’s notes are marked You and other users’ notes show their email](/ui-videos/integrations/authentication/hankopermit/notes-list.png)
+
 3. In the Permit dashboard, open **Audit Log**. A `post` entry for your user shows an allowed decision, because the `user` role allows `post` on `notes`.
 
 ![Permit Audit Log entry for an allowed post action on notes](/ui-videos/integrations/authentication/hankopermit/9.jpg)
 
-4. Delete the note. The app shows an error: `You are not allowed to access this resource.` The `user` role doesn't allow `delete`.
+4. Delete the note. With the RBAC-only policy you built by hand, the app shows an error: `You are not allowed to access this resource.` The `user` role doesn't allow `delete`. If you ran `setup`, the policy already has the owner rule from the next section, so the delete succeeds because you wrote the note.
 5. In the Permit dashboard, open **Directory** and assign the `admin` role to your user in the `default` tenant.
 6. Delete the note again. The delete succeeds, and you didn't change any application code.
 
@@ -230,7 +235,7 @@ The route first looks the user up with `permit.api.getUser()`. It runs the sync 
 With the RBAC policy, only admins can update and delete notes. In this section, you also let each user update and delete the notes they own. This rule needs the note's `owner` attribute, so you add an ABAC rule.
 
 :::warning ABAC rules need a container PDP
-The Cloud PDP doesn't support ABAC policies, so it can't apply the owner rule in this section. Run the PDP as a container and set `PERMIT_PDP_URL` to its address. See [Deploy the PDP to production](/how-to/deploy/deploy-to-production) and [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+The Cloud PDP doesn't support ABAC policies, so it can't apply the owner rule in this section. The example already runs the PDP as a container in Docker Compose. In your own app, run the PDP as a container and point the SDK at it. See [Deploy the PDP to production](/how-to/deploy/deploy-to-production) and [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
 :::
 
 1. In the Permit dashboard, open **Policy** > **ABAC Rules** and enable ABAC.
@@ -252,18 +257,22 @@ The first user from the RBAC section has the `admin` role. Sign up a second user
 1. Sign out, then sign up with a second user. The sync route gives the second user the `user` role.
 2. As the second user, delete a note that the first user created. The delete fails. The Audit Log shows a denied `delete` decision for the second user.
 
+![Notes app as the second user with the error You are not allowed to access this resource after trying to delete the first user’s note](/ui-videos/integrations/authentication/hankopermit/delete-denied.png)
+
 ![Permit Audit Log with a denied delete decision on notes for the second user](/ui-videos/integrations/authentication/hankopermit/14.jpg)
 
 3. As the second user, create a note, then delete it. The delete succeeds, because the second user owns the note.
 4. Create another note as the second user. Sign out, and sign in as the first user.
 5. As the first user, delete the second user's note. The delete succeeds, because the first user has the `admin` role.
 
+![Notes list as the admin user after editing the second user’s Standup notes and deleting their todo note](/ui-videos/integrations/authentication/hankopermit/admin-notes.png)
+
 ## Check permissions inside application logic
 
-The middleware checks each API request. Some decisions belong inside your application logic, for example an operation that only premium users can run. Call `permit.check()` at that point in the code. The policy stays in Permit, so a policy change doesn't need a code change.
+The API routes call `permit.check()`. Some decisions belong deeper inside your application logic, for example an operation that only premium users can run. Call `permit.check()` at that point in the code. The policy stays in Permit, so a policy change doesn't need a code change.
 
 ```js
-const permit = new Permit({ token: process.env.PERMIT_API_KEY });
+const permit = new Permit({ token: process.env.PERMIT_API_KEY, pdp: process.env.PERMIT_PDP_URL });
 
 const permitted = await permit.check(user, action, resource);
 ```
@@ -272,7 +281,7 @@ The client reads your environment API key from `PERMIT_API_KEY`. Inside the appl
 
 ## Next step: relationship-based authorization
 
-Relationship-based access control (ReBAC) grants access through relationships between resources. For example, a notes app with workspaces and folders might have no `owner` field on a note, but each note belongs to a workspace, and the user's role in the workspace decides access to its notes. You configure ReBAC policies in Permit, and the `permit.check()` calls and middleware in the app stay the same.
+Relationship-based access control (ReBAC) grants access through relationships between resources. For example, a notes app with workspaces and folders might have no `owner` field on a note, but each note belongs to a workspace, and the user's role in the workspace decides access to its notes. You configure ReBAC policies in Permit, and the `permit.check()` calls and the API routes stay the same.
 
 - [Model a Google Drive-style app with ReBAC](/modeling/google-drive)
 - [Check permissions](/how-to/enforce-permissions/check)
