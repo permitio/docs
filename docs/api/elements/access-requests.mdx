@@ -1,14 +1,14 @@
 ---
 sidebar_position: 9
 title: Access Request API
-description: "Create, list, review, approve, deny, and cancel access requests through the Permit Elements API as a user signed in to an element."
+description: "Create, list, review, approve, deny, and cancel access requests through the Permit Elements API as a user signed in to an element, over HTTP or with the Python SDK."
 ---
 import CodeDropdown from "@site/src/components/elements/CodeDropdown.js";
 import code from "@site/src/components/elements/codeBlock.json";
 
 Manage access requests through the Permit Elements API from your own interface. This page is for developers who build a custom access request flow on top of Permit Elements, the embeddable UI components. A user asks for a role on a tenant, resource, or resource instance, and a reviewer approves or denies the request.
 
-The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. To call the same operations from a backend with your API key and no element user session, see [Access Request API with an API key](/api/elements/access-request-api).
+The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. To call the same operations from a backend with your API key and no element user session, see [Access Request API with an API key](/api/elements/access-request-api). To send these requests from Python as the signed-in user, see [Call the access request endpoints with the Python SDK](#python-sdk).
 
 ## Prerequisites
 
@@ -401,6 +401,82 @@ The API returns the canceled access request:
     "reviewer_comment": null
 }
 ```
+
+## Call the access request endpoints with the Python SDK \{#python-sdk}
+
+In the Python SDK, `permit.elements` sends the requests on this page as the user of an Elements login. The methods need `permit` 3.2 or later. The endpoints are early access, so the API may change.
+
+Each method takes the user's Elements token: the `element_bearer_token` of the ticket that `permit.elements.login_as(user_id, tenant_id)` returns. The SDK sends the token in the `Authorization` header, in place of the session cookie and the API key. The API then applies the roles that the user has in the tenant of the login, and the permission levels that the element gives those roles.
+
+This example files a request as `alice` for the `auditor` role in the `acme` tenant, then approves the request as `bob`, a reviewer in the element. Replace `<YOUR_API_KEY>` with your environment API key, and `<ELEMENT_KEY>` with the key or ID of the element:
+
+```python
+import asyncio
+
+from permit import Permit
+
+permit = Permit(token="<YOUR_API_KEY>")
+
+
+async def file_and_approve():
+    alice = await permit.elements.login_as("alice", "acme")
+    filed = await permit.elements.create_access_request(
+        {"access_request_details": {"tenant": "acme", "role": "auditor"}, "reason": "Audit"},
+        elements_config_key="<ELEMENT_KEY>",
+        elements_token=alice.element_bearer_token,
+    )
+    bob = await permit.elements.login_as("bob", "acme")
+    await permit.elements.approve_access_request(
+        filed.id,
+        {"reviewer_comment": "Welcome"},
+        elements_config_key="<ELEMENT_KEY>",
+        elements_token=bob.element_bearer_token,
+    )
+
+
+asyncio.run(file_and_approve())
+```
+
+After the approval, `alice` has the `auditor` role in the `acme` tenant.
+
+To list the pending requests that a reviewer can review, pass `status`. Like every call of the asyncio client, these calls run inside an `async` function:
+
+```python
+from permit import RequestStatus
+
+bob = await permit.elements.login_as("bob", "acme")
+pending = await permit.elements.list_access_requests(
+    elements_config_key="<ELEMENT_KEY>",
+    elements_token=bob.element_bearer_token,
+    status=RequestStatus.pending,
+    tenant="acme",
+)
+for request in pending.data:
+    print(request.id, request.requesting_user_email, request.access_request_details.role)
+```
+
+### Python access request methods \{#python-access-request-methods}
+
+| Method | Endpoint | Returns |
+| --- | --- | --- |
+| `create_access_request(access_request, *, elements_config_key, elements_token)` | `POST /access_requests` | `AccessRequestRead` |
+| `get_access_request(access_request_id, *, elements_config_key, elements_token)` | `GET /access_requests/{access_request_id}` | `AccessRequestRead` |
+| `list_access_requests(*, elements_config_key, elements_token, status=None, tenant=None, role=None, resource=None, resource_instance=None, page=1, per_page=100)` | `GET /access_requests` | `PaginatedResultAccessRequestList` |
+| `update_access_request_reviewer(access_request_id, reviewer, *, elements_config_key, elements_token)` | `PATCH /access_requests/{access_request_id}/reviewer` | `AccessRequestRead` |
+| `approve_access_request(access_request_id, review, *, elements_config_key, elements_token)` | `PUT /access_requests/{access_request_id}/approve` | `AccessRequestApproved` |
+| `deny_access_request(access_request_id, review, *, elements_config_key, elements_token)` | `PUT /access_requests/{access_request_id}/deny` | `AccessRequestDenied` |
+| `cancel_access_request(access_request_id, *, elements_config_key, elements_token)` | `PUT /access_requests/{access_request_id}/cancel` | `AccessRequestCanceled` |
+
+- **Keyword-only arguments.** Every method takes `elements_config_key` and `elements_token` as keyword arguments only. `elements_config_key` takes the element's key or ID, as [List the elements in an environment](/api/elements/overview) returns them: a UUID, or a string of letters, digits, and the characters `|@+-._`, other than `.` and `..`. Any other value raises `pydantic.v1.ValidationError` before the SDK sends anything. Catch `pydantic.v1.ValidationError`, not `pydantic.ValidationError`: under pydantic 2, they are different classes.
+- **Token.** A token shorter than 12 characters, or one with a space, a control character, or a non-ASCII character, raises `pydantic.v1.ValidationError` before the SDK sends anything. The error message doesn't show the token. Check `ticket.error` before you pass the token: the API answers a refused login, such as one made with a read-only API key, with status 200 and `error` set.
+- **Token in logs and errors.** The client doesn't keep the token. While a call runs, the SDK's log records and the exceptions it raises show `[REDACTED]` in place of the token, as they do for the API key. A traceback that shows the local values of each frame, such as `loguru` with `diagnose=True` or an error tracker that records local variables, still shows the token as the method's argument.
+- **Request IDs.** `access_request_id` is a UUID, such as the `id` of the request that `create_access_request()` returns.
+- **List filters.** `list_access_requests()` sends a filter only when you give one. `status` takes a `RequestStatus`, such as `RequestStatus.pending`. `resource_instance` takes the instance's ID, or its key alone, such as `"readme"`, not `"document:readme"`. The SDK sends it as the `resource_instance_id` query parameter. The API requires `resource_instance` for an element of resource instances (ReBAC) and ignores it for an element of tenants. `per_page` defaults to 100.
+- **Environment.** The SDK's API context must be the environment of the login. With an environment API key, which `login_as()` needs, the SDK looks the environment up with the key on its first call. The requests go to the Permit API, even with `proxy_facts_via_pdp` on.
+- **Errors.** For an error status, the SDK raises `PermitApiError`, such as 401 when the token isn't a valid login, 403 when the user's permission level in the element doesn't allow the call, and 404 when there is no such element or request. A 404 or 409 whose body carries a message raises `PermitNotFoundError` or `PermitAlreadyExistsError`, both subclasses of `PermitApiError`, so `except PermitApiError` catches every error status. When the request fails or runs past `api_timeout`, the SDK raises `PermitConnectionError`. When the SDK's API context isn't an environment, the SDK raises `PermitContextError`.
+- **API key variant.** `permit.api.access_requests` calls the [API key variant](/api/elements/access-request-api) of these endpoints, with no login. Its `user_key` and `tenant_key` arguments name the user and the tenant that each call acts as.
+
+The blocking client, `permit.sync.Permit`, has the same methods. Call them without `await`.
 
 ## Related pages
 

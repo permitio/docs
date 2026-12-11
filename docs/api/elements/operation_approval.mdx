@@ -1,14 +1,14 @@
 ---
 sidebar_position: 2
 title: Operation Approval API
-description: "Create, list, review, approve, deny, and cancel operation approvals through the Permit Elements API as a user signed in to an element."
+description: "Create, list, review, approve, deny, and cancel operation approvals through the Permit Elements API as a user signed in to an element, over HTTP or with the Python SDK."
 ---
 import CodeDropdown from "@site/src/components/elements/CodeDropdown.js";
 import code from "@site/src/components/elements/codeBlock.json";
 
 Require approval before a user performs a sensitive operation, and manage those approvals through the Permit Elements API. This page is for developers who build a custom approval flow on top of Permit Elements, the embeddable UI components. A user requests approval for an operation on a resource, and a reviewer approves or denies the request.
 
-The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. If you already added a login route for the [Access Request API](/api/elements/access-requests#server-side-login-route), skip to [Operation approval endpoints](#api-requests).
+The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. If you already added a login route for the [Access Request API](/api/elements/access-requests#server-side-login-route), skip to [Operation approval endpoints](#api-requests). To send these requests from Python as the signed-in user, see [Call the operation approval endpoints with the Python SDK](#python-sdk).
 
 :::note Related resources
 - For every endpoint and schema, see [Operation Approval](https://api.permit.io/v2/redoc#tag/Operation-Approval-(EAP)) in the API reference.
@@ -384,6 +384,85 @@ The API returns the canceled operation approval:
     "type": "operation_approval"
 }
 ```
+
+## Call the operation approval endpoints with the Python SDK \{#python-sdk}
+
+In the Python SDK, `permit.elements` sends the requests on this page as the user of an Elements login. The methods need `permit` 3.2 or later. The endpoints are early access, so the API may change.
+
+Each method takes the user's Elements token: the `element_bearer_token` of the ticket that `permit.elements.login_as(user_id, tenant_id)` returns. The SDK sends the token in the `Authorization` header, in place of the session cookie and the API key, so the API applies that user's roles.
+
+This example asks for approval as `alice` to run the `transfer-1` transfer in the `acme` tenant. Replace `<YOUR_API_KEY>` with your environment API key, and `<ELEMENT_KEY>` with the key or ID of the Operation Approval element:
+
+```python
+import asyncio
+
+from permit import Permit
+
+permit = Permit(token="<YOUR_API_KEY>")
+
+
+async def request_approval():
+    alice = await permit.elements.login_as("alice", "acme")
+    approval = await permit.elements.create_operation_approval(
+        {
+            "access_request_details": {
+                "tenant": "acme",
+                "resource": "transfer",
+                "resource_instance": "transfer-1",
+            },
+            "reason": "Pay the advertising supplier",
+        },
+        elements_config_key="<ELEMENT_KEY>",
+        elements_token=alice.element_bearer_token,
+    )
+    print(approval.id, approval.status)
+
+
+asyncio.run(request_approval())
+```
+
+The approval is pending. Assign a reviewer the `_Reviewer_` role on `transfer:transfer-1`, as [Assign a reviewer to each request](/embeddable-uis/element/operation-approval#new-operation-approval) shows. The reviewer, here `bob`, then lists the pending approvals and approves the request. Like every call of the asyncio client, these calls run inside an `async` function:
+
+```python
+from permit import RequestStatus
+
+bob = await permit.elements.login_as("bob", "acme")
+pending = await permit.elements.list_operation_approvals(
+    elements_config_key="<ELEMENT_KEY>",
+    elements_token=bob.element_bearer_token,
+    status=RequestStatus.pending,
+    resource="transfer",
+    resource_instance="transfer-1",
+)
+await permit.elements.approve_operation_approval(
+    pending.data[0].id,
+    {"reviewer_comment": "Go ahead"},
+    elements_config_key="<ELEMENT_KEY>",
+    elements_token=bob.element_bearer_token,
+)
+```
+
+After the approval, `alice` has the `_Approved_` role on `transfer:transfer-1`.
+
+### Python operation approval methods \{#python-operation-approval-methods}
+
+| Method | Endpoint | Returns |
+| --- | --- | --- |
+| `create_operation_approval(operation_approval, *, elements_config_key, elements_token)` | `POST /operation_approval` | `OperationApprovalRead` |
+| `get_operation_approval(operation_approval_id, *, elements_config_key, elements_token)` | `GET /operation_approval/{operation_approval_id}` | `OperationApprovalRead` |
+| `list_operation_approvals(*, elements_config_key, elements_token, status=None, resource=None, resource_instance=None, page=1, per_page=100)` | `GET /operation_approval` | `PaginatedResultOperationApprovalList` |
+| `update_operation_approval_reviewer(operation_approval_id, reviewer, *, elements_config_key, elements_token)` | `PATCH /operation_approval/{operation_approval_id}/reviewer` | `OperationApprovalRead` |
+| `approve_operation_approval(operation_approval_id, review, *, elements_config_key, elements_token)` | `PUT /operation_approval/{operation_approval_id}/approve` | `OperationApprovalApproved` |
+| `deny_operation_approval(operation_approval_id, review, *, elements_config_key, elements_token)` | `PUT /operation_approval/{operation_approval_id}/deny` | `OperationApprovalDenied` |
+| `cancel_operation_approval(operation_approval_id, *, elements_config_key, elements_token)` | `PUT /operation_approval/{operation_approval_id}/cancel` | `OperationApprovalCanceled` |
+
+- **Shared arguments.** Every method takes `elements_config_key` and `elements_token` as keyword arguments only. The element key, the token checks, the token redaction in logs and errors, the API context, and the errors work as for the access request methods. See [Call the access request endpoints with the Python SDK](/api/elements/access-requests#python-sdk).
+- **Creating.** `access_request_details` names the `tenant`, which must be the tenant of the login, the `resource`, and optionally the `resource_instance`, each by key or ID. The API creates the resource instance when no instance has that key, and creates an instance with a key of its own when you name none.
+- **Approval IDs.** `operation_approval_id` is a UUID, such as the `id` of the approval that `create_operation_approval()` returns.
+- **Listing.** `list_operation_approvals()` lists the operation approvals on resource instances where the user holds the resource's `_Reviewer_` role. It sends a filter only when you give one. `resource_instance` takes the instance's ID, or its key alone, such as `"transfer-1"`, not `"transfer:transfer-1"`. `per_page` defaults to 100.
+- **Reviewer comment.** `update_operation_approval_reviewer()` takes a `reviewer_comment`, and the approval stays pending.
+
+The blocking client, `permit.sync.Permit`, has the same methods. Call them without `await`.
 
 ## Related pages
 
