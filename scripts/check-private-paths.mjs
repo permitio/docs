@@ -46,6 +46,7 @@ const PUBLIC_REPOS = new Set([
   "permit-golang",
   "permit-java",
   "permit-kotlin",
+  "permit-langflow-framework",
   "permit-mcp",
   "permit-node",
   "permit-php",
