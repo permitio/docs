@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildVerifiedSecretsPayload,
   buildWeeklyPayload,
+  codeSpan,
   compareVersions,
   escapeMrkdwn,
   main,
@@ -181,6 +182,21 @@ describe("escapeMrkdwn", () => {
 
   test("cuts long text before escaping", () => {
     assert.equal(escapeMrkdwn("<".repeat(5), 3), "&lt;&lt;&lt;…");
+  });
+});
+
+describe("codeSpan", () => {
+  test("keeps _, * and ~, which Slack does not format in a code span", () => {
+    assert.equal(codeSpan("string_decoder *a* ~b~"), "`string_decoder *a* ~b~`");
+  });
+
+  test("a backtick cannot close the span, and <, > and & neither ping nor link", () => {
+    assert.equal(codeSpan("a`<!channel>&b"), "`a\u2019&lt;!channel&gt;&amp;b`");
+  });
+
+  test("keeps text on one line, breaks @here, and cuts long text", () => {
+    assert.equal(codeSpan("a\nb @here"), "`a b @\u200Bhere`");
+    assert.equal(codeSpan("abcdef", 3), "`abc…`");
   });
 });
 
@@ -385,8 +401,31 @@ describe("buildWeeklyPayload", () => {
     assert.equal(
       sectionText(payload.blocks[2]),
       "*Packages with an advisory*\n" +
-        "• `lib\u2019\u2217` &gt;=1.0.0 &lt;1.4.2 — " +
+        "• `lib\u2019*` &gt;=1.0.0 &lt;1.4.2 — " +
         "1 advisory (MODERATE worst) — no fix available",
+    );
+  });
+
+  test("a package name reads as it is spelled in its code span", () => {
+    const report: AuditReport = {
+      state: "read",
+      npmPackages: 1,
+      osvPackages: 1,
+      advisories: [
+        {
+          package: "string_decoder",
+          version: "1.1.1",
+          range: null,
+          ids: ["GHSA-x"],
+          severity: "LOW",
+          fixed: "1.3.0_beta",
+        },
+      ],
+    };
+    const payload = buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } }));
+    assert.match(
+      sectionText(payload.blocks[2]),
+      /^• `string_decoder` 1\.1\.1 — .*`1\.3\.0_beta`$/m,
     );
   });
 
@@ -492,7 +531,7 @@ describe("buildWeeklyPayload", () => {
     const context = runContext({ ...RUNNER, GITHUB_REF_NAME: "x`<!here>&*" });
     assert.match(
       contextText(buildWeeklyPayload(weeklyRun({ context }))),
-      /^Branch `x\u2019&lt;!here&gt;&amp;\u2217` · /,
+      /^Branch `x\u2019&lt;!here&gt;&amp;\*` · /,
     );
   });
 });

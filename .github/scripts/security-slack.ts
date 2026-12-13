@@ -117,8 +117,9 @@ export class SlackPostError extends Error {
 const WHITESPACE_CONTROLS = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
 const INVISIBLE_CHARS = /[\p{Cc}\p{Cf}]/gu;
 const MRKDWN_FORMATTING = /[`*_~]/g;
+const BACKTICK_LOOKALIKE = "\u2019";
 const MRKDWN_LOOKALIKES: Readonly<Record<string, string>> = {
-  "`": "\u2019",
+  "`": BACKTICK_LOOKALIKE,
   "*": "\u2217",
   _: "\uFF3F",
   "~": "\uFF5E",
@@ -126,18 +127,15 @@ const MRKDWN_LOOKALIKES: Readonly<Record<string, string>> = {
 const BROADCAST_MENTION = /@(channel|here|everyone)/gi;
 
 /**
- * Makes untrusted text inert on one line of Slack mrkdwn, as agent-security's
- * host-created notice does:
+ * Untrusted text, cut at `maxChars` and kept on one line, that can neither ping nor link:
  * - line breaks and tabs become one space, so the text cannot start a line of its own;
  * - other control and format characters (bidi overrides, zero-width) are dropped;
  * - the text is cut at `maxChars` before escaping;
  * - `&`, `<` and `>` become entities, so `<!channel>` and `<url|label>` neither ping
  *   nor link;
- * - `` ` ``, `*`, `_` and `~` become lookalikes, so the text cannot format itself or
- *   close the code span around it;
  * - `@channel`, `@here` and `@everyone` get a zero-width space after the `@`.
  */
-export function escapeMrkdwn(value: string, maxChars = VALUE_MAX_CHARS): string {
+function inertText(value: string, maxChars: number): string {
   const visible = value.replace(WHITESPACE_CONTROLS, " ").replace(INVISIBLE_CHARS, "").trim();
   const chars = Array.from(visible);
   const cut = chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : visible;
@@ -145,8 +143,28 @@ export function escapeMrkdwn(value: string, maxChars = VALUE_MAX_CHARS): string 
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replace(MRKDWN_FORMATTING, (char) => MRKDWN_LOOKALIKES[char] ?? char)
     .replace(BROADCAST_MENTION, "@\u200B$1");
+}
+
+/**
+ * Makes untrusted text inert in Slack mrkdwn, as agent-security's host-created notice
+ * does: {@link inertText}, and `` ` ``, `*`, `_` and `~` become lookalikes, so the text
+ * cannot format itself.
+ */
+export function escapeMrkdwn(value: string, maxChars = VALUE_MAX_CHARS): string {
+  return inertText(value, maxChars).replace(
+    MRKDWN_FORMATTING,
+    (char) => MRKDWN_LOOKALIKES[char] ?? char,
+  );
+}
+
+/**
+ * Untrusted text as an inline code span: {@link inertText}, and each backtick, which
+ * would close the span, becomes a lookalike. Slack does not format the text of a code
+ * span, so `_`, `*` and `~` stay as they are: `string_decoder` reads as it is spelled.
+ */
+export function codeSpan(value: string, maxChars = VALUE_MAX_CHARS): string {
+  return `\`${inertText(value, maxChars).replaceAll("`", BACKTICK_LOOKALIKE)}\``;
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -477,9 +495,9 @@ function packageLines(advisories: readonly Advisory[]): string[] {
         .map((advisory) => advisory.severity)
         .reduce((a, b) => (SEVERITIES.indexOf(a) <= SEVERITIES.indexOf(b) ? a : b));
       const fixed = highest(group.map((advisory) => advisory.fixed).filter((f) => f !== null));
-      const fix = fixed === null ? "no fix available" : `upgrade to \`${escapeMrkdwn(fixed)}\``;
+      const fix = fixed === null ? "no fix available" : `upgrade to ${codeSpan(fixed)}`;
       return (
-        `• \`${escapeMrkdwn(name)}\` ${installed} — ` +
+        `• ${codeSpan(name)} ${installed} — ` +
         `${plural(group.length, "advisory", "advisories")} (${worst} worst) — ${fix}`
       );
     });
@@ -492,7 +510,7 @@ function contextBlock(context: RunContext): Block {
       {
         type: "mrkdwn",
         text:
-          `Branch \`${escapeMrkdwn(context.branch)}\` · ` +
+          `Branch ${codeSpan(context.branch)} · ` +
           `Commit <${context.commitUrl}|${context.sha.slice(0, 7)}> · ` +
           `<${context.runUrl}|View the run>`,
       },
