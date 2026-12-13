@@ -11,7 +11,9 @@
 # When AUDIT_REPORT_DIR is set, the scanners' reports are kept there once both
 # completed: npm-audit.json, osv-scanner.json, and summary.json with how many
 # packages each read. security.yml's Slack message is built from them
-# (security-slack.ts). A scan that did not complete writes none.
+# (security-slack.ts). A scan that did not complete writes none. Once they are
+# written, the step output `reports` is `true` when GITHUB_OUTPUT is set, so the
+# message can tell reports that were never written from ones it could not download.
 #
 # Exit codes: 0 no finding; 1 a finding from either scanner; 2 a scanner did not
 # complete, or read no package.
@@ -64,6 +66,9 @@ if [[ -n ${AUDIT_REPORT_DIR:-} ]]; then
   cp "${work}/osv.json" "${AUDIT_REPORT_DIR}/osv-scanner.json"
   jq -n --argjson npm "${npm_packages}" --argjson osv "${osv_packages}" \
     '{npm: $npm, osv: $osv}' >"${AUDIT_REPORT_DIR}/summary.json"
+  if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    echo "reports=true" >>"${GITHUB_OUTPUT}"
+  fi
 fi
 
 {

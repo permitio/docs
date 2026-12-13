@@ -556,6 +556,22 @@ describe("buildWeeklyPayload", () => {
     );
   });
 
+  test("the reports were written but not downloaded", () => {
+    const payload = buildWeeklyPayload(
+      weeklyRun({ audit: { result: "failure", report: { state: "not-downloaded" } } }),
+    );
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":warning: *Weekly security scan of permitio/docs*: " +
+        "audit reports that could not be downloaded.",
+    );
+    assert.equal(
+      fields(payload)[0],
+      "*Dependency audit*\n:warning: It wrote its reports (job failure), but they could not " +
+        "be downloaded, so its findings are not listed here. The run's audit job has them.",
+    );
+  });
+
   test("an unreadable report", () => {
     const report: AuditReport = { state: "unreadable", reason: "a <report> is not JSON" };
     const payload = buildWeeklyPayload(weeklyRun({ audit: { result: "success", report } }));
@@ -878,6 +894,22 @@ describe("main", { timeout: 5_000 }, () => {
     assert.match(body.text, /, 3 verified secrets, /);
   });
 
+  test("the audit wrote reports that are not in AUDIT_DIR: not downloaded", async () => {
+    const { code, calls } = await runMain(
+      { ...WEEKLY_ENV, AUDIT_DIR: await tempDir(), AUDIT_REPORTS: "true" },
+      [new Response("ok")],
+    );
+    assert.equal(code, 0);
+    const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+    assert.match(body.text, /to review, audit reports that could not be downloaded\.$/);
+  });
+
+  test("AUDIT_REPORTS with reports in AUDIT_DIR: they are read", async () => {
+    const { calls } = await runMain({ ...WEEKLY_ENV, AUDIT_REPORTS: "true" }, [new Response("ok")]);
+    const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+    assert.match(body.text, /22 HIGH\/CRITICAL advisories/);
+  });
+
   test("the audit artifact is missing: posts that the audit did not complete", async () => {
     const { code, calls } = await runMain({ ...WEEKLY_ENV, AUDIT_DIR: await tempDir() }, [
       new Response("ok"),
@@ -892,6 +924,7 @@ describe("main", { timeout: 5_000 }, () => {
     ["a job result GitHub does not give", { AUDIT_RESULT: "passed" }],
     ["GITLEAKS_FINDINGS not a number", { GITLEAKS_FINDINGS: "1; rm" }],
     ["TRUFFLEHOG_VERIFIED not a number", { TRUFFLEHOG_VERIFIED: "-1" }],
+    ["AUDIT_REPORTS not true", { AUDIT_REPORTS: "yes" }],
     ["GITHUB_SHA not a commit", { GITHUB_SHA: "main" }],
     ["GITHUB_SERVER_URL not https", { GITHUB_SERVER_URL: "http://github.com" }],
     ["AUDIT_DIR missing", { AUDIT_DIR: "" }],
@@ -1049,17 +1082,30 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
 describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
   const SCRIPTS = fileURLToPath(new URL("./", import.meta.url));
 
-  /** A directory holding `name`, an executable bash stub, for the front of PATH. */
-  async function stub(name: string, body: string): Promise<string> {
+  /** A directory of executable bash stubs, by command name, for the front of PATH. */
+  async function stubs(bodies: Readonly<Record<string, string>>): Promise<string> {
     const dir = await tempDir();
-    await writeFile(join(dir, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+    for (const [name, body] of Object.entries(bodies)) {
+      await writeFile(join(dir, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+    }
     return dir;
   }
 
-  /** Runs a script of .github/scripts with bash; its exit code, stdout and step outputs. */
-  async function runScript(script: string, stubDir: string, env: Env = {}) {
+  /**
+   * Runs a script of .github/scripts with bash in a new directory holding `files`; its exit
+   * code, stdout and step outputs.
+   */
+  async function runScript(
+    script: string,
+    stubDir: string,
+    env: Env = {},
+    files: Readonly<Record<string, string>> = {},
+  ) {
     const work = await tempDir();
-    const output = join(work, "github-output");
+    for (const [name, content] of Object.entries(files)) {
+      await writeFile(join(work, name), content);
+    }
+    const output = join(await tempDir(), "github-output");
     await writeFile(output, "");
     let code = 0;
     let stdout = "";
@@ -1076,6 +1122,50 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
     return { code, stdout, outputs: await readFile(output, "utf8"), work };
   }
 
+  describe("dependency-audit.sh", () => {
+    const LOCKFILE = { "package-lock.json": "{}" };
+
+    /** npm and osv-scanner stubs that print the fixture reports; osv-scanner read `osv`. */
+    function scanners(osv: number): Promise<string> {
+      return stubs({
+        npm: `cat '${join(FIXTURES, "findings", "npm-audit.json")}'\nexit 1`,
+        "osv-scanner":
+          `cat '${join(FIXTURES, "findings", "osv-scanner.json")}'\n` +
+          `echo 'Scanned package-lock.json file and found ${osv} packages' >&2\nexit 1`,
+      });
+    }
+
+    test("the reports it keeps are the ones readAuditReport reads", async () => {
+      const reports = join(await tempDir(), "audit");
+      const run = await runScript(
+        "dependency-audit.sh",
+        await scanners(1642),
+        { AUDIT_REPORT_DIR: reports },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 1, "findings fail the audit");
+      assert.equal(run.outputs, "reports=true\n");
+      const report = await readAuditReport(reports);
+      assert.equal(report.state, "read");
+      assert.equal(report.npmPackages, 1863);
+      assert.equal(report.osvPackages, 1642);
+      assert.equal(report.advisories.length, 42);
+    });
+
+    test("a scanner that read no package: no reports, and no reports output", async () => {
+      const reports = join(await tempDir(), "audit");
+      const run = await runScript(
+        "dependency-audit.sh",
+        await scanners(0),
+        { AUDIT_REPORT_DIR: reports },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 2);
+      assert.equal(run.outputs, "");
+      assert.deepEqual(await readAuditReport(reports), { state: "missing" });
+    });
+  });
+
   describe("trufflehog-verified.sh", () => {
     const FINISHED = JSON.stringify({
       level: "info",
@@ -1091,10 +1181,9 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
 
     /** A trufflehog that prints `results` and the finished line, then exits `status`. */
     function trufflehog(results: string, status: number): Promise<string> {
-      return stub(
-        "trufflehog",
-        `printf '%s\\n' '${results}'\nprintf '%s\\n' '${FINISHED}' >&2\nexit ${status}`,
-      );
+      return stubs({
+        trufflehog: `printf '%s\\n' '${results}'\nprintf '%s\\n' '${FINISHED}' >&2\nexit ${status}`,
+      });
     }
 
     test("a verified secret: verified=1, its location, and the weekly headline", async () => {

@@ -18,7 +18,8 @@
 // - GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA and GITHUB_REF_NAME
 //   come from the runner.
 // - weekly: AUDIT_DIR (the audit job's artifact: summary.json, npm-audit.json and
-//   osv-scanner.json, which dependency-audit.sh writes), AUDIT_RESULT, GITLEAKS_RESULT,
+//   osv-scanner.json, which dependency-audit.sh writes), AUDIT_REPORTS (`true` when the
+//   audit job wrote them, else empty), AUDIT_RESULT, GITLEAKS_RESULT,
 //   TRUFFLEHOG_RESULT (each job's result), GITLEAKS_FINDINGS (the gitleaks job's
 //   finding count) and TRUFFLEHOG_VERIFIED (how many secrets the trufflehog job
 //   verified). A count is empty when its job stopped before it counted.
@@ -63,6 +64,8 @@ export interface Advisory {
 
 export type AuditReport =
   | { readonly state: "missing" }
+  /** The audit job wrote its reports, but they are not in AUDIT_DIR. */
+  | { readonly state: "not-downloaded" }
   | { readonly state: "unreadable"; readonly reason: string }
   | {
       readonly state: "read";
@@ -473,6 +476,11 @@ function auditField(audit: WeeklyRun["audit"]): string {
         `:warning: Did not complete (job ${result}). It left no report, so a quiet ` +
         "run is not evidence of a clean lockfile."
       );
+    case "not-downloaded":
+      return (
+        `:warning: It wrote its reports (job ${result}), but they could not be downloaded, ` +
+        "so its findings are not listed here. The run's audit job has them."
+      );
     case "unreadable":
       return `:warning: Its report could not be read: ${escapeMrkdwn(report.reason)}.`;
     case "read": {
@@ -606,8 +614,11 @@ function headline(run: WeeklyRun): { icon: string; summary: string } {
   if (findings !== null && findings > 0) {
     problems.push(`${plural(findings, "gitleaks finding", "gitleaks findings")} to review`);
   }
+  if (report.state === "not-downloaded") {
+    problems.push("audit reports that could not be downloaded");
+  }
   const incomplete =
-    report.state !== "read" ||
+    (report.state !== "read" && report.state !== "not-downloaded") ||
     (run.trufflehog.result !== "success" && verified === 0) ||
     findings === null;
   if (incomplete) {
@@ -623,7 +634,7 @@ function headline(run: WeeklyRun): { icon: string; summary: string } {
   const icon =
     severe > 0 || verified > 0
       ? ":rotating_light:"
-      : incomplete || uploadFailed
+      : incomplete || uploadFailed || report.state === "not-downloaded"
         ? ":warning:"
         : ":large_orange_diamond:";
   return { icon, summary: problems.join(", ") };
@@ -883,11 +894,22 @@ async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
   const findings = optionalCount(env, "GITLEAKS_FINDINGS");
   const verified = optionalCount(env, "TRUFFLEHOG_VERIFIED");
   const audit = { result: jobResult(env, "AUDIT_RESULT"), dir: required(env, "AUDIT_DIR") };
+  const reportsWritten = env["AUDIT_REPORTS"] ?? "";
+  if (reportsWritten !== "" && reportsWritten !== "true") {
+    throw new InputError("AUDIT_REPORTS is neither true nor empty.");
+  }
+  const report = await readAuditReport(audit.dir);
   const gitleaks = jobResult(env, "GITLEAKS_RESULT");
   const trufflehog = jobResult(env, "TRUFFLEHOG_RESULT");
   return {
     context,
-    audit: { result: audit.result, report: await readAuditReport(audit.dir) },
+    audit: {
+      result: audit.result,
+      report:
+        report.state === "missing" && reportsWritten === "true"
+          ? { state: "not-downloaded" }
+          : report,
+    },
     gitleaks: { result: gitleaks, findings },
     trufflehog: { result: trufflehog, verified },
   };
