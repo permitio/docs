@@ -35,7 +35,6 @@ const PUBLIC_REPOS = new Set([
   "langchain-permit",
   "n8n-nodes-permitio",
   "opal",
-  "opal-example-policy-repo",
   "pdp",
   "permit-authzen-interop",
   "permit-cli",
