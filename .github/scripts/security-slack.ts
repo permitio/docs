@@ -506,13 +506,25 @@ function trufflehogField(result: JobResult): string {
   }
 }
 
+/**
+ * The scan step sets the finding count; only the upload to code scanning runs after it,
+ * so a job that failed with a count is an upload that did not finish.
+ */
 function gitleaksField(gitleaks: WeeklyRun["gitleaks"]): string {
-  if (gitleaks.result !== "success" || gitleaks.findings === null) {
-    return `${RESULT_ICON[gitleaks.result]} ${gitleaks.result}: the history was not scanned.`;
+  const { result, findings } = gitleaks;
+  if (findings === null) {
+    return `${RESULT_ICON[result]} ${result}: the history was not scanned.`;
   }
-  return gitleaks.findings === 0
+  if (result !== "success") {
+    const found = findings === 0 ? "No finding" : plural(findings, "finding", "findings");
+    return (
+      `:warning: ${found} in the history, but the upload to code scanning did not ` +
+      `finish (job ${result}), so its alerts are not up to date.`
+    );
+  }
+  return findings === 0
     ? ":white_check_mark: No finding in the history."
-    : `:mag: ${plural(gitleaks.findings, "finding", "findings")} in code scanning to review.`;
+    : `:mag: ${plural(findings, "finding", "findings")} in code scanning to review.`;
 }
 
 /**
@@ -583,13 +595,21 @@ function headline(run: WeeklyRun): { icon: string; summary: string } {
   if (run.trufflehog.result === "failure") {
     problems.push("a verified secret, or a TruffleHog scan that did not complete");
   }
+  const { findings } = run.gitleaks;
+  if (findings !== null && findings > 0) {
+    problems.push(`${plural(findings, "gitleaks finding", "gitleaks findings")} to review`);
+  }
   const incomplete =
     report.state !== "read" ||
     run.trufflehog.result === "cancelled" ||
     run.trufflehog.result === "skipped" ||
-    run.gitleaks.result !== "success";
+    findings === null;
   if (incomplete) {
     problems.push("a scan that did not complete");
+  }
+  const uploadFailed = findings !== null && run.gitleaks.result !== "success";
+  if (uploadFailed) {
+    problems.push("a gitleaks upload to code scanning that did not finish");
   }
   if (problems.length === 0) {
     return { icon: ":white_check_mark:", summary: "all clear" };
@@ -597,7 +617,7 @@ function headline(run: WeeklyRun): { icon: string; summary: string } {
   const icon =
     severe > 0 || run.trufflehog.result === "failure"
       ? ":rotating_light:"
-      : incomplete
+      : incomplete || uploadFailed
         ? ":warning:"
         : ":large_orange_diamond:";
   return { icon, summary: problems.join(", ") };

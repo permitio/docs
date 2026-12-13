@@ -598,12 +598,59 @@ describe("buildWeeklyPayload", () => {
     const payload = buildWeeklyPayload(weeklyRun({ gitleaks: { result: "success", findings: 3 } }));
     assert.equal(
       sectionText(payload.blocks[0]),
-      ":white_check_mark: *Weekly security scan of permitio/docs*: all clear.",
+      ":large_orange_diamond: *Weekly security scan of permitio/docs*: " +
+        "3 gitleaks findings to review.",
     );
     assert.equal(
       fields(payload)[2],
       "*gitleaks (whole history)*\n:mag: 3 findings in code scanning to review.",
     );
+  });
+
+  test("gitleaks findings next to advisories: both in the headline", () => {
+    const report: AuditReport = {
+      state: "read",
+      npmPackages: 1,
+      osvPackages: 1,
+      advisories: [
+        { package: "p", version: "1.0.0", range: null, ids: ["G"], severity: "LOW", fixed: null },
+      ],
+    };
+    const payload = buildWeeklyPayload(
+      weeklyRun({
+        audit: { result: "failure", report },
+        gitleaks: { result: "success", findings: 1 },
+      }),
+    );
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":large_orange_diamond: *Weekly security scan of permitio/docs*: " +
+        "1 advisory, 1 gitleaks finding to review.",
+    );
+  });
+
+  test("gitleaks scanned but its upload to code scanning failed", () => {
+    const payload = buildWeeklyPayload(weeklyRun({ gitleaks: { result: "failure", findings: 2 } }));
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":warning: *Weekly security scan of permitio/docs*: 2 gitleaks findings to review, " +
+        "a gitleaks upload to code scanning that did not finish.",
+    );
+    assert.equal(
+      fields(payload)[2],
+      "*gitleaks (whole history)*\n:warning: 2 findings in the history, but the upload to " +
+        "code scanning did not finish (job failure), so its alerts are not up to date.",
+    );
+  });
+
+  test("gitleaks found nothing but its upload failed", () => {
+    const payload = buildWeeklyPayload(weeklyRun({ gitleaks: { result: "failure", findings: 0 } }));
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":warning: *Weekly security scan of permitio/docs*: " +
+        "a gitleaks upload to code scanning that did not finish.",
+    );
+    assert.match(fields(payload)[2] ?? "", /\n:warning: No finding in the history, but /);
   });
 
   test("a branch name cannot format, link or ping", () => {
