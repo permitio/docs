@@ -1,5 +1,3 @@
-import React from "react";
-
 export const firstRow = [
   { type: "link", href: "/category/resource", label: "Resource", icon: " " },
   { type: "link", href: "/category/role", label: "Role", icon: " " },
