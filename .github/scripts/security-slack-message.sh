@@ -25,10 +25,9 @@ for name in REPO RUN_URL AUDIT_DIR AUDIT_RESULT GITLEAKS_RESULT TRUFFLEHOG_RESUL
   fi
 done
 
-# Slack's reserved characters, escaped in REPO (a branch name may hold them).
-slack_repo=${REPO//&/&amp;}
-slack_repo=${slack_repo//</&lt;}
-slack_repo=${slack_repo//>/&gt;}
+# Slack's reserved characters, escaped in REPO (a branch name may hold them). jq,
+# because bash 5.2 reads & in a ${var//pattern/replacement} as the match.
+slack_repo=$(jq -rn --arg s "${REPO}" '$s | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")')
 
 # Prints the audit's lines.
 audit_lines() {
