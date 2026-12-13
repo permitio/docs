@@ -1,0 +1,209 @@
+name: CI
+
+# The site itself is built by Netlify, whose deploy preview runs `npm run build`
+# (the link, route and sidebar checks included) on every pull request. This
+# workflow runs the checks Netlify does not: the hooks in .pre-commit-config.yaml,
+# workflow hardening, the secret scan of the new commits and dependency review.
+on:
+  # Every PR, whatever its base, and no path filter: GitHub leaves a required
+  # check that never runs pending, which blocks the PR.
+  pull_request:
+  push:
+    branches:
+      - master
+
+# A push to a PR cancels the PR's older runs, so a PR only runs its head commit.
+# Runs on master are never cancelled: each push gets its own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Read-only. Dependency review alone also writes its summary comment on the PR.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  # prek runs every hook in .pre-commit-config.yaml on every file: ESLint, the
+  # Prettier check, actionlint, zizmor (offline) and the file checks. A hook that
+  # would change a file fails the job with the diff.
+  prek:
+    name: prek
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PREK_HOME: ~/.cache/prek
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      # ESLint and Prettier run from node_modules, so CI runs the versions in
+      # package-lock.json. No install scripts: the linters need none.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      # Dependabot does not update this pin. To move it, take the version and the
+      # x86_64-unknown-linux-gnu archive's .sha256 from
+      # https://github.com/j178/prek/releases, and update minimum_prek_version in
+      # .pre-commit-config.yaml.
+      - name: Install prek
+        env:
+          PREK_VERSION: 0.6.0
+          PREK_SHA256: 90306caeeb22da633a36fc4c4d9a1f7eda1fe52fc3f980c6697533ed608ec5b5
+        run: |
+          release="https://github.com/j178/prek/releases/download/v${PREK_VERSION}"
+          .github/scripts/install-release-binary.sh \
+            "${release}/prek-x86_64-unknown-linux-gnu.tar.gz" "${PREK_SHA256}" \
+            prek-x86_64-unknown-linux-gnu/prek "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      # The hook environments (the Go builds of gitleaks and actionlint, zizmor's
+      # Python) depend only on .pre-commit-config.yaml.
+      - name: Cache prek hook environments
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/prek
+          key: prek-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: Run prek
+        run: prek run --all-files --show-diff-on-failure --color=always
+
+  # A gate that runs in a workflow an attacker can rewrite is not a gate.
+  workflow-hardening:
+    name: Workflow Hardening
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No inputs: the runner builds the action's Dockerfile and runs actionlint
+      # with no arguments, which exits 1 on any finding.
+      - name: actionlint
+        uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+
+      # zizmor with its online audits, which the prek hook skips.
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # Findings stay in the job log and the exit code instead of code
+          # scanning.
+          advanced-security: false
+          persona: regular
+          # The action defaults to the newest zizmor. Move this with the action's
+          # pin, to a release at least 7 days old.
+          version: "1.33.1"
+
+  # gitleaks on the commits a pull request or a push adds, with the rules and
+  # allowlist in .gitleaks.toml and the reviewed findings in .gitleaksignore. It
+  # fails on a finding, printed with the secret left out, and when it cannot scan.
+  # security.yml scans the whole history weekly.
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # The whole history, so both ends of the range are in the clone.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Dependabot does not update this pin. To move it, take the version and the
+      # linux_x64 archive's line of gitleaks_<version>_checksums.txt from
+      # https://github.com/gitleaks/gitleaks/releases, here and in security.yml.
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          release="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          .github/scripts/install-release-binary.sh \
+            "${release}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            "${GITLEAKS_SHA256}" gitleaks "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Scan the new commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: .github/scripts/gitleaks-scan.sh
+
+  # Fails a PR that adds a dependency version with a high or critical advisory.
+  # security.yml audits the whole lockfile on PRs that change it, and weekly.
+  dependency-review:
+    name: Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The summary comment on the PR.
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dependency review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+  # The one check the master ruleset requires. It fails when a needed job failed,
+  # was cancelled or was skipped where it should run, and when the number of
+  # results is not EXPECTED_JOBS: change EXPECTED_JOBS when you change needs.
+  # Renaming this job leaves a required check that never reports.
+  ci:
+    name: CI
+    if: always()
+    needs:
+      - dependency-review
+      - prek
+      - secret-scan
+      - workflow-hardening
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the needed jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          EXPECTED_JOBS: 4
+        run: |
+          if ! results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS"); then
+            echo "::error title=CI::Could not read the job results."
+            exit 2
+          fi
+          printf '%s\n' "$results"
+          count=$(grep -c . <<<"$results" || true)
+          if [[ $count -ne $EXPECTED_JOBS ]]; then
+            echo "::error title=CI::${count} job results, expected ${EXPECTED_JOBS}."
+            exit 2
+          fi
+          failed=$(grep -v ' success$' <<<"$results" || true)
+          if [[ $EVENT == push ]]; then
+            failed=$(grep -vx 'dependency-review skipped' <<<"$failed" || true)
+          fi
+          if [[ -n $failed ]]; then
+            echo "::error title=CI::Jobs that did not succeed: ${failed//$'\n'/, }"
+            exit 1
+          fi
