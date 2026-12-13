@@ -12,8 +12,8 @@ This repository contains the source code for [docs.permit.io](https://docs.permi
 
 Important things to know:
 
-- The docs are built using [Docusaurus 3.7](https://docusaurus.io/), a modern static site generator.
-- A detailed guide to using Docosaurus 3.7 [is available here](https://docusaurus.io/docs/create-doc).
+- The docs are built using [Docusaurus 3](https://docusaurus.io/), a modern static site generator.
+- A detailed guide to writing Docusaurus docs [is available here](https://docusaurus.io/docs/create-doc).
 - Docs live in the `docs/` folder.
 - We use `.mdx` for all docs.
 - Deployment is handled by **Netlify** and happens automatically on merge to `master`.
@@ -30,37 +30,45 @@ Important things to know:
 
 ## Quickstart: Local Development
 
+You need Node.js 24 (the version in `.nvmrc`; `nvm use` picks it up) and npm 11.
+
 1. Clone & Install Dependencies
 
 ```bash
 git clone https://github.com/permitio/docs.git
-cd permit-docs
-yarn
+cd docs
+npm ci
 ```
 
 Installing needs macOS, Windows, or x86_64 Linux with glibc 2.35 or newer. On other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, the install script of the `@untitaker/hyperlink` link checker finds no prebuilt binary and the install fails.
 
+`.npmrc` sets `min-release-age=7`, so `npm install` and `npm update` skip versions published less than 7 days ago. A security fix may be newer: install it with `--min-release-age=0`.
+
 1. Start the Local Server
 
 ```bash
-yarn start
+npm start
 ```
 
 This will launch a local dev server at `http://localhost:3000`. Most changes are hot-reloaded automatically.
 
-1. Build (Optional)
+1. Build
 
 ```bash
-yarn build
+npm run build
 ```
 
-This creates a static build in the `build/` directory.
+This creates a static build in the `build/` directory, the same build Netlify runs for every pull request. It also:
 
-This will:
+- checks redirects, relative links and private paths;
+- checks every link and anchor in the built site (`hyperlink`);
+- checks that every known route still resolves and that every doc is in a sidebar.
 
-- Check for broken external links
-- Format `.mdx` using Prettier
-- Lint quickstart and component usage
+### Checks before you commit
+
+The hooks in `.pre-commit-config.yaml` run with [prek](https://github.com/j178/prek) (0.6.0 or newer): ESLint, the Prettier check, gitleaks on the staged changes, and actionlint, zizmor, shellcheck and shfmt on the workflows and their scripts. Run `prek install` once to run them on every commit, or `prek run --all-files` to run them on everything. The `prek` job of the CI workflow runs the same hooks on every pull request.
+
+Never put a real API key or token in a page or a code sample. Use a placeholder such as `<YOUR_API_KEY>`. gitleaks fails the commit and the pull request when it finds a secret; if it flags a placeholder, add it to the allowlist in `.gitleaks.toml`.
 
 ---
 
