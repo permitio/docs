@@ -14,8 +14,8 @@
 # reported whatever TruffleHog's exit code, before it picks this script's.
 #
 # When GITHUB_OUTPUT is set, the step output `verified` gets how many secrets
-# TruffleHog verified, once its results are read; security.yml's weekly Slack
-# message tells a working secret from a scan that did not complete by it.
+# TruffleHog verified, once its results are read, so security.yml's weekly Slack
+# message can tell a working secret from a scan that did not complete.
 #
 # Exit codes: 0 no verified secret; 1 a verified secret; 2 the scan did not complete,
 # LOCATIONS_FILE is not set, or TruffleHog's results are not JSON lines.
