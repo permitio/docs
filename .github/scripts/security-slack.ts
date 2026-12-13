@@ -12,7 +12,7 @@
 //
 // Input, through the environment:
 // - SLACK_NOTICE: weekly or verified-secrets.
-// - SLACK_WEBHOOK_URL: the incoming webhook, https://hooks.slack.com/services/...
+// - SECURITY_SLACK_WEBHOOK_URL: the incoming webhook, https://hooks.slack.com/services/...
 //   When it is not set the notice is not posted, with a warning, and the step passes.
 //   It is never printed.
 // - GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA and GITHUB_REF_NAME
@@ -24,7 +24,7 @@
 // - verified-secrets: LOCATIONS_FILE, which trufflehog-verified.sh writes.
 //
 // Exit codes: 0 posted, or nothing to post, or no webhook (a warning); 1 Slack did not
-// take the notice, or SLACK_WEBHOOK_URL is not a Slack webhook; 2 an input is missing
+// take the notice, or SECURITY_SLACK_WEBHOOK_URL is not a Slack webhook; 2 an input is missing
 // or invalid.
 
 import { readFile } from "node:fs/promises";
@@ -698,7 +698,7 @@ export async function postToSlack(
     const code = await slackErrorCode(response);
     failure = `Slack answered ${response.status}${code === null ? "" : ` (${code})`}`;
     if (response.status !== 429 && response.status < 500) {
-      throw new SlackPostError(`${failure}. Check the SLACK_WEBHOOK_URL secret.`);
+      throw new SlackPostError(`${failure}. Check the SECURITY_SLACK_WEBHOOK_URL secret.`);
     }
   }
   throw new SlackPostError(`${failure}, after ${SLACK_ATTEMPTS} attempts.`);
@@ -804,10 +804,10 @@ async function readLocations(path: string): Promise<string[]> {
 
 const NOT_CONFIGURED = {
   weekly:
-    "SLACK_WEBHOOK_URL is not set on this repository, so the weekly audit result was not " +
-    "posted. Add the secret to enable notifications.",
+    "SECURITY_SLACK_WEBHOOK_URL is not set on this repository, so the weekly audit result " +
+    "was not posted. Add the secret to enable notifications.",
   "verified-secrets":
-    "SLACK_WEBHOOK_URL is not set, so where each verified secret is was not posted. Run " +
+    "SECURITY_SLACK_WEBHOOK_URL is not set, so where each verified secret is was not posted. Run " +
     "LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh in a clone to see it.",
 } as const;
 
@@ -832,7 +832,7 @@ export async function main(io: Io): Promise<number> {
       payload = buildVerifiedSecretsPayload(context, locations);
     }
 
-    const rawWebhook = env["SLACK_WEBHOOK_URL"]?.trim() ?? "";
+    const rawWebhook = env["SECURITY_SLACK_WEBHOOK_URL"]?.trim() ?? "";
     if (rawWebhook === "") {
       log(annotation("warning", "Slack not configured", NOT_CONFIGURED[notice]));
       return 0;
@@ -843,8 +843,8 @@ export async function main(io: Io): Promise<number> {
         annotation(
           "error",
           "Slack post failed",
-          "SLACK_WEBHOOK_URL is not an https://hooks.slack.com/services/ URL. Set it to the " +
-            "channel's incoming webhook.",
+          "SECURITY_SLACK_WEBHOOK_URL is not an https://hooks.slack.com/services/ URL. " +
+            "Set it to the channel's incoming webhook.",
         ),
       );
       return 1;

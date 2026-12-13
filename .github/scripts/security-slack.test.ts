@@ -1,9 +1,12 @@
 // Tests for security-slack.ts. Slack is never called: fetch is a stub that records each
-// request. Run: node --test .github/scripts/*.test.ts
+// request, or sends it to a listener on 127.0.0.1. Run: node --test .github/scripts/*.test.ts
 // A request that never ends fails its test after 5 s instead of hanging the run.
 
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -142,7 +145,7 @@ async function runMain(env: Env, answers: readonly (Response | Error)[] = []) {
 
 const WEEKLY_ENV: Env = {
   SLACK_NOTICE: "weekly",
-  SLACK_WEBHOOK_URL: WEBHOOK,
+  SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
   AUDIT_DIR: join(FIXTURES, "findings"),
   AUDIT_RESULT: "failure",
   GITLEAKS_RESULT: "success",
@@ -552,7 +555,7 @@ describe("postToSlack", { timeout: 5_000 }, () => {
     const stub = stubFetch([new Response("no_service", { status: 404 })]);
     await assert.rejects(postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep }), {
       name: "SlackPostError",
-      message: "Slack answered 404 (no_service). Check the SLACK_WEBHOOK_URL secret.",
+      message: "Slack answered 404 (no_service). Check the SECURITY_SLACK_WEBHOOK_URL secret.",
     });
     assert.equal(stub.calls.length, 1);
   });
@@ -560,7 +563,7 @@ describe("postToSlack", { timeout: 5_000 }, () => {
   test("a body that is not an error code is left out: it could echo the URL", async () => {
     const stub = stubFetch([new Response(`<html>${WEBHOOK}</html>`, { status: 403 })]);
     await assert.rejects(postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep }), {
-      message: "Slack answered 403. Check the SLACK_WEBHOOK_URL secret.",
+      message: "Slack answered 403. Check the SECURITY_SLACK_WEBHOOK_URL secret.",
     });
   });
 
@@ -618,25 +621,26 @@ describe("main", { timeout: 5_000 }, () => {
   });
 
   test("no webhook: a warning, nothing read or sent, and the step passes", async () => {
-    const { code, logs, calls } = await runMain({ ...WEEKLY_ENV, SLACK_WEBHOOK_URL: "" });
+    const { code, logs, calls } = await runMain({ ...WEEKLY_ENV, SECURITY_SLACK_WEBHOOK_URL: "" });
     assert.equal(code, 0);
     assert.equal(calls.length, 0);
     assert.deepEqual(logs, [
-      "::warning title=Slack not configured::SLACK_WEBHOOK_URL is not set on this repository, " +
-        "so the weekly audit result was not posted. Add the secret to enable notifications.",
+      "::warning title=Slack not configured::SECURITY_SLACK_WEBHOOK_URL is not set on this " +
+        "repository, so the weekly audit result was not posted. " +
+        "Add the secret to enable notifications.",
     ]);
   });
 
   test("a webhook that is not Slack's: an error, and nothing sent", async () => {
     const { code, logs, calls } = await runMain({
       ...WEEKLY_ENV,
-      SLACK_WEBHOOK_URL: `https://example.com/services/${SECRET_PATH}`,
+      SECURITY_SLACK_WEBHOOK_URL: `https://example.com/services/${SECRET_PATH}`,
     });
     assert.equal(code, 1);
     assert.equal(calls.length, 0);
     assert.match(
       logs[0] ?? "",
-      /^::error title=Slack post failed::SLACK_WEBHOOK_URL is not an https:\/\/hooks\.slack\.com/,
+      /^::error title=Slack post failed::SECURITY_SLACK_WEBHOOK_URL is not an https:/,
     );
   });
 
@@ -647,7 +651,7 @@ describe("main", { timeout: 5_000 }, () => {
     assert.equal(code, 1);
     assert.deepEqual(logs, [
       "::error title=Slack post failed::Slack answered 403 (invalid_token). " +
-        "Check the SLACK_WEBHOOK_URL secret.",
+        "Check the SECURITY_SLACK_WEBHOOK_URL secret.",
     ]);
   });
 
@@ -689,7 +693,11 @@ describe("main", { timeout: 5_000 }, () => {
     const file = join(dir, "locations.txt");
     await writeFile(file, "• AWS (AKIA****): a.mdx, line 3, commit 0123456789ab\n");
     const { code, calls } = await runMain(
-      { SLACK_NOTICE: "verified-secrets", SLACK_WEBHOOK_URL: WEBHOOK, LOCATIONS_FILE: file },
+      {
+        SLACK_NOTICE: "verified-secrets",
+        SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
+        LOCATIONS_FILE: file,
+      },
       [new Response("ok")],
     );
     assert.equal(code, 0);
@@ -706,7 +714,7 @@ describe("main", { timeout: 5_000 }, () => {
   test("verified-secrets with no location: nothing to post", async () => {
     const { code, logs, calls } = await runMain({
       SLACK_NOTICE: "verified-secrets",
-      SLACK_WEBHOOK_URL: WEBHOOK,
+      SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
       LOCATIONS_FILE: join(await tempDir(), "absent.txt"),
     });
     assert.equal(code, 0);
@@ -731,5 +739,93 @@ describe("main", { timeout: 5_000 }, () => {
       /^::warning title=Slack not configured::.*LOCATIONS_FILE=\/dev\/stdout/,
     );
     assert.ok(!logs.join("\n").includes("a.mdx"), "the location stays out of the log");
+  });
+});
+
+describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
+  interface Received {
+    readonly path: string;
+    readonly contentType: string | undefined;
+    readonly body: unknown;
+  }
+
+  async function readBody(request: IncomingMessage): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) {
+      chunks.push(Buffer.from(chunk as Uint8Array));
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  }
+
+  /** A local stand-in for Slack: /refuse answers 404 no_service, any other path 200 ok. */
+  async function listen(): Promise<{ port: number; received: Received[]; close: () => void }> {
+    const received: Received[] = [];
+    const server = createServer(async (request, response) => {
+      received.push({
+        path: request.url ?? "",
+        contentType: request.headers["content-type"],
+        body: JSON.parse(await readBody(request)) as unknown,
+      });
+      const refused = request.url?.endsWith("/refuse") ?? false;
+      response.writeHead(refused ? 404 : 200).end(refused ? "no_service" : "ok");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+    return { port, received, close: () => server.close() };
+  }
+
+  async function postLocally(env: Env, port: number) {
+    const logs: string[] = [];
+    const code = await main({
+      env: { ...RUNNER, ...env },
+      // The real fetch, sent to the listener instead of hooks.slack.com.
+      fetch: (url, init) => fetch(`http://127.0.0.1:${port}${url.pathname}`, init),
+      sleep: async () => {},
+      log: (line) => logs.push(line),
+    });
+    return { code, logs };
+  }
+
+  test("the weekly notice arrives as the JSON payload", async () => {
+    const listener = await listen();
+    try {
+      const { code, logs } = await postLocally(WEEKLY_ENV, listener.port);
+      assert.equal(code, 0);
+      assert.deepEqual(logs, ["Posted the weekly notice to Slack."]);
+      assert.equal(listener.received.length, 1);
+      const [request] = listener.received;
+      assert.equal(request?.path, `/services/${SECRET_PATH}`);
+      assert.equal(request?.contentType, "application/json");
+      const report = await readAuditReport(join(FIXTURES, "findings"));
+      const expected = buildWeeklyPayload({
+        context: CONTEXT,
+        audit: { result: "failure", report },
+        gitleaks: { result: "success", findings: 1 },
+        trufflehog: { result: "success" },
+      });
+      assert.deepEqual(request?.body, JSON.parse(JSON.stringify(expected)));
+    } finally {
+      listener.close();
+    }
+  });
+
+  test("a refused post exits 1 with Slack's error code", async () => {
+    const listener = await listen();
+    try {
+      const webhook = "https://hooks.slack.com/services/TFAKE/BFAKE/refuse";
+      const { code, logs } = await postLocally(
+        { ...WEEKLY_ENV, SECURITY_SLACK_WEBHOOK_URL: webhook },
+        listener.port,
+      );
+      assert.equal(code, 1);
+      assert.equal(listener.received.length, 1, "a 4xx is not tried again");
+      assert.deepEqual(logs, [
+        "::error title=Slack post failed::Slack answered 404 (no_service). " +
+          "Check the SECURITY_SLACK_WEBHOOK_URL secret.",
+      ]);
+    } finally {
+      listener.close();
+    }
   });
 });
