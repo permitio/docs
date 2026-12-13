@@ -63,7 +63,6 @@ export interface Advisory {
 export type AuditReport =
   | { readonly state: "missing" }
   | { readonly state: "unreadable"; readonly reason: string }
-  | { readonly state: "no-packages"; readonly npmPackages: number; readonly osvPackages: number }
   | {
       readonly state: "read";
       readonly npmPackages: number;
@@ -409,6 +408,10 @@ function isMissing(error: unknown): boolean {
   return isRecord(error) && error["code"] === "ENOENT";
 }
 
+function isPackageCount(value: unknown): value is number {
+  return Number.isInteger(value) && Number(value) > 0;
+}
+
 /** What the audit job left in `dir`: nothing when its scan did not complete. */
 export async function readAuditReport(dir: string): Promise<AuditReport> {
   let summary: unknown;
@@ -423,13 +426,11 @@ export async function readAuditReport(dir: string): Promise<AuditReport> {
   try {
     const npmPackages = isRecord(summary) ? summary["npm"] : undefined;
     const osvPackages = isRecord(summary) ? summary["osv"] : undefined;
-    if (!Number.isInteger(npmPackages) || !Number.isInteger(osvPackages)) {
-      throw new InputError("summary.json has no npm and osv package counts");
+    // dependency-audit.sh writes the reports only when each scanner read a package.
+    if (!isPackageCount(npmPackages) || !isPackageCount(osvPackages)) {
+      throw new InputError("summary.json has no npm and osv package counts above 0");
     }
-    const counts = { npmPackages: Number(npmPackages), osvPackages: Number(osvPackages) };
-    if (counts.npmPackages === 0 || counts.osvPackages === 0) {
-      return { state: "no-packages", ...counts };
-    }
+    const counts = { npmPackages, osvPackages };
     const advisories = mergeAdvisories(
       await readJson(join(dir, "npm-audit.json")),
       await readJson(join(dir, "osv-scanner.json")),
@@ -472,11 +473,6 @@ function auditField(audit: WeeklyRun["audit"]): string {
       );
     case "unreadable":
       return `:warning: Its report could not be read: ${escapeMrkdwn(report.reason)}.`;
-    case "no-packages":
-      return (
-        `:warning: Did not complete: npm audit read ${report.npmPackages} packages and ` +
-        `osv-scanner ${report.osvPackages}, so the lockfile was not scanned.`
-      );
     case "read": {
       const severe = report.advisories.filter(isSevere).length;
       const total = report.advisories.length;

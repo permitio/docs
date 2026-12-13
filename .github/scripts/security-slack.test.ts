@@ -236,14 +236,20 @@ describe("readAuditReport", () => {
     assert.deepEqual(await readAuditReport(await tempDir()), { state: "missing" });
   });
 
-  test("a scanner that read 0 packages", async () => {
-    const dir = await auditDir({ ...CLEAN_REPORTS, "summary.json": { npm: 1862, osv: 0 } });
-    assert.deepEqual(await readAuditReport(dir), {
-      state: "no-packages",
-      npmPackages: 1862,
-      osvPackages: 0,
+  for (const summary of [
+    { npm: 1862, osv: 0 },
+    { npm: 0, osv: 1642 },
+    { npm: 1.5, osv: 1642 },
+    { npm: "many" },
+  ]) {
+    test(`a summary with no package counts above 0: ${JSON.stringify(summary)}`, async () => {
+      const dir = await auditDir({ ...CLEAN_REPORTS, "summary.json": summary });
+      assert.deepEqual(await readAuditReport(dir), {
+        state: "unreadable",
+        reason: "summary.json has no npm and osv package counts above 0",
+      });
     });
-  });
+  }
 
   test("a report that is not JSON", async () => {
     const dir = await auditDir({ ...CLEAN_REPORTS, "osv-scanner.json": "not json" });
@@ -259,12 +265,6 @@ describe("readAuditReport", () => {
       state: "unreadable",
       reason: "a report file is missing",
     });
-  });
-
-  test("a summary with no counts", async () => {
-    const dir = await auditDir({ ...CLEAN_REPORTS, "summary.json": { npm: "many" } });
-    const report = await readAuditReport(dir);
-    assert.equal(report.state, "unreadable");
   });
 
   test("the reports of 7d950161's lockfile: 42 advisories, as Dependabot counted", async () => {
@@ -549,17 +549,6 @@ describe("buildWeeklyPayload", () => {
       "*Dependency audit*\n:warning: Did not complete (job failure). " +
         "It left no report, so a quiet " +
         "run is not evidence of a clean lockfile.",
-    );
-  });
-
-  test("a scanner read 0 packages", () => {
-    const report: AuditReport = { state: "no-packages", npmPackages: 0, osvPackages: 1642 };
-    const payload = buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } }));
-    assert.match(sectionText(payload.blocks[0]), /^:warning: .*a scan that did not complete\.$/);
-    assert.equal(
-      fields(payload)[0],
-      "*Dependency audit*\n:warning: Did not complete: npm audit read 0 packages and " +
-        "osv-scanner 1642, so the lockfile was not scanned.",
     );
   });
 
