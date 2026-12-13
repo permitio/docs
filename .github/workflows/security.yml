@@ -193,34 +193,23 @@ jobs:
           LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
         run: .github/scripts/trufflehog-verified.sh
 
-      # Where each verified secret is, which the scan left out of the log.
-      # post-to-slack.sh gives the webhook to curl on stdin, so it never reaches a
-      # log, as an action's inputs would. It runs when the scan failed, and posts
-      # when the scan wrote a location.
+      # Where each verified secret is, which the scan left out of the log, goes to
+      # Slack (.github/scripts/security-slack.ts). It runs when the scan failed, and
+      # posts when the scan wrote a location.
+      - name: Set up Node
+        if: ${{ failure() }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
       - name: Post where the verified secrets are to Slack
         if: ${{ failure() }}
         env:
+          SLACK_NOTICE: verified-secrets
           LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          REPO: ${{ github.repository }} (${{ github.ref_name }})
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          if [[ ! -s ${LOCATIONS_FILE} ]]; then
-            echo "The scan wrote no location of a verified secret, so nothing is posted."
-            exit 0
-          fi
-          if [[ -z ${SLACK_WEBHOOK_URL} ]]; then
-            echo "::warning title=Slack not configured::SLACK_WEBHOOK_URL is not set, so where each verified secret is was not posted. Run LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh in a clone to see it."
-            exit 0
-          fi
-          payload="${RUNNER_TEMP}/trufflehog-slack.json"
-          jq -Rs --arg repo "${REPO}" --arg run "${RUN_URL}" '{text: (
-            ":rotating_light: *\($repo | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;"))"
-            + " - TruffleHog verified secrets that still work.*"
-            + " Revoke each one where it was issued.\n"
-            + (gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")) + ">\($run)")}' \
-            "${LOCATIONS_FILE}" >"${payload}"
-          .github/scripts/post-to-slack.sh "${payload}"
+        run: node .github/scripts/security-slack.ts
 
   # Weekly and manual runs only. A scheduled run has no PR to comment on, so Slack
   # is the only channel that reaches a person, which is why the message carries
@@ -233,54 +222,37 @@ jobs:
     needs: [audit, gitleaks, trufflehog]
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     steps:
-      # A fork, or any repository without SLACK_WEBHOOK_URL, gets a warning here
-      # instead of a failed job, so a missing webhook reads as unconfigured rather
-      # than as a broken weekly audit. The secrets context is not available in a
-      # job-level `if:`, so this step reads it and the steps below gate on it.
-      - name: Check Slack webhook is configured
-        id: check
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-        run: |
-          if [[ -z ${SLACK_WEBHOOK_URL:-} ]]; then
-            echo "::warning title=Slack not configured::SLACK_WEBHOOK_URL is not set on this repository, so the weekly audit result was not posted. Add the secret to enable notifications."
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Checkout
-        if: steps.check.outputs.configured == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
       # The audit job's reports. Missing when its scan did not complete, and then
       # the message says the audit did not complete.
       - name: Download the audit reports
-        if: steps.check.outputs.configured == 'true'
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dependency-audit
           path: ${{ runner.temp }}/audit
 
-      # security-slack-message.sh escapes everything that comes from a scanner, and
-      # jq writes the payload, so advisory text cannot break out of it.
-      - name: Build the Slack message
-        if: steps.check.outputs.configured == 'true'
+      # .github/scripts/security-slack.ts builds the message and posts it. Without
+      # SLACK_WEBHOOK_URL (a fork, or a repository that has not set it) it posts
+      # nothing and warns, so a missing webhook reads as unconfigured rather than as
+      # a broken weekly audit.
+      - name: Post the results to Slack
         env:
-          REPO: ${{ github.repository }} (${{ github.ref_name }})
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SLACK_NOTICE: weekly
           AUDIT_DIR: ${{ runner.temp }}/audit
           AUDIT_RESULT: ${{ needs.audit.result }}
           GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
           GITLEAKS_FINDINGS: ${{ needs.gitleaks.outputs.findings }}
           TRUFFLEHOG_RESULT: ${{ needs.trufflehog.result }}
-        run: .github/scripts/security-slack-message.sh >"${RUNNER_TEMP}/slack.json"
-
-      - name: Post to Slack
-        if: steps.check.outputs.configured == 'true'
-        env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-        run: .github/scripts/post-to-slack.sh "${RUNNER_TEMP}/slack.json"
+        run: node .github/scripts/security-slack.ts

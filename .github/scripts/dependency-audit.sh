@@ -11,7 +11,7 @@
 # When AUDIT_REPORT_DIR is set, the scanners' reports are kept there once both
 # completed: npm-audit.json, osv-scanner.json, and summary.json with how many
 # packages each read. security.yml's Slack message is built from them
-# (security-slack-message.sh). A scan that did not complete writes none.
+# (security-slack.ts). A scan that did not complete writes none.
 #
 # Exit codes: 0 no finding; 1 a finding from either scanner; 2 a scanner did not
 # complete, or read no package.

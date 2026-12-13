@@ -1,0 +1,735 @@
+// Tests for security-slack.ts. Slack is never called: fetch is a stub that records each
+// request. Run: node --test .github/scripts/*.test.ts
+// A request that never ends fails its test after 5 s instead of hanging the run.
+
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  buildVerifiedSecretsPayload,
+  buildWeeklyPayload,
+  compareVersions,
+  escapeMrkdwn,
+  main,
+  parseWebhookUrl,
+  postToSlack,
+  readAuditReport,
+  runContext,
+  type AuditReport,
+  type Block,
+  type Env,
+  type Fetch,
+  type SlackPayload,
+  type WeeklyRun,
+} from "./security-slack.ts";
+
+const FIXTURES = fileURLToPath(new URL("./testdata/security-slack/", import.meta.url));
+const SECRET_PATH = "T0SECRET/B0SECRET/xoxWebhookSecretToken123";
+const WEBHOOK = `https://hooks.slack.com/services/${SECRET_PATH}`;
+const SHA = "3c987ef536da875237895040797b793b375a86ea";
+const RUNNER: Env = {
+  GITHUB_SERVER_URL: "https://github.com",
+  GITHUB_REPOSITORY: "permitio/docs",
+  GITHUB_RUN_ID: "42",
+  GITHUB_SHA: SHA,
+  GITHUB_REF_NAME: "master",
+};
+const CONTEXT = runContext(RUNNER);
+const RUN_LINK = "<https://github.com/permitio/docs/actions/runs/42|View the run>";
+
+const temporary: string[] = [];
+after(async () => {
+  await Promise.all(temporary.map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function tempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "security-slack-"));
+  temporary.push(dir);
+  return dir;
+}
+
+async function auditDir(files: Record<string, unknown>): Promise<string> {
+  const dir = await tempDir();
+  for (const [name, content] of Object.entries(files)) {
+    await writeFile(
+      join(dir, name),
+      typeof content === "string" ? content : JSON.stringify(content),
+    );
+  }
+  return dir;
+}
+
+const CLEAN_REPORTS = {
+  "summary.json": { npm: 1862, osv: 1642 },
+  "npm-audit.json": { vulnerabilities: {} },
+  "osv-scanner.json": { results: [] },
+};
+
+function weeklyRun(overrides: Partial<WeeklyRun> = {}): WeeklyRun {
+  return {
+    context: CONTEXT,
+    audit: {
+      result: "success",
+      report: { state: "read", npmPackages: 1862, osvPackages: 1642, advisories: [] },
+    },
+    gitleaks: { result: "success", findings: 0 },
+    trufflehog: { result: "success" },
+    ...overrides,
+  };
+}
+
+function sectionText(block: Block | undefined): string {
+  assert.ok(block !== undefined && "text" in block, "a section with text");
+  return block.text.text;
+}
+
+function fields(payload: SlackPayload): string[] {
+  const block = payload.blocks[1];
+  assert.ok(block !== undefined && "fields" in block, "the second block holds the fields");
+  return block.fields.map((field) => field.text);
+}
+
+function contextText(payload: SlackPayload): string {
+  const block = payload.blocks.at(-1);
+  assert.ok(block !== undefined && block.type === "context", "the last block is the context");
+  return block.elements.map((element) => element.text).join(" ");
+}
+
+interface Recorded {
+  readonly url: string;
+  readonly init: RequestInit;
+}
+
+/** A fetch stand-in that answers from a list, in order, and records each request. */
+function stubFetch(answers: readonly (Response | Error)[]): { fetch: Fetch; calls: Recorded[] } {
+  const calls: Recorded[] = [];
+  const fetch: Fetch = async (url, init) => {
+    calls.push({ url: url.href, init });
+    const answer = answers[calls.length - 1];
+    if (answer === undefined) {
+      throw new Error("no more answers");
+    }
+    if (answer instanceof Error) {
+      throw answer;
+    }
+    return answer;
+  };
+  return { fetch, calls };
+}
+
+async function runMain(env: Env, answers: readonly (Response | Error)[] = []) {
+  const stub = stubFetch(answers);
+  const logs: string[] = [];
+  const sleeps: number[] = [];
+  const code = await main({
+    env: { ...RUNNER, ...env },
+    fetch: stub.fetch,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    log: (line) => logs.push(line),
+  });
+  // Whatever happened, the webhook's secret part is never printed.
+  for (const line of logs) {
+    assert.ok(!line.includes(SECRET_PATH), `the log holds the webhook: ${line}`);
+  }
+  return { code, logs, calls: stub.calls, sleeps };
+}
+
+const WEEKLY_ENV: Env = {
+  SLACK_NOTICE: "weekly",
+  SLACK_WEBHOOK_URL: WEBHOOK,
+  AUDIT_DIR: join(FIXTURES, "findings"),
+  AUDIT_RESULT: "failure",
+  GITLEAKS_RESULT: "success",
+  GITLEAKS_FINDINGS: "1",
+  TRUFFLEHOG_RESULT: "success",
+};
+
+describe("escapeMrkdwn", () => {
+  test("escapes &, < and > so text can neither link nor ping", () => {
+    assert.equal(
+      escapeMrkdwn("<!channel> & <https://x|y>"),
+      "&lt;!channel&gt; &amp; &lt;https://x|y&gt;",
+    );
+  });
+
+  test("turns formatting characters into lookalikes", () => {
+    assert.equal(
+      escapeMrkdwn("`a` *b* _c_ ~d~"),
+      "\u2019a\u2019 \u2217b\u2217 \uFF3Fc\uFF3F \uFF5Ed\uFF5E",
+    );
+  });
+
+  test("keeps text on one line and drops invisible characters", () => {
+    assert.equal(escapeMrkdwn("a\nb\r\n\tc\u2028d\u202Ee\u200Bf"), "a b c def");
+  });
+
+  test("breaks @channel, @here and @everyone", () => {
+    assert.equal(
+      escapeMrkdwn("@channel @Here @everyone"),
+      "@\u200Bchannel @\u200BHere @\u200Beveryone",
+    );
+  });
+
+  test("cuts long text before escaping", () => {
+    assert.equal(escapeMrkdwn("<".repeat(5), 3), "&lt;&lt;&lt;…");
+  });
+});
+
+describe("compareVersions", () => {
+  test("compares numerically, ignoring a prerelease", () => {
+    assert.ok(compareVersions("1.10.0", "1.9.0") > 0);
+    assert.ok(compareVersions("2.0.0-beta.1", "2.0.0") === 0);
+    assert.ok(compareVersions("1.2", "1.2.1") < 0);
+  });
+});
+
+describe("readAuditReport", () => {
+  test("no summary.json: the audit did not complete", async () => {
+    assert.deepEqual(await readAuditReport(await tempDir()), { state: "missing" });
+  });
+
+  test("a scanner that read 0 packages", async () => {
+    const dir = await auditDir({ ...CLEAN_REPORTS, "summary.json": { npm: 1862, osv: 0 } });
+    assert.deepEqual(await readAuditReport(dir), {
+      state: "no-packages",
+      npmPackages: 1862,
+      osvPackages: 0,
+    });
+  });
+
+  test("a report that is not JSON", async () => {
+    const dir = await auditDir({ ...CLEAN_REPORTS, "osv-scanner.json": "not json" });
+    assert.deepEqual(await readAuditReport(dir), {
+      state: "unreadable",
+      reason: "a report is not JSON",
+    });
+  });
+
+  test("a report file that is missing", async () => {
+    const dir = await auditDir({ "summary.json": { npm: 1, osv: 1 } });
+    assert.deepEqual(await readAuditReport(dir), {
+      state: "unreadable",
+      reason: "a report file is missing",
+    });
+  });
+
+  test("a summary with no counts", async () => {
+    const dir = await auditDir({ ...CLEAN_REPORTS, "summary.json": { npm: "many" } });
+    const report = await readAuditReport(dir);
+    assert.equal(report.state, "unreadable");
+  });
+
+  test("the reports of 7d950161's lockfile: 42 advisories, as Dependabot counted", async () => {
+    const report = await readAuditReport(join(FIXTURES, "findings"));
+    assert.equal(report.state, "read");
+    assert.equal(report.advisories.length, 42);
+    const severe = report.advisories.filter(
+      (a) => a.severity === "CRITICAL" || a.severity === "HIGH",
+    );
+    assert.equal(severe.filter((a) => a.severity === "CRITICAL").length, 4);
+    assert.equal(severe.length, 22);
+  });
+
+  test("an npm audit advisory osv-scanner did not report is kept, once", async () => {
+    const via = {
+      name: "lib",
+      url: "https://github.com/advisories/GHSA-aaaa",
+      severity: "moderate",
+    };
+    const dir = await auditDir({
+      ...CLEAN_REPORTS,
+      "npm-audit.json": {
+        vulnerabilities: {
+          lib: { range: "<1.4.2", via: [via] },
+          parent: { range: "2.0.0", via: ["lib", via] },
+        },
+      },
+    });
+    const report = await readAuditReport(dir);
+    assert.equal(report.state, "read");
+    assert.deepEqual(report.advisories, [
+      {
+        package: "lib",
+        version: null,
+        range: "<1.4.2",
+        ids: ["GHSA-aaaa"],
+        severity: "MODERATE",
+        fixed: null,
+      },
+    ]);
+  });
+
+  test("osv-scanner's CVSS score when an advisory has no GitHub severity", async () => {
+    const dir = await auditDir({
+      ...CLEAN_REPORTS,
+      "osv-scanner.json": {
+        results: [
+          {
+            packages: [
+              {
+                package: { name: "pkg", version: "1.0.0" },
+                groups: [{ ids: ["OSV-1"], max_severity: "9.8" }],
+                vulnerabilities: [
+                  {
+                    id: "OSV-1",
+                    affected: [
+                      {
+                        package: { name: "pkg" },
+                        ranges: [{ events: [{ introduced: "0" }, { fixed: "1.0.5" }] }],
+                      },
+                      {
+                        package: { name: "pkg" },
+                        ranges: [{ events: [{ introduced: "2.0.0" }, { fixed: "2.0.1" }] }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const report = await readAuditReport(dir);
+    assert.equal(report.state, "read");
+    assert.equal(report.advisories[0]?.severity, "CRITICAL");
+    assert.equal(report.advisories[0]?.fixed, "1.0.5");
+  });
+});
+
+describe("buildWeeklyPayload", () => {
+  test("all pass", () => {
+    const payload = buildWeeklyPayload(weeklyRun());
+    assert.equal(
+      payload.text,
+      ":white_check_mark: Weekly security scan of permitio/docs: all clear.",
+    );
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":white_check_mark: *Weekly security scan of permitio/docs*: all clear.",
+    );
+    assert.deepEqual(fields(payload), [
+      "*Dependency audit*\n:white_check_mark: No known advisory. " +
+        "npm audit read 1862 packages, osv-scanner 1642.",
+      "*TruffleHog (verified secrets)*\n:white_check_mark: No verified secret in the history.",
+      "*gitleaks (whole history)*\n:white_check_mark: No finding in the history.",
+    ]);
+    assert.equal(payload.blocks.length, 3, "no package section");
+    assert.equal(
+      contextText(payload),
+      "Branch `master` · " +
+        `Commit <https://github.com/permitio/docs/commit/${SHA}|3c987ef> · ${RUN_LINK}`,
+    );
+    assert.equal(payload.unfurl_links, false);
+    assert.equal(payload.unfurl_media, false);
+  });
+
+  test("advisories: one line per package with a HIGH/CRITICAL advisory", async () => {
+    const report = await readAuditReport(join(FIXTURES, "findings"));
+    const payload = buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } }));
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":rotating_light: *Weekly security scan of permitio/docs*: 22 HIGH/CRITICAL advisories.",
+    );
+    assert.equal(
+      fields(payload)[0],
+      "*Dependency audit*\n:rotating_light: *22 HIGH/CRITICAL* of 42 advisories. " +
+        "npm audit read 1862 packages, osv-scanner 1642.",
+    );
+    assert.equal(
+      sectionText(payload.blocks[2]),
+      [
+        "*Packages with a HIGH/CRITICAL advisory*",
+        "• `brace-expansion` 1.1.11 — 5 advisories (HIGH worst) — upgrade to `1.1.20`",
+        "• `cross-spawn` 7.0.6 — 3 advisories (CRITICAL worst) — upgrade to `7.1.1`",
+        "• `dompurify` 3.4.15 — 1 advisory (HIGH worst) — upgrade to `3.5.0`",
+        "• `joi` 17.13.8 — 1 advisory (HIGH worst) — upgrade to `17.13.9`",
+        "• `lodash-es` 4.17.23 — 1 advisory (HIGH worst) — upgrade to `4.18.0`",
+        "• `source-map-js` 1.2.1 — 1 advisory (HIGH worst) — upgrade to `1.2.2`",
+        "• `tinypool` 1.1.1 — 2 advisories (CRITICAL worst) — upgrade to `2.1.2`",
+        "• `websocket-driver` 0.7.5 — 8 advisories (CRITICAL worst) — upgrade to `0.8.3`",
+      ].join("\n"),
+    );
+  });
+
+  test("advisories, none HIGH/CRITICAL: every package, and untrusted text escaped", () => {
+    const report: AuditReport = {
+      state: "read",
+      npmPackages: 12,
+      osvPackages: 12,
+      advisories: [
+        {
+          package: "lib`*",
+          version: null,
+          range: ">=1.0.0 <1.4.2",
+          ids: ["GHSA-a"],
+          severity: "MODERATE",
+          fixed: null,
+        },
+      ],
+    };
+    const payload = buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } }));
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":large_orange_diamond: *Weekly security scan of permitio/docs*: 1 advisory.",
+    );
+    assert.equal(
+      sectionText(payload.blocks[2]),
+      "*Packages with an advisory*\n" +
+        "• `lib\u2019\u2217` &gt;=1.0.0 &lt;1.4.2 — " +
+        "1 advisory (MODERATE worst) — no fix available",
+    );
+  });
+
+  test("more than ten packages: ten lines, then how many more", () => {
+    const advisories = Array.from({ length: 12 }, (_, index) => ({
+      package: `pkg-${String(index).padStart(2, "0")}`,
+      version: "1.0.0",
+      range: null,
+      ids: [`GHSA-${index}`],
+      severity: "CRITICAL" as const,
+      fixed: null,
+    }));
+    const report: AuditReport = { state: "read", npmPackages: 1, osvPackages: 1, advisories };
+    const lines = sectionText(
+      buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } })).blocks[2],
+    ).split("\n");
+    assert.equal(lines.filter((line) => line.startsWith("• ")).length, 10);
+    assert.equal(lines.at(-1), "…and 2 more.");
+  });
+
+  test("the audit left no report", () => {
+    const payload = buildWeeklyPayload(
+      weeklyRun({ audit: { result: "failure", report: { state: "missing" } } }),
+    );
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":warning: *Weekly security scan of permitio/docs*: a scan that did not complete.",
+    );
+    assert.equal(
+      fields(payload)[0],
+      "*Dependency audit*\n:warning: Did not complete (job failure). " +
+        "It left no report, so a quiet " +
+        "run is not evidence of a clean lockfile.",
+    );
+  });
+
+  test("a scanner read 0 packages", () => {
+    const report: AuditReport = { state: "no-packages", npmPackages: 0, osvPackages: 1642 };
+    const payload = buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } }));
+    assert.match(sectionText(payload.blocks[0]), /^:warning: .*a scan that did not complete\.$/);
+    assert.equal(
+      fields(payload)[0],
+      "*Dependency audit*\n:warning: Did not complete: npm audit read 0 packages and " +
+        "osv-scanner 1642, so the lockfile was not scanned.",
+    );
+  });
+
+  test("an unreadable report", () => {
+    const report: AuditReport = { state: "unreadable", reason: "a <report> is not JSON" };
+    const payload = buildWeeklyPayload(weeklyRun({ audit: { result: "success", report } }));
+    assert.equal(
+      fields(payload)[0],
+      "*Dependency audit*\n:warning: Its report could not be read: a &lt;report&gt; is not JSON.",
+    );
+  });
+
+  test("TruffleHog failed", () => {
+    const payload = buildWeeklyPayload(weeklyRun({ trufflehog: { result: "failure" } }));
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":rotating_light: *Weekly security scan of permitio/docs*: a verified secret, or a " +
+        "TruffleHog scan that did not complete.",
+    );
+    assert.match(
+      fields(payload)[1] ?? "",
+      /^\*TruffleHog \(verified secrets\)\*\n:rotating_light: Failed: /,
+    );
+  });
+
+  test("TruffleHog cancelled", () => {
+    const payload = buildWeeklyPayload(weeklyRun({ trufflehog: { result: "cancelled" } }));
+    assert.match(sectionText(payload.blocks[0]), /^:warning: .*a scan that did not complete\.$/);
+    assert.equal(
+      fields(payload)[1],
+      "*TruffleHog (verified secrets)*\n:warning: Cancelled: the history was not scanned.",
+    );
+  });
+
+  test("gitleaks failed", () => {
+    const payload = buildWeeklyPayload(
+      weeklyRun({ gitleaks: { result: "failure", findings: null } }),
+    );
+    assert.match(sectionText(payload.blocks[0]), /^:warning: /);
+    assert.equal(
+      fields(payload)[2],
+      "*gitleaks (whole history)*\n:x: failure: the history was not scanned.",
+    );
+  });
+
+  test("gitleaks findings to review", () => {
+    const payload = buildWeeklyPayload(weeklyRun({ gitleaks: { result: "success", findings: 3 } }));
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":white_check_mark: *Weekly security scan of permitio/docs*: all clear.",
+    );
+    assert.equal(
+      fields(payload)[2],
+      "*gitleaks (whole history)*\n:mag: 3 findings in code scanning to review.",
+    );
+  });
+
+  test("a branch name cannot format, link or ping", () => {
+    const context = runContext({ ...RUNNER, GITHUB_REF_NAME: "x`<!here>&*" });
+    assert.match(
+      contextText(buildWeeklyPayload(weeklyRun({ context }))),
+      /^Branch `x\u2019&lt;!here&gt;&amp;\u2217` · /,
+    );
+  });
+});
+
+describe("buildVerifiedSecretsPayload", () => {
+  test("one escaped line per location, then the run", () => {
+    const payload = buildVerifiedSecretsPayload(CONTEXT, [
+      "• AWS (AKIA****): docs/a.mdx, line 3, commit 0123456789ab",
+      "• Slack: <!channel> `x`.md, line 9, commit abcdef012345",
+    ]);
+    assert.equal(
+      payload.text,
+      ":rotating_light: TruffleHog verified 2 secrets that still work in permitio/docs. " +
+        "Revoke each one where it was issued.",
+    );
+    assert.equal(
+      sectionText(payload.blocks[1]),
+      "• AWS (AKIA\u2217\u2217\u2217\u2217): docs/a.mdx, line 3, commit 0123456789ab\n" +
+        "• Slack: &lt;!channel&gt; \u2019x\u2019.md, line 9, commit abcdef012345",
+    );
+    assert.match(contextText(payload), /View the run>$/);
+  });
+});
+
+describe("parseWebhookUrl", () => {
+  test("takes only https://hooks.slack.com/services/ URLs", () => {
+    assert.ok(parseWebhookUrl(WEBHOOK) !== null);
+    for (const raw of [
+      "http://hooks.slack.com/services/T/B/x",
+      "https://hooks.slack.com.evil.example/services/T/B/x",
+      "https://hooks.slack.com:8443/services/T/B/x",
+      "https://user:pass@hooks.slack.com/services/T/B/x",
+      "https://hooks.slack.com/workflows/T/B/x",
+      "not a url",
+    ]) {
+      assert.equal(parseWebhookUrl(raw), null, raw);
+    }
+  });
+});
+
+describe("postToSlack", { timeout: 5_000 }, () => {
+  const webhook = new URL(WEBHOOK);
+  const payload = buildWeeklyPayload(weeklyRun());
+  const noSleep = async () => {};
+
+  test("posts the payload as JSON, with no redirects and a timeout", async () => {
+    const stub = stubFetch([new Response("ok")]);
+    await postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep });
+    assert.equal(stub.calls.length, 1);
+    const [call] = stub.calls;
+    assert.equal(call?.url, WEBHOOK);
+    assert.equal(call?.init.method, "POST");
+    assert.equal(call?.init.redirect, "error");
+    assert.ok(call?.init.signal instanceof AbortSignal);
+    assert.deepEqual(call?.init.headers, { "Content-Type": "application/json" });
+    assert.deepEqual(JSON.parse(String(call?.init.body)), payload);
+  });
+
+  test("a 4xx fails at once, with Slack's error code", async () => {
+    const stub = stubFetch([new Response("no_service", { status: 404 })]);
+    await assert.rejects(postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep }), {
+      name: "SlackPostError",
+      message: "Slack answered 404 (no_service). Check the SLACK_WEBHOOK_URL secret.",
+    });
+    assert.equal(stub.calls.length, 1);
+  });
+
+  test("a body that is not an error code is left out: it could echo the URL", async () => {
+    const stub = stubFetch([new Response(`<html>${WEBHOOK}</html>`, { status: 403 })]);
+    await assert.rejects(postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep }), {
+      message: "Slack answered 403. Check the SLACK_WEBHOOK_URL secret.",
+    });
+  });
+
+  test("a 5xx is tried three times, then fails", async () => {
+    const sleeps: number[] = [];
+    const stub = stubFetch([500, 502, 503].map((status) => new Response("", { status })));
+    await assert.rejects(
+      postToSlack(webhook, payload, {
+        fetch: stub.fetch,
+        sleep: async (ms) => void sleeps.push(ms),
+      }),
+      { message: "Slack answered 503, after 3 attempts." },
+    );
+    assert.equal(stub.calls.length, 3);
+    assert.deepEqual(sleeps, [2000, 4000]);
+  });
+
+  test("a 429 then a 200 posts", async () => {
+    const stub = stubFetch([new Response("rate_limited", { status: 429 }), new Response("ok")]);
+    await postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep });
+    assert.equal(stub.calls.length, 2);
+  });
+
+  test("a timeout: Slack does not answer in time", async () => {
+    const hang: Fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    await assert.rejects(
+      postToSlack(webhook, payload, { fetch: hang, sleep: noSleep, timeoutMs: 20 }),
+      {
+        message: "Slack did not answer within 0.02 s, after 3 attempts.",
+      },
+    );
+  });
+
+  test("a network error names its code, never the URL", async () => {
+    const error = new TypeError(`fetch failed for ${WEBHOOK}`, {
+      cause: Object.assign(new Error(`connect ECONNREFUSED ${WEBHOOK}`), { code: "ECONNREFUSED" }),
+    });
+    const stub = stubFetch([error, error, error]);
+    await assert.rejects(postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep }), {
+      message: "the request to Slack failed: TypeError (ECONNREFUSED), after 3 attempts.",
+    });
+  });
+});
+
+describe("main", { timeout: 5_000 }, () => {
+  test("weekly: builds the notice and posts it", async () => {
+    const { code, logs, calls } = await runMain(WEEKLY_ENV, [new Response("ok")]);
+    assert.equal(code, 0);
+    assert.deepEqual(logs, ["Posted the weekly notice to Slack."]);
+    const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+    assert.match(body.text, /22 HIGH\/CRITICAL advisories/);
+  });
+
+  test("no webhook: a warning, nothing read or sent, and the step passes", async () => {
+    const { code, logs, calls } = await runMain({ ...WEEKLY_ENV, SLACK_WEBHOOK_URL: "" });
+    assert.equal(code, 0);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(logs, [
+      "::warning title=Slack not configured::SLACK_WEBHOOK_URL is not set on this repository, " +
+        "so the weekly audit result was not posted. Add the secret to enable notifications.",
+    ]);
+  });
+
+  test("a webhook that is not Slack's: an error, and nothing sent", async () => {
+    const { code, logs, calls } = await runMain({
+      ...WEEKLY_ENV,
+      SLACK_WEBHOOK_URL: `https://example.com/services/${SECRET_PATH}`,
+    });
+    assert.equal(code, 1);
+    assert.equal(calls.length, 0);
+    assert.match(
+      logs[0] ?? "",
+      /^::error title=Slack post failed::SLACK_WEBHOOK_URL is not an https:\/\/hooks\.slack\.com/,
+    );
+  });
+
+  test("Slack refuses: an error annotation, and exit 1", async () => {
+    const { code, logs } = await runMain(WEEKLY_ENV, [
+      new Response("invalid_token", { status: 403 }),
+    ]);
+    assert.equal(code, 1);
+    assert.deepEqual(logs, [
+      "::error title=Slack post failed::Slack answered 403 (invalid_token). " +
+        "Check the SLACK_WEBHOOK_URL secret.",
+    ]);
+  });
+
+  test("Slack is down: three attempts, then exit 1", async () => {
+    const down = [500, 500, 500].map((status) => new Response("", { status }));
+    const { code, calls, sleeps } = await runMain(WEEKLY_ENV, down);
+    assert.equal(code, 1);
+    assert.equal(calls.length, 3);
+    assert.deepEqual(sleeps, [2000, 4000]);
+  });
+
+  test("the audit artifact is missing: posts that the audit did not complete", async () => {
+    const { code, calls } = await runMain({ ...WEEKLY_ENV, AUDIT_DIR: await tempDir() }, [
+      new Response("ok"),
+    ]);
+    assert.equal(code, 0);
+    const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+    assert.match(body.text, /a scan that did not complete/);
+  });
+
+  for (const [name, env] of [
+    ["SLACK_NOTICE missing", { SLACK_NOTICE: "" }],
+    ["a job result GitHub does not give", { AUDIT_RESULT: "passed" }],
+    ["GITLEAKS_FINDINGS not a number", { GITLEAKS_FINDINGS: "1; rm" }],
+    ["GITHUB_SHA not a commit", { GITHUB_SHA: "main" }],
+    ["GITHUB_SERVER_URL not https", { GITHUB_SERVER_URL: "http://github.com" }],
+    ["AUDIT_DIR missing", { AUDIT_DIR: "" }],
+  ] as const) {
+    test(`an invalid input (${name}): exit 2, nothing sent`, async () => {
+      const { code, logs, calls } = await runMain({ ...WEEKLY_ENV, ...env });
+      assert.equal(code, 2);
+      assert.equal(calls.length, 0);
+      assert.match(logs[0] ?? "", /^::error title=Slack notice not built::/);
+    });
+  }
+
+  test("verified-secrets: posts each location", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "locations.txt");
+    await writeFile(file, "• AWS (AKIA****): a.mdx, line 3, commit 0123456789ab\n");
+    const { code, calls } = await runMain(
+      { SLACK_NOTICE: "verified-secrets", SLACK_WEBHOOK_URL: WEBHOOK, LOCATIONS_FILE: file },
+      [new Response("ok")],
+    );
+    assert.equal(code, 0);
+    const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+    assert.match(sectionText(body.blocks[1]), /^• AWS /);
+    assert.equal(
+      sectionText(body.blocks[0]),
+      ":rotating_light: *TruffleHog verified 1 secret that still works in permitio/docs.* " +
+        "Revoke each one where it was issued: removing it from the code does not, as it " +
+        "stays in the history.",
+    );
+  });
+
+  test("verified-secrets with no location: nothing to post", async () => {
+    const { code, logs, calls } = await runMain({
+      SLACK_NOTICE: "verified-secrets",
+      SLACK_WEBHOOK_URL: WEBHOOK,
+      LOCATIONS_FILE: join(await tempDir(), "absent.txt"),
+    });
+    assert.equal(code, 0);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(logs, [
+      "The scan wrote no location of a verified secret, so nothing is posted.",
+    ]);
+  });
+
+  test("verified-secrets with no webhook: the warning says how to see them", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "locations.txt");
+    await writeFile(file, "• AWS: a.mdx, line 3, commit 0123456789ab\n");
+    const { code, logs, calls } = await runMain({
+      SLACK_NOTICE: "verified-secrets",
+      LOCATIONS_FILE: file,
+    });
+    assert.equal(code, 0);
+    assert.equal(calls.length, 0);
+    assert.match(
+      logs[0] ?? "",
+      /^::warning title=Slack not configured::.*LOCATIONS_FILE=\/dev\/stdout/,
+    );
+    assert.ok(!logs.join("\n").includes("a.mdx"), "the location stays out of the log");
+  });
+});

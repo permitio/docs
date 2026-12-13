@@ -1,0 +1,875 @@
+// Posts the Slack notices of the Security workflow (.github/workflows/security.yml).
+// Node 24 runs it as is, stripping the types: `node .github/scripts/security-slack.ts`.
+// It needs no package: fetch, fs and the test runner are Node's own.
+//
+// SLACK_NOTICE picks the notice:
+// - weekly: the weekly or manual run's results. The dependency audit's findings
+//   (packages, advisory counts, versions to upgrade to), TruffleHog's result and the
+//   number of gitleaks findings, with the repository, branch, commit and run.
+// - verified-secrets: where each secret TruffleHog verified is (detector, file, line,
+//   commit, never the secret). The public log leaves that out, so Slack is the only
+//   place it goes.
+//
+// Input, through the environment:
+// - SLACK_NOTICE: weekly or verified-secrets.
+// - SLACK_WEBHOOK_URL: the incoming webhook, https://hooks.slack.com/services/...
+//   When it is not set the notice is not posted, with a warning, and the step passes.
+//   It is never printed.
+// - GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA and GITHUB_REF_NAME
+//   come from the runner.
+// - weekly: AUDIT_DIR (the audit job's artifact: summary.json, npm-audit.json and
+//   osv-scanner.json, which dependency-audit.sh writes), AUDIT_RESULT, GITLEAKS_RESULT,
+//   TRUFFLEHOG_RESULT (each job's result) and GITLEAKS_FINDINGS (the gitleaks job's
+//   finding count; empty when that job failed).
+// - verified-secrets: LOCATIONS_FILE, which trufflehog-verified.sh writes.
+//
+// Exit codes: 0 posted, or nothing to post, or no webhook (a warning); 1 Slack did not
+// take the notice, or SLACK_WEBHOOK_URL is not a Slack webhook; 2 an input is missing
+// or invalid.
+
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+export const SLACK_TIMEOUT_MS = 10_000;
+const SLACK_ATTEMPTS = 3;
+const SLACK_RETRY_DELAY_MS = 2_000;
+const SLACK_WEBHOOK_HOST = "hooks.slack.com";
+const SLACK_WEBHOOK_PATH_PREFIX = "/services/";
+// Slack answers a refused post with a short code such as `invalid_token`. Any other body
+// (a proxy's error page) could echo the request URL, which is the credential.
+const SLACK_ERROR_CODE = /^[a-z_]{1,64}$/;
+// A section's text holds at most 3000 characters.
+const SECTION_MAX_CHARS = 2_900;
+const VALUE_MAX_CHARS = 100;
+const MAX_PACKAGE_LINES = 10;
+
+const JOB_RESULTS = ["success", "failure", "cancelled", "skipped"] as const;
+export type JobResult = (typeof JOB_RESULTS)[number];
+
+const SEVERITIES = ["CRITICAL", "HIGH", "MODERATE", "LOW", "UNKNOWN"] as const;
+export type Severity = (typeof SEVERITIES)[number];
+
+export interface Advisory {
+  readonly package: string;
+  /** The installed version; npm audit gives only the vulnerable range. */
+  readonly version: string | null;
+  readonly range: string | null;
+  readonly ids: readonly string[];
+  readonly severity: Severity;
+  /** The lowest version above the installed one that fixes it, when known. */
+  readonly fixed: string | null;
+}
+
+export type AuditReport =
+  | { readonly state: "missing" }
+  | { readonly state: "unreadable"; readonly reason: string }
+  | { readonly state: "no-packages"; readonly npmPackages: number; readonly osvPackages: number }
+  | {
+      readonly state: "read";
+      readonly npmPackages: number;
+      readonly osvPackages: number;
+      readonly advisories: readonly Advisory[];
+    };
+
+export interface RunContext {
+  readonly repo: string;
+  readonly branch: string;
+  readonly sha: string;
+  readonly runUrl: string;
+  readonly commitUrl: string;
+}
+
+export interface WeeklyRun {
+  readonly context: RunContext;
+  readonly audit: { readonly result: JobResult; readonly report: AuditReport };
+  readonly gitleaks: { readonly result: JobResult; readonly findings: number | null };
+  readonly trufflehog: { readonly result: JobResult };
+}
+
+export interface MrkdwnText {
+  readonly type: "mrkdwn";
+  readonly text: string;
+}
+
+export type Block =
+  | { readonly type: "section"; readonly text: MrkdwnText }
+  | { readonly type: "section"; readonly fields: readonly MrkdwnText[] }
+  | { readonly type: "context"; readonly elements: readonly MrkdwnText[] };
+
+export interface SlackPayload {
+  /** The notification's text, and what clients that show no blocks show. */
+  readonly text: string;
+  readonly blocks: readonly Block[];
+  readonly unfurl_links: false;
+  readonly unfurl_media: false;
+}
+
+/** An input or a report this script cannot use; the message says which. */
+export class InputError extends Error {
+  override name = "InputError";
+}
+
+/** Slack did not take the notice; the message never holds the webhook. */
+export class SlackPostError extends Error {
+  override name = "SlackPostError";
+}
+
+const WHITESPACE_CONTROLS = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
+const INVISIBLE_CHARS = /[\p{Cc}\p{Cf}]/gu;
+const MRKDWN_FORMATTING = /[`*_~]/g;
+const MRKDWN_LOOKALIKES: Readonly<Record<string, string>> = {
+  "`": "\u2019",
+  "*": "\u2217",
+  _: "\uFF3F",
+  "~": "\uFF5E",
+};
+const BROADCAST_MENTION = /@(channel|here|everyone)/gi;
+
+/**
+ * Makes untrusted text inert on one line of Slack mrkdwn, as agent-security's
+ * host-created notice does:
+ * - line breaks and tabs become one space, so the text cannot start a line of its own;
+ * - other control and format characters (bidi overrides, zero-width) are dropped;
+ * - the text is cut at `maxChars` before escaping;
+ * - `&`, `<` and `>` become entities, so `<!channel>` and `<url|label>` neither ping
+ *   nor link;
+ * - `` ` ``, `*`, `_` and `~` become lookalikes, so the text cannot format itself or
+ *   close the code span around it;
+ * - `@channel`, `@here` and `@everyone` get a zero-width space after the `@`.
+ */
+export function escapeMrkdwn(value: string, maxChars = VALUE_MAX_CHARS): string {
+  const visible = value.replace(WHITESPACE_CONTROLS, " ").replace(INVISIBLE_CHARS, "").trim();
+  const chars = Array.from(visible);
+  const cut = chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : visible;
+  return cut
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replace(MRKDWN_FORMATTING, (char) => MRKDWN_LOOKALIKES[char] ?? char)
+    .replace(BROADCAST_MENTION, "@\u200B$1");
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** The lines that fit in one section, then how many were left out. */
+function fitLines(lines: readonly string[], maxLines: number): string {
+  const kept: string[] = [];
+  let length = 0;
+  for (const line of lines.slice(0, maxLines)) {
+    if (length + line.length + 1 > SECTION_MAX_CHARS - 40) {
+      break;
+    }
+    kept.push(line);
+    length += line.length + 1;
+  }
+  const left = lines.length - kept.length;
+  return left > 0 ? [...kept, `…and ${left} more.`].join("\n") : kept.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// The audit reports
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function records(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(isRecord) : [];
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+function severityOf(value: string | null): Severity | null {
+  const upper = value?.toUpperCase();
+  const normalized = upper === "MEDIUM" ? "MODERATE" : upper;
+  return SEVERITIES.find((severity) => severity === normalized) ?? null;
+}
+
+/** GitHub's CVSS bands, for an advisory with no GitHub severity. */
+function severityOfCvss(score: string | null): Severity {
+  const value = Number(score);
+  if (!Number.isFinite(value) || value <= 0) {
+    return "UNKNOWN";
+  }
+  if (value >= 9) {
+    return "CRITICAL";
+  }
+  if (value >= 7) {
+    return "HIGH";
+  }
+  return value >= 4 ? "MODERATE" : "LOW";
+}
+
+/** Compares versions by their numeric parts, so 1.10.0 is above 1.9.0. */
+export function compareVersions(a: string, b: string): number {
+  const parts = (version: string) =>
+    (version.split("-")[0] ?? "").split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const left = parts(a);
+  const right = parts(b);
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) {
+      return difference;
+    }
+  }
+  return 0;
+}
+
+function lowest(versions: readonly string[]): string | null {
+  return versions.reduce<string | null>(
+    (low, version) => (low === null || compareVersions(version, low) < 0 ? version : low),
+    null,
+  );
+}
+
+function highest(versions: readonly string[]): string | null {
+  return versions.reduce<string | null>(
+    (high, version) => (high === null || compareVersions(version, high) > 0 ? version : high),
+    null,
+  );
+}
+
+/** One advisory per installed package version and OSV group. */
+function osvAdvisories(report: unknown): Advisory[] {
+  if (!isRecord(report)) {
+    throw new InputError("osv-scanner.json is not a JSON object");
+  }
+  const advisories: Advisory[] = [];
+  for (const result of records(report["results"])) {
+    for (const entry of records(result["packages"])) {
+      const pkg = isRecord(entry["package"]) ? entry["package"] : {};
+      const name = text(pkg["name"]);
+      const version = text(pkg["version"]);
+      if (name === null || version === null) {
+        throw new InputError("osv-scanner.json has a package with no name or version");
+      }
+      const details = records(entry["vulnerabilities"]);
+      for (const group of records(entry["groups"])) {
+        const ids = [...strings(group["ids"]), ...strings(group["aliases"])];
+        const matching = details.filter((detail) => ids.includes(String(detail["id"])));
+        const githubSeverity = matching
+          .map((detail) =>
+            severityOf(
+              isRecord(detail["database_specific"])
+                ? text(detail["database_specific"]["severity"])
+                : null,
+            ),
+          )
+          .find((severity) => severity !== null);
+        const fixes = matching.flatMap((detail) =>
+          records(detail["affected"])
+            .filter(
+              (affected) => isRecord(affected["package"]) && affected["package"]["name"] === name,
+            )
+            .flatMap((affected) => records(affected["ranges"]))
+            .flatMap((range) => records(range["events"]))
+            .map((event) => text(event["fixed"]))
+            .filter((fixed): fixed is string => fixed !== null)
+            .filter((fixed) => compareVersions(fixed, version) > 0),
+        );
+        advisories.push({
+          package: name,
+          version,
+          range: null,
+          ids,
+          severity: githubSeverity ?? severityOfCvss(text(group["max_severity"])),
+          fixed: lowest(fixes),
+        });
+      }
+    }
+  }
+  return advisories;
+}
+
+/** npm audit's advisories, each on the package it names (not the packages that pull it in). */
+function npmAdvisories(report: unknown): Advisory[] {
+  if (!isRecord(report)) {
+    throw new InputError("npm-audit.json is not a JSON object");
+  }
+  const vulnerabilities = isRecord(report["vulnerabilities"]) ? report["vulnerabilities"] : {};
+  const advisories: Advisory[] = [];
+  for (const vulnerability of Object.values(vulnerabilities)) {
+    if (!isRecord(vulnerability)) {
+      continue;
+    }
+    for (const via of records(vulnerability["via"])) {
+      const name = text(via["name"]);
+      const id = text(via["url"])?.split("/").pop() ?? null;
+      if (name === null || id === null) {
+        continue;
+      }
+      advisories.push({
+        package: name,
+        version: null,
+        range: text(vulnerability["range"]),
+        ids: [id],
+        severity: severityOf(text(via["severity"])) ?? "UNKNOWN",
+        fixed: null,
+      });
+    }
+  }
+  return advisories;
+}
+
+/**
+ * The advisories of both scanners. osv-scanner's come first, since it gives the installed
+ * version and the fix; npm audit adds the ones osv-scanner did not report for that package.
+ */
+export function mergeAdvisories(npmReport: unknown, osvReport: unknown): Advisory[] {
+  const fromOsv = osvAdvisories(osvReport);
+  const seen = new Set(
+    fromOsv.flatMap((advisory) => advisory.ids.map((id) => `${advisory.package} ${id}`)),
+  );
+  const fromNpm = npmAdvisories(npmReport).filter((advisory) => {
+    const key = `${advisory.package} ${advisory.ids[0] ?? ""}`;
+    const isNew = !seen.has(key);
+    seen.add(key);
+    return isNew;
+  });
+  return [...fromOsv, ...fromNpm];
+}
+
+async function readJson(path: string): Promise<unknown> {
+  return JSON.parse(await readFile(path, "utf8")) as unknown;
+}
+
+function isMissing(error: unknown): boolean {
+  return isRecord(error) && error["code"] === "ENOENT";
+}
+
+/** What the audit job left in `dir`: nothing when its scan did not complete. */
+export async function readAuditReport(dir: string): Promise<AuditReport> {
+  let summary: unknown;
+  try {
+    summary = await readJson(join(dir, "summary.json"));
+  } catch (error) {
+    if (isMissing(error)) {
+      return { state: "missing" };
+    }
+    return { state: "unreadable", reason: "summary.json is not JSON" };
+  }
+  try {
+    const npmPackages = isRecord(summary) ? summary["npm"] : undefined;
+    const osvPackages = isRecord(summary) ? summary["osv"] : undefined;
+    if (!Number.isInteger(npmPackages) || !Number.isInteger(osvPackages)) {
+      throw new InputError("summary.json has no npm and osv package counts");
+    }
+    const counts = { npmPackages: Number(npmPackages), osvPackages: Number(osvPackages) };
+    if (counts.npmPackages === 0 || counts.osvPackages === 0) {
+      return { state: "no-packages", ...counts };
+    }
+    const advisories = mergeAdvisories(
+      await readJson(join(dir, "npm-audit.json")),
+      await readJson(join(dir, "osv-scanner.json")),
+    );
+    return { state: "read", ...counts, advisories };
+  } catch (error) {
+    if (error instanceof InputError) {
+      return { state: "unreadable", reason: error.message };
+    }
+    if (error instanceof SyntaxError) {
+      return { state: "unreadable", reason: "a report is not JSON" };
+    }
+    if (isMissing(error)) {
+      return { state: "unreadable", reason: "a report file is missing" };
+    }
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The messages
+
+const RESULT_ICON: Readonly<Record<JobResult, string>> = {
+  success: ":white_check_mark:",
+  failure: ":x:",
+  cancelled: ":warning:",
+  skipped: ":warning:",
+};
+
+const isSevere = (advisory: Advisory) =>
+  advisory.severity === "CRITICAL" || advisory.severity === "HIGH";
+
+function auditField(audit: WeeklyRun["audit"]): string {
+  const { report, result } = audit;
+  switch (report.state) {
+    case "missing":
+      return (
+        `:warning: Did not complete (job ${result}). It left no report, so a quiet ` +
+        "run is not evidence of a clean lockfile."
+      );
+    case "unreadable":
+      return `:warning: Its report could not be read: ${escapeMrkdwn(report.reason)}.`;
+    case "no-packages":
+      return (
+        `:warning: Did not complete: npm audit read ${report.npmPackages} packages and ` +
+        `osv-scanner ${report.osvPackages}, so the lockfile was not scanned.`
+      );
+    case "read": {
+      const severe = report.advisories.filter(isSevere).length;
+      const total = report.advisories.length;
+      const read =
+        `npm audit read ${report.npmPackages} packages, ` + `osv-scanner ${report.osvPackages}.`;
+      const advisories = plural(total, "advisory", "advisories");
+      if (total === 0) {
+        return `:white_check_mark: No known advisory. ${read}`;
+      }
+      return severe > 0
+        ? `:rotating_light: *${severe} HIGH/CRITICAL* of ${advisories}. ${read}`
+        : `:large_orange_diamond: ${advisories}, none HIGH/CRITICAL. ${read}`;
+    }
+  }
+}
+
+function trufflehogField(result: JobResult): string {
+  switch (result) {
+    case "success":
+      return ":white_check_mark: No verified secret in the history.";
+    case "failure":
+      return (
+        ":rotating_light: Failed: it found a working secret in the history, or did not complete; " +
+        "the run's log says which. Where each working secret is was posted before this message. " +
+        "Revoke each one where it was issued."
+      );
+    case "cancelled":
+      return ":warning: Cancelled: the history was not scanned.";
+    case "skipped":
+      return ":warning: Skipped: the history was not scanned.";
+  }
+}
+
+function gitleaksField(gitleaks: WeeklyRun["gitleaks"]): string {
+  if (gitleaks.result !== "success" || gitleaks.findings === null) {
+    return `${RESULT_ICON[gitleaks.result]} ${gitleaks.result}: the history was not scanned.`;
+  }
+  return gitleaks.findings === 0
+    ? ":white_check_mark: No finding in the history."
+    : `:mag: ${plural(gitleaks.findings, "finding", "findings")} in code scanning to review.`;
+}
+
+/** One line per package: its versions, advisory count, worst severity and the fix. */
+function packageLines(advisories: readonly Advisory[]): string[] {
+  const byPackage = new Map<string, Advisory[]>();
+  for (const advisory of advisories) {
+    byPackage.set(advisory.package, [...(byPackage.get(advisory.package) ?? []), advisory]);
+  }
+  return [...byPackage.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, group]) => {
+      const versions = [
+        ...new Set(group.map((advisory) => advisory.version).filter((v) => v !== null)),
+      ];
+      const installed =
+        versions.length > 0
+          ? versions.map((version) => escapeMrkdwn(version)).join(", ")
+          : escapeMrkdwn(group.find((advisory) => advisory.range !== null)?.range ?? "");
+      const worst = group
+        .map((advisory) => advisory.severity)
+        .reduce((a, b) => (SEVERITIES.indexOf(a) <= SEVERITIES.indexOf(b) ? a : b));
+      const fixed = highest(group.map((advisory) => advisory.fixed).filter((f) => f !== null));
+      const fix = fixed === null ? "no fix available" : `upgrade to \`${escapeMrkdwn(fixed)}\``;
+      return (
+        `• \`${escapeMrkdwn(name)}\` ${installed} — ` +
+        `${plural(group.length, "advisory", "advisories")} (${worst} worst) — ${fix}`
+      );
+    });
+}
+
+function contextBlock(context: RunContext): Block {
+  return {
+    type: "context",
+    elements: [
+      {
+        type: "mrkdwn",
+        text:
+          `Branch \`${escapeMrkdwn(context.branch)}\` · ` +
+          `Commit <${context.commitUrl}|${context.sha.slice(0, 7)}> · ` +
+          `<${context.runUrl}|View the run>`,
+      },
+    ],
+  };
+}
+
+/** The headline: the worst of the results, and what makes it so. */
+function headline(run: WeeklyRun): { icon: string; summary: string } {
+  const { report } = run.audit;
+  const advisories = report.state === "read" ? report.advisories : [];
+  const severe = advisories.filter(isSevere).length;
+  const problems: string[] = [];
+  if (severe > 0) {
+    problems.push(`${severe} HIGH/CRITICAL ${severe === 1 ? "advisory" : "advisories"}`);
+  } else if (advisories.length > 0) {
+    problems.push(plural(advisories.length, "advisory", "advisories"));
+  }
+  if (run.trufflehog.result === "failure") {
+    problems.push("a verified secret, or a TruffleHog scan that did not complete");
+  }
+  const incomplete =
+    report.state !== "read" ||
+    run.trufflehog.result === "cancelled" ||
+    run.trufflehog.result === "skipped" ||
+    run.gitleaks.result !== "success";
+  if (incomplete) {
+    problems.push("a scan that did not complete");
+  }
+  if (problems.length === 0) {
+    return { icon: ":white_check_mark:", summary: "all clear" };
+  }
+  const icon =
+    severe > 0 || run.trufflehog.result === "failure"
+      ? ":rotating_light:"
+      : incomplete
+        ? ":warning:"
+        : ":large_orange_diamond:";
+  return { icon, summary: problems.join(", ") };
+}
+
+export function buildWeeklyPayload(run: WeeklyRun): SlackPayload {
+  const repo = escapeMrkdwn(run.context.repo);
+  const { icon, summary } = headline(run);
+  const blocks: Block[] = [
+    {
+      type: "section",
+      text: { type: "mrkdwn", text: `${icon} *Weekly security scan of ${repo}*: ${summary}.` },
+    },
+    {
+      type: "section",
+      fields: [
+        { type: "mrkdwn", text: `*Dependency audit*\n${auditField(run.audit)}` },
+        {
+          type: "mrkdwn",
+          text: `*TruffleHog (verified secrets)*\n${trufflehogField(run.trufflehog.result)}`,
+        },
+        { type: "mrkdwn", text: `*gitleaks (whole history)*\n${gitleaksField(run.gitleaks)}` },
+      ],
+    },
+  ];
+  const { report } = run.audit;
+  if (report.state === "read" && report.advisories.length > 0) {
+    // Only the packages with a HIGH/CRITICAL advisory, when there are any: they are what
+    // to fix first, and a long list would hide them.
+    const severe = report.advisories.filter(isSevere);
+    const shown = severe.length > 0 ? severe : report.advisories;
+    const title =
+      severe.length > 0
+        ? "*Packages with a HIGH/CRITICAL advisory*"
+        : "*Packages with an advisory*";
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `${title}\n${fitLines(packageLines(shown), MAX_PACKAGE_LINES)}`,
+      },
+    });
+  }
+  blocks.push(contextBlock(run.context));
+  return {
+    text: `${icon} Weekly security scan of ${repo}: ${summary}.`,
+    blocks,
+    unfurl_links: false,
+    unfurl_media: false,
+  };
+}
+
+export function buildVerifiedSecretsPayload(
+  context: RunContext,
+  locations: readonly string[],
+): SlackPayload {
+  const repo = escapeMrkdwn(context.repo);
+  const secrets = plural(locations.length, "secret that still works", "secrets that still work");
+  const title = `TruffleHog verified ${secrets} in ${repo}.`;
+  // A location line names its detector, file and commit; a file name is untrusted text.
+  const lines = locations.map((line) => `• ${escapeMrkdwn(line.replace(/^•\s*/, ""), 300)}`);
+  return {
+    text: `:rotating_light: ${title} Revoke each one where it was issued.`,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text:
+            `:rotating_light: *${title}* Revoke each one where it was issued: removing it ` +
+            "from the code does not, as it stays in the history.",
+        },
+      },
+      { type: "section", text: { type: "mrkdwn", text: fitLines(lines, 20) } },
+      contextBlock(context),
+    ],
+    unfurl_links: false,
+    unfurl_media: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+
+/**
+ * Only `https://hooks.slack.com/services/...` with no user, password or port, so a
+ * misconfigured secret cannot send the findings anywhere else.
+ */
+export function parseWebhookUrl(raw: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const isSlackWebhook =
+    url.protocol === "https:" &&
+    url.host === SLACK_WEBHOOK_HOST &&
+    url.pathname.startsWith(SLACK_WEBHOOK_PATH_PREFIX) &&
+    url.username === "" &&
+    url.password === "";
+  return isSlackWebhook ? url : null;
+}
+
+export type Fetch = (url: URL, init: RequestInit) => Promise<Response>;
+
+export interface PostOptions {
+  readonly fetch: Fetch;
+  readonly sleep: (ms: number) => Promise<void>;
+  readonly timeoutMs?: number;
+}
+
+async function slackErrorCode(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.text()).trim();
+    return SLACK_ERROR_CODE.test(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The error's name and code only: an error's message or cause can hold the URL. */
+function describeError(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return typeof error;
+  }
+  const cause: unknown = error.cause;
+  const code = isRecord(cause) && typeof cause["code"] === "string" ? cause["code"] : null;
+  return code === null ? error.name : `${error.name} (${code})`;
+}
+
+/**
+ * Posts the payload. A 429, a 5xx, a network error and a timeout are tried again, up
+ * to three attempts; any other answer that is not 2xx fails at once.
+ */
+export async function postToSlack(
+  webhook: URL,
+  payload: SlackPayload,
+  options: PostOptions,
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? SLACK_TIMEOUT_MS;
+  let failure = "";
+  for (let attempt = 1; attempt <= SLACK_ATTEMPTS; attempt += 1) {
+    if (attempt > 1) {
+      await options.sleep(SLACK_RETRY_DELAY_MS * (attempt - 1));
+    }
+    let response: Response;
+    try {
+      response = await options.fetch(webhook, {
+        method: "POST",
+        // The payload must not leave hooks.slack.com.
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch (error) {
+      failure =
+        error instanceof Error && error.name === "TimeoutError"
+          ? `Slack did not answer within ${timeoutMs / 1000} s`
+          : `the request to Slack failed: ${describeError(error)}`;
+      continue;
+    }
+    if (response.ok) {
+      return;
+    }
+    const code = await slackErrorCode(response);
+    failure = `Slack answered ${response.status}${code === null ? "" : ` (${code})`}`;
+    if (response.status !== 429 && response.status < 500) {
+      throw new SlackPostError(`${failure}. Check the SLACK_WEBHOOK_URL secret.`);
+    }
+  }
+  throw new SlackPostError(`${failure}, after ${SLACK_ATTEMPTS} attempts.`);
+}
+
+// ---------------------------------------------------------------------------
+// The step
+
+export type Env = Readonly<Record<string, string | undefined>>;
+
+export interface Io {
+  readonly env: Env;
+  readonly fetch: Fetch;
+  readonly sleep: (ms: number) => Promise<void>;
+  readonly log: (line: string) => void;
+}
+
+/** A workflow command's data, with the characters that would end it escaped. */
+function annotation(kind: "error" | "warning", title: string, message: string): string {
+  const data = message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+  return `::${kind} title=${title}::${data}`;
+}
+
+function required(env: Env, name: string): string {
+  const value = env[name];
+  if (value === undefined || value === "") {
+    throw new InputError(`${name} is not set.`);
+  }
+  return value;
+}
+
+function matching(env: Env, name: string, pattern: RegExp): string {
+  const value = required(env, name);
+  if (!pattern.test(value)) {
+    throw new InputError(`${name} is not in the expected form.`);
+  }
+  return value;
+}
+
+function jobResult(env: Env, name: string): JobResult {
+  const value = required(env, name);
+  const result = JOB_RESULTS.find((known) => known === value);
+  if (result === undefined) {
+    throw new InputError(`${name} is "${value}", not one of ${JOB_RESULTS.join(", ")}.`);
+  }
+  return result;
+}
+
+export function runContext(env: Env): RunContext {
+  const server = required(env, "GITHUB_SERVER_URL");
+  if (parseHttps(server) === null) {
+    throw new InputError("GITHUB_SERVER_URL is not an https URL.");
+  }
+  const repo = matching(env, "GITHUB_REPOSITORY", /^[\w.-]+\/[\w.-]+$/);
+  const runId = matching(env, "GITHUB_RUN_ID", /^\d+$/);
+  const sha = matching(env, "GITHUB_SHA", /^[0-9a-f]{40}$/);
+  const branch = required(env, "GITHUB_REF_NAME");
+  const base = `${server.replace(/\/+$/, "")}/${repo}`;
+  return {
+    repo,
+    branch,
+    sha,
+    runUrl: `${base}/actions/runs/${runId}`,
+    commitUrl: `${base}/commit/${sha}`,
+  };
+}
+
+function parseHttps(raw: string): URL | null {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
+  const findings = env["GITLEAKS_FINDINGS"] ?? "";
+  if (findings !== "" && !/^\d+$/.test(findings)) {
+    throw new InputError("GITLEAKS_FINDINGS is not a number.");
+  }
+  const audit = { result: jobResult(env, "AUDIT_RESULT"), dir: required(env, "AUDIT_DIR") };
+  const gitleaks = jobResult(env, "GITLEAKS_RESULT");
+  const trufflehog = jobResult(env, "TRUFFLEHOG_RESULT");
+  return {
+    context,
+    audit: { result: audit.result, report: await readAuditReport(audit.dir) },
+    gitleaks: { result: gitleaks, findings: findings === "" ? null : Number(findings) },
+    trufflehog: { result: trufflehog },
+  };
+}
+
+async function readLocations(path: string): Promise<string[]> {
+  try {
+    return (await readFile(path, "utf8")).split("\n").filter((line) => line.trim() !== "");
+  } catch (error) {
+    if (isMissing(error)) {
+      return [];
+    }
+    throw error;
+  }
+}
+
+const NOT_CONFIGURED = {
+  weekly:
+    "SLACK_WEBHOOK_URL is not set on this repository, so the weekly audit result was not " +
+    "posted. Add the secret to enable notifications.",
+  "verified-secrets":
+    "SLACK_WEBHOOK_URL is not set, so where each verified secret is was not posted. Run " +
+    "LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh in a clone to see it.",
+} as const;
+
+/** Builds the notice SLACK_NOTICE names and posts it. Returns the exit code. */
+export async function main(io: Io): Promise<number> {
+  const { env, log } = io;
+  try {
+    const notice = env["SLACK_NOTICE"];
+    if (notice !== "weekly" && notice !== "verified-secrets") {
+      throw new InputError("SLACK_NOTICE is not weekly or verified-secrets.");
+    }
+    const context = runContext(env);
+    let payload: SlackPayload;
+    if (notice === "weekly") {
+      payload = buildWeeklyPayload(await weeklyRun(env, context));
+    } else {
+      const locations = await readLocations(required(env, "LOCATIONS_FILE"));
+      if (locations.length === 0) {
+        log("The scan wrote no location of a verified secret, so nothing is posted.");
+        return 0;
+      }
+      payload = buildVerifiedSecretsPayload(context, locations);
+    }
+
+    const rawWebhook = env["SLACK_WEBHOOK_URL"]?.trim() ?? "";
+    if (rawWebhook === "") {
+      log(annotation("warning", "Slack not configured", NOT_CONFIGURED[notice]));
+      return 0;
+    }
+    const webhook = parseWebhookUrl(rawWebhook);
+    if (webhook === null) {
+      log(
+        annotation(
+          "error",
+          "Slack post failed",
+          "SLACK_WEBHOOK_URL is not an https://hooks.slack.com/services/ URL. Set it to the " +
+            "channel's incoming webhook.",
+        ),
+      );
+      return 1;
+    }
+    await postToSlack(webhook, payload, { fetch: io.fetch, sleep: io.sleep });
+    log(`Posted the ${notice} notice to Slack.`);
+    return 0;
+  } catch (error) {
+    if (error instanceof InputError) {
+      log(annotation("error", "Slack notice not built", error.message));
+      return 2;
+    }
+    if (error instanceof SlackPostError) {
+      log(annotation("error", "Slack post failed", error.message));
+      return 1;
+    }
+    throw error;
+  }
+}
+
+if (import.meta.main) {
+  process.exitCode = await main({
+    env: process.env,
+    fetch: (url, init) => fetch(url, init),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    log: (line) => console.log(line),
+  });
+}
