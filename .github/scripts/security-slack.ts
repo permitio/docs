@@ -35,6 +35,8 @@ import { join } from "node:path";
 export const SLACK_TIMEOUT_MS = 10_000;
 const SLACK_ATTEMPTS = 3;
 const SLACK_RETRY_DELAY_MS = 2_000;
+// The longest a 429's Retry-After makes the next attempt wait.
+export const SLACK_MAX_RETRY_AFTER_MS = 30_000;
 const SLACK_WEBHOOK_HOST = "hooks.slack.com";
 const SLACK_WEBHOOK_PATH_PREFIX = "/services/";
 // Slack answers a refused post with a short code such as `invalid_token`. Any other body
@@ -766,9 +768,17 @@ function describeError(error: unknown): string {
   return code === null ? error.name : `${error.name} (${code})`;
 }
 
+/** A 429's Retry-After in seconds, as milliseconds up to the cap; null for any other form. */
+function retryAfterMs(response: Response): number | null {
+  const value = response.headers.get("retry-after")?.trim() ?? "";
+  return /^\d+$/.test(value) ? Math.min(Number(value) * 1000, SLACK_MAX_RETRY_AFTER_MS) : null;
+}
+
 /**
  * Posts the payload. A 429, a 5xx, a network error and a timeout are tried again, up
- * to three attempts; any other answer that is not 2xx fails at once.
+ * to three attempts, waiting 2 s then 4 s, or as long as a 429's Retry-After asks (up to
+ * 30 s); any other answer that is not 2xx fails at once. Slack may have taken a post it
+ * answered too late, so a timeout's retry can post the notice twice.
  */
 export async function postToSlack(
   webhook: URL,
@@ -777,10 +787,12 @@ export async function postToSlack(
 ): Promise<void> {
   const timeoutMs = options.timeoutMs ?? SLACK_TIMEOUT_MS;
   let failure = "";
+  let delayMs = SLACK_RETRY_DELAY_MS;
   for (let attempt = 1; attempt <= SLACK_ATTEMPTS; attempt += 1) {
     if (attempt > 1) {
-      await options.sleep(SLACK_RETRY_DELAY_MS * (attempt - 1));
+      await options.sleep(delayMs);
     }
+    delayMs = SLACK_RETRY_DELAY_MS * attempt;
     let response: Response;
     try {
       response = await options.fetch(webhook, {
@@ -803,7 +815,9 @@ export async function postToSlack(
     }
     const code = await slackErrorCode(response);
     failure = `Slack answered ${response.status}${code === null ? "" : ` (${code})`}`;
-    if (response.status !== 429 && response.status < 500) {
+    if (response.status === 429) {
+      delayMs = retryAfterMs(response) ?? delayMs;
+    } else if (response.status < 500) {
       throw new SlackPostError(`${failure}. Check the SECURITY_SLACK_WEBHOOK_URL secret.`);
     }
   }

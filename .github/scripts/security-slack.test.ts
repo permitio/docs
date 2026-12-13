@@ -26,6 +26,7 @@ import {
   postToSlack,
   readAuditReport,
   runContext,
+  SLACK_MAX_RETRY_AFTER_MS,
   type AuditReport,
   type Block,
   type Env,
@@ -807,6 +808,33 @@ describe("postToSlack", { timeout: 5_000 }, () => {
     await postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep });
     assert.equal(stub.calls.length, 2);
   });
+
+  const rateLimited = (retryAfter?: string) =>
+    new Response("rate_limited", {
+      status: 429,
+      headers: retryAfter === undefined ? {} : { "Retry-After": retryAfter },
+    });
+
+  for (const [retryAfter, expected] of [
+    ["5", [5_000, 4_000]],
+    ["120", [SLACK_MAX_RETRY_AFTER_MS, 4_000]],
+    ["0", [0, 4_000]],
+    ["Wed, 21 Oct 2026 07:28:00 GMT", [2_000, 4_000]],
+    ["-3", [2_000, 4_000]],
+  ] as const) {
+    test(`a 429 with Retry-After ${retryAfter} waits ${expected[0]} ms`, async () => {
+      const sleeps: number[] = [];
+      const stub = stubFetch([rateLimited(retryAfter), rateLimited(), rateLimited()]);
+      await assert.rejects(
+        postToSlack(webhook, payload, {
+          fetch: stub.fetch,
+          sleep: async (ms) => void sleeps.push(ms),
+        }),
+        { message: "Slack answered 429 (rate_limited), after 3 attempts." },
+      );
+      assert.deepEqual(sleeps, expected);
+    });
+  }
 
   test("a timeout: Slack does not answer in time", async () => {
     const hang: Fetch = (_url, init) =>
