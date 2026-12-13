@@ -720,6 +720,18 @@ describe("buildWeeklyPayload", () => {
 });
 
 describe("buildVerifiedSecretsPayload", () => {
+  test("long lines: as many as fit in a section's 3000 characters, then how many more", () => {
+    const locations = Array.from(
+      { length: 20 },
+      (_, index) => `• ${String(index)}${"x".repeat(400)}`,
+    );
+    const text = sectionText(buildVerifiedSecretsPayload(CONTEXT, locations).blocks[1]);
+    assert.ok(text.length <= 3000, `the section holds ${text.length} characters`);
+    const lines = text.split("\n");
+    assert.equal(lines.filter((line) => line.startsWith("• ")).length, 9);
+    assert.equal(lines.at(-1), "…and 11 more.");
+  });
+
   test("one escaped line per location, then the run", () => {
     const payload = buildVerifiedSecretsPayload(CONTEXT, [
       "• AWS (AKIA****): docs/a.mdx, line 3, commit 0123456789ab",
@@ -1001,6 +1013,30 @@ describe("main", { timeout: 5_000 }, () => {
     ]);
   });
 
+  test("an error it does not expect is thrown, and does not hold the webhook", async () => {
+    const logs: string[] = [];
+    const run = main({
+      env: {
+        ...RUNNER,
+        SLACK_NOTICE: "verified-secrets",
+        SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
+        // A directory: reading it fails with EISDIR, which is neither an input error nor
+        // a refused post.
+        LOCATIONS_FILE: await tempDir(),
+      },
+      fetch: stubFetch([]).fetch,
+      sleep: async () => {},
+      log: (line) => logs.push(line),
+    });
+    await assert.rejects(run, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as NodeJS.ErrnoException).code, "EISDIR");
+      assert.ok(!String(error.stack).includes(SECRET_PATH), "the error holds the webhook");
+      return true;
+    });
+    assert.deepEqual(logs, []);
+  });
+
   test("verified-secrets with no webhook: the warning says how to see them", async () => {
     const dir = await tempDir();
     const file = join(dir, "locations.txt");
@@ -1034,7 +1070,10 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
     return Buffer.concat(chunks).toString("utf8");
   }
 
-  /** A local stand-in for Slack: /refuse answers 404 no_service, any other path 200 ok. */
+  /**
+   * A local stand-in for Slack: /refuse answers 404 no_service, /redirect a 302 to
+   * /elsewhere on the same listener, any other path 200 ok.
+   */
   async function listen(): Promise<{ port: number; received: Received[]; close: () => void }> {
     const received: Received[] = [];
     const server = createServer(async (request, response) => {
@@ -1043,6 +1082,11 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
         contentType: request.headers["content-type"],
         body: JSON.parse(await readBody(request)) as unknown,
       });
+      if (request.url?.endsWith("/redirect") ?? false) {
+        const { port } = server.address() as AddressInfo;
+        response.writeHead(302, { Location: `http://127.0.0.1:${port}/elsewhere` }).end();
+        return;
+      }
       const refused = request.url?.endsWith("/refuse") ?? false;
       response.writeHead(refused ? 404 : 200).end(refused ? "no_service" : "ok");
     });
@@ -1082,6 +1126,28 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
         trufflehog: { result: "success", verified: 0 },
       });
       assert.deepEqual(request?.body, JSON.parse(JSON.stringify(expected)));
+    } finally {
+      listener.close();
+    }
+  });
+
+  test("a redirect is not followed: the payload never leaves the webhook's path", async () => {
+    const listener = await listen();
+    try {
+      const webhook = "https://hooks.slack.com/services/TFAKE/BFAKE/redirect";
+      const { code, logs } = await postLocally(
+        { ...WEEKLY_ENV, SECURITY_SLACK_WEBHOOK_URL: webhook },
+        listener.port,
+      );
+      assert.equal(code, 1);
+      assert.deepEqual(
+        listener.received.map((request) => request.path),
+        Array.from({ length: 3 }, () => "/services/TFAKE/BFAKE/redirect"),
+        "three attempts, and nothing sent to /elsewhere",
+      );
+      assert.deepEqual(logs, [
+        "::error title=Slack post failed::the request to Slack failed: TypeError, after 3 attempts.",
+      ]);
     } finally {
       listener.close();
     }
