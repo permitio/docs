@@ -201,10 +201,33 @@ describe("codeSpan", () => {
 });
 
 describe("compareVersions", () => {
-  test("compares numerically, ignoring a prerelease", () => {
+  test("compares the numeric parts numerically", () => {
     assert.ok(compareVersions("1.10.0", "1.9.0") > 0);
-    assert.ok(compareVersions("2.0.0-beta.1", "2.0.0") === 0);
     assert.ok(compareVersions("1.2", "1.2.1") < 0);
+    assert.equal(compareVersions("1.2.0", "1.2"), 0);
+  });
+
+  test("orders prereleases as semver does", () => {
+    const ordered = [
+      "1.0.0-alpha",
+      "1.0.0-alpha.1",
+      "1.0.0-alpha.beta",
+      "1.0.0-beta",
+      "1.0.0-beta.2",
+      "1.0.0-beta.11",
+      "1.0.0-rc.1",
+      "1.0.0",
+    ];
+    for (const [index, version] of ordered.entries()) {
+      for (const [other, otherVersion] of ordered.entries()) {
+        const order = Math.sign(compareVersions(version, otherVersion));
+        assert.equal(order, Math.sign(index - other), `${version} vs ${otherVersion}`);
+      }
+    }
+  });
+
+  test("ignores build metadata", () => {
+    assert.equal(compareVersions("1.0.0+build.1", "1.0.0+build.2"), 0);
   });
 });
 
@@ -282,6 +305,47 @@ describe("readAuditReport", () => {
         fixed: null,
       },
     ]);
+  });
+
+  test("a prerelease fix above a prerelease install is kept", async () => {
+    const dir = await auditDir({
+      ...CLEAN_REPORTS,
+      "osv-scanner.json": {
+        results: [
+          {
+            packages: [
+              {
+                package: { name: "pkg", version: "2.0.0-rc.1" },
+                groups: [{ ids: ["GHSA-1"], max_severity: "7.5" }],
+                vulnerabilities: [
+                  {
+                    id: "GHSA-1",
+                    affected: [
+                      {
+                        package: { name: "pkg" },
+                        ranges: [
+                          {
+                            events: [
+                              { introduced: "0" },
+                              { fixed: "1.9.9" },
+                              { introduced: "2.0.0-rc.0" },
+                              { fixed: "2.0.0-rc.3" },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const report = await readAuditReport(dir);
+    assert.equal(report.state, "read");
+    assert.equal(report.advisories[0]?.fixed, "2.0.0-rc.3");
   });
 
   test("osv-scanner's CVSS score when an advisory has no GitHub severity", async () => {
@@ -402,7 +466,33 @@ describe("buildWeeklyPayload", () => {
       sectionText(payload.blocks[2]),
       "*Packages with an advisory*\n" +
         "• `lib\u2019*` &gt;=1.0.0 &lt;1.4.2 — " +
-        "1 advisory (MODERATE worst) — no fix available",
+        "1 advisory (MODERATE worst) — no known fix",
+    );
+  });
+
+  test("a fix for some of a package's advisories says how many have none", () => {
+    const advisory = {
+      package: "pkg",
+      version: "1.0.0",
+      range: null,
+      severity: "HIGH" as const,
+    };
+    const report: AuditReport = {
+      state: "read",
+      npmPackages: 1,
+      osvPackages: 1,
+      advisories: [
+        { ...advisory, ids: ["GHSA-1"], fixed: "1.0.2" },
+        { ...advisory, ids: ["GHSA-2"], fixed: "1.0.1" },
+        { ...advisory, ids: ["GHSA-3"], fixed: null },
+      ],
+    };
+    const payload = buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } }));
+    assert.equal(
+      sectionText(payload.blocks[2]),
+      "*Packages with a HIGH/CRITICAL advisory*\n" +
+        "• `pkg` 1.0.0 — 3 advisories (HIGH worst) — " +
+        "upgrade to `1.0.2` (1 advisory with no known fix)",
     );
   });
 

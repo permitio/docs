@@ -228,19 +228,63 @@ function severityOfCvss(score: string | null): Severity {
   return value >= 4 ? "MODERATE" : "LOW";
 }
 
-/** Compares versions by their numeric parts, so 1.10.0 is above 1.9.0. */
+interface Version {
+  readonly core: readonly number[];
+  readonly prerelease: readonly string[];
+}
+
+function parseVersion(version: string): Version {
+  const withoutBuild = version.split("+")[0] ?? "";
+  const dash = withoutBuild.indexOf("-");
+  const core = dash === -1 ? withoutBuild : withoutBuild.slice(0, dash);
+  return {
+    core: core.split(".").map((part) => Number.parseInt(part, 10) || 0),
+    prerelease: dash === -1 ? [] : withoutBuild.slice(dash + 1).split("."),
+  };
+}
+
+/** Semver's order of prerelease tags; a version with none is above any with one. */
+function comparePrerelease(a: readonly string[], b: readonly string[]): number {
+  if (a.length === 0 || b.length === 0) {
+    return b.length - a.length;
+  }
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const left = a[index];
+    const right = b[index];
+    if (left === undefined || right === undefined) {
+      return left === undefined ? -1 : 1;
+    }
+    const leftNumeric = /^\d+$/.test(left);
+    const rightNumeric = /^\d+$/.test(right);
+    if (leftNumeric && rightNumeric) {
+      const difference = Number(left) - Number(right);
+      if (difference !== 0) {
+        return difference;
+      }
+    } else if (leftNumeric !== rightNumeric) {
+      return leftNumeric ? -1 : 1;
+    } else if (left !== right) {
+      return left < right ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Compares versions as semver orders them: by their numeric parts, so 1.10.0 is above
+ * 1.9.0, then by prerelease, so 2.0.0-rc.1 < 2.0.0-rc.2 < 2.0.0. Build metadata is
+ * ignored.
+ */
 export function compareVersions(a: string, b: string): number {
-  const parts = (version: string) =>
-    (version.split("-")[0] ?? "").split(".").map((part) => Number.parseInt(part, 10) || 0);
-  const left = parts(a);
-  const right = parts(b);
-  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+  const left = parseVersion(a);
+  const right = parseVersion(b);
+  for (let index = 0; index < Math.max(left.core.length, right.core.length); index += 1) {
+    const difference = (left.core[index] ?? 0) - (right.core[index] ?? 0);
     if (difference !== 0) {
       return difference;
     }
   }
-  return 0;
+  return comparePrerelease(left.prerelease, right.prerelease);
 }
 
 function lowest(versions: readonly string[]): string | null {
@@ -475,7 +519,10 @@ function gitleaksField(gitleaks: WeeklyRun["gitleaks"]): string {
     : `:mag: ${plural(gitleaks.findings, "finding", "findings")} in code scanning to review.`;
 }
 
-/** One line per package: its versions, advisory count, worst severity and the fix. */
+/**
+ * One line per package: its versions, advisory count, worst severity and the version
+ * that fixes every advisory with a known fix, with how many have none.
+ */
 function packageLines(advisories: readonly Advisory[]): string[] {
   const byPackage = new Map<string, Advisory[]>();
   for (const advisory of advisories) {
@@ -494,8 +541,16 @@ function packageLines(advisories: readonly Advisory[]): string[] {
       const worst = group
         .map((advisory) => advisory.severity)
         .reduce((a, b) => (SEVERITIES.indexOf(a) <= SEVERITIES.indexOf(b) ? a : b));
-      const fixed = highest(group.map((advisory) => advisory.fixed).filter((f) => f !== null));
-      const fix = fixed === null ? "no fix available" : `upgrade to ${codeSpan(fixed)}`;
+      const fixes = group.map((advisory) => advisory.fixed).filter((f) => f !== null);
+      const fixed = highest(fixes);
+      const unfixed = group.length - fixes.length;
+      const fix =
+        fixed === null
+          ? "no known fix"
+          : `upgrade to ${codeSpan(fixed)}` +
+            (unfixed > 0
+              ? ` (${plural(unfixed, "advisory", "advisories")} with no known fix)`
+              : "");
       return (
         `• ${codeSpan(name)} ${installed} — ` +
         `${plural(group.length, "advisory", "advisories")} (${worst} worst) — ${fix}`
