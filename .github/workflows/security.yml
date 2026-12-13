@@ -1,0 +1,175 @@
+name: Security
+
+# The weekly dependency audit and secret scans of the whole history. A lockfile
+# that was clean when it merged does not stay clean: advisories are published
+# against versions that already shipped, so the audit runs every week as well as
+# on the pull requests and pushes that change the dependencies.
+on:
+  schedule:
+    - cron: "0 9 * * 1" # Mondays 09:00 UTC
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - package.json
+      - package-lock.json
+      - .npmrc
+      - .gitleaks.toml
+      - .gitleaksignore
+      - .github/workflows/security.yml
+      - .github/scripts/**
+  push:
+    branches:
+      - master
+    paths:
+      - package.json
+      - package-lock.json
+      - .npmrc
+      - .gitleaks.toml
+      - .gitleaksignore
+      - .github/workflows/security.yml
+      - .github/scripts/**
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Read-only. The history scan alone also writes its findings to code scanning.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  # npm audit and osv-scanner over package-lock.json
+  # (.github/scripts/dependency-audit.sh). Any finding fails the job; so does a
+  # scanner that did not complete or read no package. GitHub emails the failure of
+  # a scheduled run to whoever last changed the schedule.
+  audit:
+    name: Dependency Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      # Dependabot does not update this pin. To move it, take the version and the
+      # osv-scanner_linux_amd64 line of osv-scanner_SHA256SUMS from
+      # https://github.com/google/osv-scanner/releases.
+      - name: Install osv-scanner
+        env:
+          OSV_SCANNER_VERSION: 2.7.1
+          OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        run: |
+          release="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}"
+          .github/scripts/install-release-binary.sh \
+            "${release}/osv-scanner_linux_amd64" "${OSV_SCANNER_SHA256}" \
+            osv-scanner "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Audit package-lock.json
+        run: .github/scripts/dependency-audit.sh
+
+  # gitleaks on every commit in the history, with .gitleaks.toml and
+  # .gitleaksignore. Outside pull requests its findings go to code scanning
+  # (Security, Code scanning) as alerts to review, with the secret redacted; they
+  # do not fail the job, since a secret in history stays there once revoked. The
+  # job fails when gitleaks cannot scan.
+  gitleaks:
+    name: gitleaks (whole history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Uploads the findings to code scanning.
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The same pin as the Secret Scan job of ci.yml; see there.
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          release="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          .github/scripts/install-release-binary.sh \
+            "${release}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            "${GITLEAKS_SHA256}" gitleaks "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Scan the history
+        id: scan
+        run: |
+          if [[ ! -f .gitleaks.toml ]]; then
+            echo "::error title=Secret scan did not run::.gitleaks.toml is missing from the repository root."
+            exit 2
+          fi
+          commits=$(git rev-list --count HEAD)
+          if ((commits < 2)); then
+            echo "::error title=Secret scan did not run::The clone holds ${commits} commit(s), not the history."
+            exit 2
+          fi
+          sarif="${RUNNER_TEMP}/gitleaks.sarif"
+          gitleaks git --config .gitleaks.toml --redact --no-banner --exit-code 0 \
+            --report-format sarif --report-path "${sarif}"
+          findings=$(jq '[.runs[].results[]] | length' "${sarif}")
+          echo "gitleaks scanned ${commits} commits and found ${findings} finding(s)."
+          echo "gitleaks scanned ${commits} commits: ${findings} finding(s)." >> "$GITHUB_STEP_SUMMARY"
+
+      # A pull request's token cannot write security events when it comes from a
+      # fork, and its findings would belong to the PR's merge ref, not master.
+      - name: Upload the findings to code scanning
+        if: github.event_name != 'pull_request'
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/gitleaks.sarif
+          category: gitleaks
+
+  # TruffleHog on the history, keeping only verified secrets: candidates it
+  # confirmed still work by authenticating with them at their provider
+  # (.github/scripts/trufflehog-verified.sh). Each candidate it finds is sent to its
+  # provider, which may log a failed sign-in. A verified secret fails the job. The
+  # log is public, so it gives only how many secrets there are and their detectors.
+  trufflehog:
+    name: TruffleHog (verified secrets)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Dependabot does not update this pin. To move it, take the version and the
+      # linux_amd64 archive's line of trufflehog_<version>_checksums.txt from
+      # https://github.com/trufflesecurity/trufflehog/releases.
+      - name: Install TruffleHog
+        env:
+          TRUFFLEHOG_VERSION: 3.100.1
+          TRUFFLEHOG_SHA256: b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
+        run: |
+          release="https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}"
+          .github/scripts/install-release-binary.sh \
+            "${release}/trufflehog_${TRUFFLEHOG_VERSION}_linux_amd64.tar.gz" \
+            "${TRUFFLEHOG_SHA256}" trufflehog "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Scan the history for verified secrets
+        env:
+          LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
+        run: .github/scripts/trufflehog-verified.sh

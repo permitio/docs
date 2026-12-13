@@ -23,7 +23,9 @@ module.exports = defineConfig([
       // Docusaurus compiles JSX with the automatic runtime, so files need not import React.
       "react/react-in-jsx-scope": "off",
       "react/prop-types": "off",
-      "no-unused-vars": ["warn", { vars: "all", args: "after-used", ignoreRestSiblings: false }],
+      // Destructuring a prop out next to a rest element is how components drop the props
+      // they must not forward.
+      "no-unused-vars": ["warn", { vars: "all", args: "after-used", ignoreRestSiblings: true }],
     },
   },
   prettierRecommended,

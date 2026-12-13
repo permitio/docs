@@ -1,8 +1,6 @@
 // @ts-check
 // Note: type annotations allow type checking and IDEs autocompletion
 
-const path = require("path");
-
 // Code block themes from the www.permit.io palette; contrast notes in each file.
 const prismLightTheme = require("./src/css/prism/light");
 const prismDarkTheme = require("./src/css/prism/dark");
@@ -98,7 +96,7 @@ const config = {
     "docusaurus-plugin-sass",
     "docusaurus-plugin-hotjar",
     "docusaurus-plugin-image-zoom",
-    async function TailwindCSSPlugin(context, options) {
+    async function TailwindCSSPlugin() {
       return {
         name: "docusaurus-tailwindcss",
         configurePostCss(postcssOptions) {
