@@ -19,8 +19,9 @@
 //   come from the runner.
 // - weekly: AUDIT_DIR (the audit job's artifact: summary.json, npm-audit.json and
 //   osv-scanner.json, which dependency-audit.sh writes), AUDIT_RESULT, GITLEAKS_RESULT,
-//   TRUFFLEHOG_RESULT (each job's result) and GITLEAKS_FINDINGS (the gitleaks job's
-//   finding count; empty when that job failed).
+//   TRUFFLEHOG_RESULT (each job's result), GITLEAKS_FINDINGS (the gitleaks job's
+//   finding count) and TRUFFLEHOG_VERIFIED (how many secrets the trufflehog job
+//   verified). A count is empty when its job stopped before it counted.
 // - verified-secrets: LOCATIONS_FILE, which trufflehog-verified.sh writes.
 //
 // Exit codes: 0 posted, or nothing to post, or no webhook (a warning); 1 Slack did not
@@ -82,7 +83,8 @@ export interface WeeklyRun {
   readonly context: RunContext;
   readonly audit: { readonly result: JobResult; readonly report: AuditReport };
   readonly gitleaks: { readonly result: JobResult; readonly findings: number | null };
-  readonly trufflehog: { readonly result: JobResult };
+  /** `verified`: how many secrets the scan verified; null when it did not count them. */
+  readonly trufflehog: { readonly result: JobResult; readonly verified: number | null };
 }
 
 export interface MrkdwnText {
@@ -489,16 +491,20 @@ function auditField(audit: WeeklyRun["audit"]): string {
   }
 }
 
-function trufflehogField(result: JobResult): string {
-  switch (result) {
+function trufflehogField(trufflehog: WeeklyRun["trufflehog"]): string {
+  const verified = trufflehog.verified ?? 0;
+  if (verified > 0) {
+    return (
+      `:rotating_light: ${plural(verified, "secret", "secrets")} in the history still ` +
+      `${verified === 1 ? "works" : "work"}. Where each one is was posted before this ` +
+      "message; the run's log says if that post failed. Revoke each one where it was issued."
+    );
+  }
+  switch (trufflehog.result) {
     case "success":
       return ":white_check_mark: No verified secret in the history.";
     case "failure":
-      return (
-        ":rotating_light: Failed: it found a working secret in the history, or did not complete; " +
-        "the run's log says which. Where each working secret is was posted before this message. " +
-        "Revoke each one where it was issued."
-      );
+      return ":warning: Did not complete: the history was not scanned. The run's log says why.";
     case "cancelled":
       return ":warning: Cancelled: the history was not scanned.";
     case "skipped":
@@ -592,8 +598,9 @@ function headline(run: WeeklyRun): { icon: string; summary: string } {
   } else if (advisories.length > 0) {
     problems.push(plural(advisories.length, "advisory", "advisories"));
   }
-  if (run.trufflehog.result === "failure") {
-    problems.push("a verified secret, or a TruffleHog scan that did not complete");
+  const verified = run.trufflehog.verified ?? 0;
+  if (verified > 0) {
+    problems.push(plural(verified, "verified secret", "verified secrets"));
   }
   const { findings } = run.gitleaks;
   if (findings !== null && findings > 0) {
@@ -601,8 +608,7 @@ function headline(run: WeeklyRun): { icon: string; summary: string } {
   }
   const incomplete =
     report.state !== "read" ||
-    run.trufflehog.result === "cancelled" ||
-    run.trufflehog.result === "skipped" ||
+    (run.trufflehog.result !== "success" && verified === 0) ||
     findings === null;
   if (incomplete) {
     problems.push("a scan that did not complete");
@@ -615,7 +621,7 @@ function headline(run: WeeklyRun): { icon: string; summary: string } {
     return { icon: ":white_check_mark:", summary: "all clear" };
   }
   const icon =
-    severe > 0 || run.trufflehog.result === "failure"
+    severe > 0 || verified > 0
       ? ":rotating_light:"
       : incomplete || uploadFailed
         ? ":warning:"
@@ -637,7 +643,7 @@ export function buildWeeklyPayload(run: WeeklyRun): SlackPayload {
         { type: "mrkdwn", text: `*Dependency audit*\n${auditField(run.audit)}` },
         {
           type: "mrkdwn",
-          text: `*TruffleHog (verified secrets)*\n${trufflehogField(run.trufflehog.result)}`,
+          text: `*TruffleHog (verified secrets)*\n${trufflehogField(run.trufflehog)}`,
         },
         { type: "mrkdwn", text: `*gitleaks (whole history)*\n${gitleaksField(run.gitleaks)}` },
       ],
@@ -864,19 +870,26 @@ function parseHttps(raw: string): URL | null {
   }
 }
 
-async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
-  const findings = env["GITLEAKS_FINDINGS"] ?? "";
-  if (findings !== "" && !/^\d+$/.test(findings)) {
-    throw new InputError("GITLEAKS_FINDINGS is not a number.");
+/** A count a job gave as an output: null when the job did not set it. */
+function optionalCount(env: Env, name: string): number | null {
+  const value = env[name] ?? "";
+  if (value !== "" && !/^\d+$/.test(value)) {
+    throw new InputError(`${name} is not a number.`);
   }
+  return value === "" ? null : Number(value);
+}
+
+async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
+  const findings = optionalCount(env, "GITLEAKS_FINDINGS");
+  const verified = optionalCount(env, "TRUFFLEHOG_VERIFIED");
   const audit = { result: jobResult(env, "AUDIT_RESULT"), dir: required(env, "AUDIT_DIR") };
   const gitleaks = jobResult(env, "GITLEAKS_RESULT");
   const trufflehog = jobResult(env, "TRUFFLEHOG_RESULT");
   return {
     context,
     audit: { result: audit.result, report: await readAuditReport(audit.dir) },
-    gitleaks: { result: gitleaks, findings: findings === "" ? null : Number(findings) },
-    trufflehog: { result: trufflehog },
+    gitleaks: { result: gitleaks, findings },
+    trufflehog: { result: trufflehog, verified },
   };
 }
 

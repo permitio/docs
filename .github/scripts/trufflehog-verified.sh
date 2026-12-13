@@ -13,6 +13,10 @@
 # TruffleHog's Raw, RawV2 and SecretParts fields are not read. The results are
 # reported whatever TruffleHog's exit code, before it picks this script's.
 #
+# When GITHUB_OUTPUT is set, the step output `verified` gets how many secrets
+# TruffleHog verified, once its results are read; security.yml's weekly Slack
+# message tells a working secret from a scan that did not complete by it.
+#
 # Exit codes: 0 no verified secret; 1 a verified secret; 2 the scan did not complete,
 # LOCATIONS_FILE is not set, or TruffleHog's results are not JSON lines.
 set -euo pipefail
@@ -39,6 +43,9 @@ finished=$(jq -rR 'fromjson? | select(.msg == "finished scanning") | "\(.chunks)
 
 if ! verified=$(jq -s length "${results}" 2>/dev/null); then
   did_not_complete "TruffleHog exited ${status}, and its results are not JSON lines."
+fi
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+  echo "verified=${verified}" >>"${GITHUB_OUTPUT}"
 fi
 
 if ((verified > 0)); then

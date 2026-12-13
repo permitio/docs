@@ -1,16 +1,19 @@
 // Tests for security-slack.ts. Slack is never called: fetch is a stub that records each
 // request, or sends it to a listener on 127.0.0.1. Run: node --test .github/scripts/*.test.ts
 // A request that never ends fails its test after 5 s instead of hanging the run.
+// The workflow scripts' tests run them with bash and jq, with stubs for the scanners.
 
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import {
   buildVerifiedSecretsPayload,
@@ -81,7 +84,7 @@ function weeklyRun(overrides: Partial<WeeklyRun> = {}): WeeklyRun {
       report: { state: "read", npmPackages: 1862, osvPackages: 1642, advisories: [] },
     },
     gitleaks: { result: "success", findings: 0 },
-    trufflehog: { result: "success" },
+    trufflehog: { result: "success", verified: 0 },
     ...overrides,
   };
 }
@@ -152,6 +155,7 @@ const WEEKLY_ENV: Env = {
   GITLEAKS_RESULT: "success",
   GITLEAKS_FINDINGS: "1",
   TRUFFLEHOG_RESULT: "success",
+  TRUFFLEHOG_VERIFIED: "0",
 };
 
 describe("escapeMrkdwn", () => {
@@ -561,21 +565,57 @@ describe("buildWeeklyPayload", () => {
     );
   });
 
-  test("TruffleHog failed", () => {
-    const payload = buildWeeklyPayload(weeklyRun({ trufflehog: { result: "failure" } }));
+  test("TruffleHog verified secrets", () => {
+    const payload = buildWeeklyPayload(
+      weeklyRun({ trufflehog: { result: "failure", verified: 2 } }),
+    );
     assert.equal(
       sectionText(payload.blocks[0]),
-      ":rotating_light: *Weekly security scan of permitio/docs*: a verified secret, or a " +
-        "TruffleHog scan that did not complete.",
+      ":rotating_light: *Weekly security scan of permitio/docs*: 2 verified secrets.",
     );
-    assert.match(
-      fields(payload)[1] ?? "",
-      /^\*TruffleHog \(verified secrets\)\*\n:rotating_light: Failed: /,
+    assert.equal(
+      fields(payload)[1],
+      "*TruffleHog (verified secrets)*\n:rotating_light: 2 secrets in the history still work. " +
+        "Where each one is was posted before this message; the run's log says if that post " +
+        "failed. Revoke each one where it was issued.",
     );
   });
 
+  test("TruffleHog verified a secret but did not complete: the secret comes first", () => {
+    const payload = buildWeeklyPayload(
+      weeklyRun({ trufflehog: { result: "failure", verified: 1 } }),
+    );
+    assert.equal(
+      sectionText(payload.blocks[0]),
+      ":rotating_light: *Weekly security scan of permitio/docs*: 1 verified secret.",
+    );
+    assert.match(
+      fields(payload)[1] ?? "",
+      /\n:rotating_light: 1 secret in the history still works\./,
+    );
+  });
+
+  for (const verified of [0, null]) {
+    test(`TruffleHog failed with ${String(verified)} verified: it did not complete`, () => {
+      const payload = buildWeeklyPayload(
+        weeklyRun({ trufflehog: { result: "failure", verified } }),
+      );
+      assert.equal(
+        sectionText(payload.blocks[0]),
+        ":warning: *Weekly security scan of permitio/docs*: a scan that did not complete.",
+      );
+      assert.equal(
+        fields(payload)[1],
+        "*TruffleHog (verified secrets)*\n:warning: Did not complete: the history was not " +
+          "scanned. The run's log says why.",
+      );
+    });
+  }
+
   test("TruffleHog cancelled", () => {
-    const payload = buildWeeklyPayload(weeklyRun({ trufflehog: { result: "cancelled" } }));
+    const payload = buildWeeklyPayload(
+      weeklyRun({ trufflehog: { result: "cancelled", verified: null } }),
+    );
     assert.match(sectionText(payload.blocks[0]), /^:warning: .*a scan that did not complete\.$/);
     assert.equal(
       fields(payload)[1],
@@ -828,6 +868,16 @@ describe("main", { timeout: 5_000 }, () => {
     assert.deepEqual(sleeps, [2000, 4000]);
   });
 
+  test("weekly: TRUFFLEHOG_VERIFIED reaches the message", async () => {
+    const { code, calls } = await runMain(
+      { ...WEEKLY_ENV, TRUFFLEHOG_RESULT: "failure", TRUFFLEHOG_VERIFIED: "3" },
+      [new Response("ok")],
+    );
+    assert.equal(code, 0);
+    const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+    assert.match(body.text, /, 3 verified secrets, /);
+  });
+
   test("the audit artifact is missing: posts that the audit did not complete", async () => {
     const { code, calls } = await runMain({ ...WEEKLY_ENV, AUDIT_DIR: await tempDir() }, [
       new Response("ok"),
@@ -841,6 +891,7 @@ describe("main", { timeout: 5_000 }, () => {
     ["SLACK_NOTICE missing", { SLACK_NOTICE: "" }],
     ["a job result GitHub does not give", { AUDIT_RESULT: "passed" }],
     ["GITLEAKS_FINDINGS not a number", { GITLEAKS_FINDINGS: "1; rm" }],
+    ["TRUFFLEHOG_VERIFIED not a number", { TRUFFLEHOG_VERIFIED: "-1" }],
     ["GITHUB_SHA not a commit", { GITHUB_SHA: "main" }],
     ["GITHUB_SERVER_URL not https", { GITHUB_SERVER_URL: "http://github.com" }],
     ["AUDIT_DIR missing", { AUDIT_DIR: "" }],
@@ -967,7 +1018,7 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
         context: CONTEXT,
         audit: { result: "failure", report },
         gitleaks: { result: "success", findings: 1 },
-        trufflehog: { result: "success" },
+        trufflehog: { result: "success", verified: 0 },
       });
       assert.deepEqual(request?.body, JSON.parse(JSON.stringify(expected)));
     } finally {
@@ -992,5 +1043,94 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
     } finally {
       listener.close();
     }
+  });
+});
+
+describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
+  const SCRIPTS = fileURLToPath(new URL("./", import.meta.url));
+
+  /** A directory holding `name`, an executable bash stub, for the front of PATH. */
+  async function stub(name: string, body: string): Promise<string> {
+    const dir = await tempDir();
+    await writeFile(join(dir, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+    return dir;
+  }
+
+  /** Runs a script of .github/scripts with bash; its exit code, stdout and step outputs. */
+  async function runScript(script: string, stubDir: string, env: Env = {}) {
+    const work = await tempDir();
+    const output = join(work, "github-output");
+    await writeFile(output, "");
+    let code = 0;
+    let stdout = "";
+    try {
+      ({ stdout } = await promisify(execFile)("bash", [join(SCRIPTS, script)], {
+        cwd: work,
+        env: { PATH: `${stubDir}:${process.env["PATH"] ?? ""}`, GITHUB_OUTPUT: output, ...env },
+      }));
+    } catch (error) {
+      const failed = error as { code?: unknown; stdout?: unknown };
+      code = typeof failed.code === "number" ? failed.code : -1;
+      stdout = String(failed.stdout ?? "");
+    }
+    return { code, stdout, outputs: await readFile(output, "utf8"), work };
+  }
+
+  describe("trufflehog-verified.sh", () => {
+    const FINISHED = JSON.stringify({
+      level: "info",
+      msg: "finished scanning",
+      chunks: 1,
+      bytes: 2,
+    });
+    const RESULT = JSON.stringify({
+      DetectorName: "AWS",
+      Redacted: "AKIA****",
+      SourceMetadata: { Data: { Git: { file: "a.mdx", line: 3, commit: "0123456789abcdef" } } },
+    });
+
+    /** A trufflehog that prints `results` and the finished line, then exits `status`. */
+    function trufflehog(results: string, status: number): Promise<string> {
+      return stub(
+        "trufflehog",
+        `printf '%s\\n' '${results}'\nprintf '%s\\n' '${FINISHED}' >&2\nexit ${status}`,
+      );
+    }
+
+    test("a verified secret: verified=1, its location, and the weekly headline", async () => {
+      const locations = join(await tempDir(), "locations.txt");
+      const run = await runScript("trufflehog-verified.sh", await trufflehog(RESULT, 183), {
+        LOCATIONS_FILE: locations,
+      });
+      assert.equal(run.code, 1);
+      assert.equal(run.outputs, "verified=1\n");
+      assert.equal(
+        await readFile(locations, "utf8"),
+        "• AWS (AKIA****): a.mdx, line 3, commit 0123456789ab\n",
+      );
+      const verified = /^verified=(\d+)$/m.exec(run.outputs)?.[1] ?? "";
+      const { calls } = await runMain(
+        { ...WEEKLY_ENV, TRUFFLEHOG_RESULT: "failure", TRUFFLEHOG_VERIFIED: verified },
+        [new Response("ok")],
+      );
+      const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+      assert.match(body.text, /, 1 verified secret, /);
+    });
+
+    test("no verified secret: verified=0", async () => {
+      const run = await runScript("trufflehog-verified.sh", await trufflehog("", 0), {
+        LOCATIONS_FILE: join(await tempDir(), "locations.txt"),
+      });
+      assert.equal(run.code, 0);
+      assert.equal(run.outputs, "verified=0\n");
+    });
+
+    test("results that are not JSON lines: exit 2 and no count", async () => {
+      const run = await runScript("trufflehog-verified.sh", await trufflehog("{not json", 0), {
+        LOCATIONS_FILE: join(await tempDir(), "locations.txt"),
+      });
+      assert.equal(run.code, 2);
+      assert.equal(run.outputs, "");
+    });
   });
 });
