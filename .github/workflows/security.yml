@@ -3,7 +3,8 @@ name: Security
 # The weekly dependency audit and secret scans of the whole history. A lockfile
 # that was clean when it merged does not stay clean: advisories are published
 # against versions that already shipped, so the audit runs every week as well as
-# on the pull requests and pushes that change the dependencies.
+# on the pull requests and pushes that change the dependencies. The weekly and
+# manual runs post their results to Slack (the notify job).
 on:
   schedule:
     - cron: "0 9 * * 1" # Mondays 09:00 UTC
@@ -34,6 +35,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Read-only. The history scan alone also writes its findings to code scanning.
+# Slack is reached through its own webhook secret.
 permissions:
   contents: read
 
@@ -77,13 +79,26 @@ jobs:
           echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
 
       - name: Audit package-lock.json
+        env:
+          AUDIT_REPORT_DIR: ${{ runner.temp }}/audit
         run: .github/scripts/dependency-audit.sh
+
+      # The reports the notify job builds the Slack message from. A scan that did
+      # not complete leaves none, and the message says so.
+      - name: Keep the audit reports
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-audit
+          path: ${{ runner.temp }}/audit/
+          if-no-files-found: ignore
+          retention-days: 30
 
   # gitleaks on every commit in the history, with .gitleaks.toml and
   # .gitleaksignore. Outside pull requests its findings go to code scanning
-  # (Security, Code scanning) as alerts to review, with the secret redacted; they
-  # do not fail the job, since a secret in history stays there once revoked. The
-  # job fails when gitleaks cannot scan.
+  # (Security, Code scanning) as alerts to review, with the secret redacted, and
+  # their number to Slack; they do not fail the job, since a secret in history
+  # stays there once revoked. The job fails when gitleaks cannot scan.
   gitleaks:
     name: gitleaks (whole history)
     runs-on: ubuntu-24.04
@@ -91,6 +106,8 @@ jobs:
     permissions:
       contents: read
       security-events: write # uploads the findings to code scanning
+    outputs:
+      findings: ${{ steps.scan.outputs.findings }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,6 +145,7 @@ jobs:
           findings=$(jq '[.runs[].results[]] | length' "${sarif}")
           echo "gitleaks scanned ${commits} commits and found ${findings} finding(s)."
           echo "gitleaks scanned ${commits} commits: ${findings} finding(s)." >> "$GITHUB_STEP_SUMMARY"
+          echo "findings=${findings}" >> "$GITHUB_OUTPUT"
 
       # A pull request's token cannot write security events when it comes from a
       # fork, and its findings would belong to the PR's merge ref, not master.
@@ -142,7 +160,9 @@ jobs:
   # confirmed still work by authenticating with them at their provider
   # (.github/scripts/trufflehog-verified.sh). Each candidate it finds is sent to its
   # provider, which may log a failed sign-in. A verified secret fails the job. The
-  # log is public, so it gives only how many secrets there are and their detectors.
+  # log is public, so it gives only how many secrets there are and their detectors;
+  # the job posts each one's file, line and commit to Slack. Nothing shows the
+  # secret.
   trufflehog:
     name: TruffleHog (verified secrets)
     runs-on: ubuntu-24.04
@@ -172,3 +192,95 @@ jobs:
         env:
           LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
         run: .github/scripts/trufflehog-verified.sh
+
+      # Where each verified secret is, which the scan left out of the log.
+      # post-to-slack.sh gives the webhook to curl on stdin, so it never reaches a
+      # log, as an action's inputs would. It runs when the scan failed, and posts
+      # when the scan wrote a location.
+      - name: Post where the verified secrets are to Slack
+        if: ${{ failure() }}
+        env:
+          LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          REPO: ${{ github.repository }} (${{ github.ref_name }})
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ ! -s ${LOCATIONS_FILE} ]]; then
+            echo "The scan wrote no location of a verified secret, so nothing is posted."
+            exit 0
+          fi
+          if [[ -z ${SLACK_WEBHOOK_URL} ]]; then
+            echo "::warning title=Slack not configured::SLACK_WEBHOOK_URL is not set, so where each verified secret is was not posted. Run LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh in a clone to see it."
+            exit 0
+          fi
+          payload="${RUNNER_TEMP}/trufflehog-slack.json"
+          jq -Rs --arg repo "${REPO}" --arg run "${RUN_URL}" '{text: (
+            ":rotating_light: *\($repo | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;"))"
+            + " - TruffleHog verified secrets that still work.*"
+            + " Revoke each one where it was issued.\n"
+            + (gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")) + ">\($run)")}' \
+            "${LOCATIONS_FILE}" >"${payload}"
+          .github/scripts/post-to-slack.sh "${payload}"
+
+  # Weekly and manual runs only. A scheduled run has no PR to comment on, so Slack
+  # is the only channel that reaches a person, which is why the message carries
+  # the findings themselves (packages, counts, versions to upgrade to) rather than
+  # just a verdict.
+  notify:
+    name: Notify Slack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [audit, gitleaks, trufflehog]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    steps:
+      # A fork, or any repository without SLACK_WEBHOOK_URL, gets a warning here
+      # instead of a failed job, so a missing webhook reads as unconfigured rather
+      # than as a broken weekly audit. The secrets context is not available in a
+      # job-level `if:`, so this step reads it and the steps below gate on it.
+      - name: Check Slack webhook is configured
+        id: check
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [[ -z ${SLACK_WEBHOOK_URL:-} ]]; then
+            echo "::warning title=Slack not configured::SLACK_WEBHOOK_URL is not set on this repository, so the weekly audit result was not posted. Add the secret to enable notifications."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The audit job's reports. Missing when its scan did not complete, and then
+      # the message says the audit did not complete.
+      - name: Download the audit reports
+        if: steps.check.outputs.configured == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dependency-audit
+          path: ${{ runner.temp }}/audit
+
+      # security-slack-message.sh escapes everything that comes from a scanner, and
+      # jq writes the payload, so advisory text cannot break out of it.
+      - name: Build the Slack message
+        if: steps.check.outputs.configured == 'true'
+        env:
+          REPO: ${{ github.repository }} (${{ github.ref_name }})
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AUDIT_DIR: ${{ runner.temp }}/audit
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
+          GITLEAKS_FINDINGS: ${{ needs.gitleaks.outputs.findings }}
+          TRUFFLEHOG_RESULT: ${{ needs.trufflehog.result }}
+        run: .github/scripts/security-slack-message.sh >"${RUNNER_TEMP}/slack.json"
+
+      - name: Post to Slack
+        if: steps.check.outputs.configured == 'true'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: .github/scripts/post-to-slack.sh "${RUNNER_TEMP}/slack.json"

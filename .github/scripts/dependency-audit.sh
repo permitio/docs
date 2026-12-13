@@ -8,6 +8,11 @@
 # when GITHUB_STEP_SUMMARY is set. A clean result needs both scanners to have read
 # at least one package, so a scan that silently read nothing fails.
 #
+# When AUDIT_REPORT_DIR is set, the scanners' reports are kept there once both
+# completed: npm-audit.json, osv-scanner.json, and summary.json with how many
+# packages each read. security.yml's Slack message is built from them
+# (security-slack-message.sh). A scan that did not complete writes none.
+#
 # Exit codes: 0 no finding; 1 a finding from either scanner; 2 a scanner did not
 # complete, or read no package.
 set -euo pipefail
@@ -52,6 +57,14 @@ if [[ -z ${osv_packages} || ${osv_packages} -eq 0 ]]; then
   did_not_complete "osv-scanner read no package from ${LOCKFILE}."
 fi
 osv_findings=$(jq '[.results[]?.packages[]?.groups[]?] | length' "${work}/osv.json")
+
+if [[ -n ${AUDIT_REPORT_DIR:-} ]]; then
+  mkdir -p "${AUDIT_REPORT_DIR}"
+  cp "${work}/npm.json" "${AUDIT_REPORT_DIR}/npm-audit.json"
+  cp "${work}/osv.json" "${AUDIT_REPORT_DIR}/osv-scanner.json"
+  jq -n --argjson npm "${npm_packages}" --argjson osv "${osv_packages}" \
+    '{npm: $npm, osv: $osv}' >"${AUDIT_REPORT_DIR}/summary.json"
+fi
 
 {
   echo "## Dependency audit of ${LOCKFILE}"
