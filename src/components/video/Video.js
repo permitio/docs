@@ -1,5 +1,30 @@
 import React from "react";
 
+const YOUTUBE_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"]);
+const VIDEO_ID = /^[\w-]{11}$/;
+
+// The embed URL for a YouTube watch, short or embed link; null for anything else.
+const youTubeEmbedUrl = (url) => {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (!YOUTUBE_HOSTS.has(parsed.hostname)) {
+    return null;
+  }
+  let id = null;
+  if (parsed.hostname === "youtu.be") {
+    id = parsed.pathname.slice(1);
+  } else if (parsed.pathname === "/watch") {
+    id = parsed.searchParams.get("v");
+  } else if (parsed.pathname.startsWith("/embed/")) {
+    id = parsed.pathname.slice("/embed/".length);
+  }
+  return id && VIDEO_ID.test(id) ? `https://www.youtube.com/embed/${id}` : null;
+};
+
 const VideoPlayer = ({
   src,
   autoPlay = true,
@@ -8,20 +33,9 @@ const VideoPlayer = ({
   className = "w-full h-full block",
   ...props
 }) => {
-  const isYouTubeLink = (url) => {
-    try {
-      const parsedUrl = new URL(url);
-      return parsedUrl.hostname.includes("youtube.com") || parsedUrl.hostname.includes("youtu.be");
-    } catch {
-      return false;
-    }
-  };
+  const embedUrl = youTubeEmbedUrl(src);
 
-  if (isYouTubeLink(src)) {
-    const embedUrl = src.includes("youtube.com")
-      ? src.replace("watch?v=", "embed/")
-      : src.replace("youtu.be/", "youtube.com/embed/");
-
+  if (embedUrl) {
     return (
       <div className={`relative ${className}`} style={{ paddingTop: "56.25%" }}>
         <iframe
