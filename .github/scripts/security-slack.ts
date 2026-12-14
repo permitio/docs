@@ -17,7 +17,7 @@
 //   It is never printed.
 // - GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA and GITHUB_REF_NAME
 //   come from the runner.
-// - weekly: AUDIT_DIR (the audit job's artifact: summary.json, npm-audit.json and
+// - weekly: AUDIT_DIR (the audit job's artifact: summary.json, pnpm-audit.json and
 //   osv-scanner.json, which dependency-audit.sh writes), AUDIT_REPORTS (`true` when the
 //   audit job wrote them, else empty), AUDIT_RESULT, GITLEAKS_RESULT,
 //   TRUFFLEHOG_RESULT (each job's result), GITLEAKS_FINDINGS (the gitleaks job's
@@ -55,7 +55,7 @@ export type Severity = (typeof SEVERITIES)[number];
 
 export interface Advisory {
   readonly package: string;
-  /** The installed version; npm audit gives only the vulnerable range. */
+  /** The installed version, when the scanner names a single one. */
   readonly version: string | null;
   readonly range: string | null;
   readonly ids: readonly string[];
@@ -71,7 +71,7 @@ export type AuditReport =
   | { readonly state: "unreadable"; readonly reason: string }
   | {
       readonly state: "read";
-      readonly npmPackages: number;
+      readonly pnpmPackages: number;
       readonly osvPackages: number;
       readonly advisories: readonly Advisory[];
     };
@@ -359,52 +359,59 @@ function osvAdvisories(report: unknown): Advisory[] {
   return advisories;
 }
 
-/** npm audit's advisories, each on the package it names (not the packages that pull it in). */
-function npmAdvisories(report: unknown): Advisory[] {
+/** The one version pnpm audit found an advisory at; null when it found several or none. */
+function foundVersion(advisory: Record<string, unknown>): string | null {
+  const versions = new Set(
+    records(advisory["findings"]).map((finding) => text(finding["version"])),
+  );
+  const [version, ...others] = versions;
+  return others.length === 0 ? (version ?? null) : null;
+}
+
+/** pnpm audit's advisories, each on the package it names (not the packages that pull it in). */
+function pnpmAdvisories(report: unknown): Advisory[] {
   if (!isRecord(report)) {
-    throw new InputError("npm-audit.json is not a JSON object");
+    throw new InputError("pnpm-audit.json is not a JSON object");
   }
-  const vulnerabilities = isRecord(report["vulnerabilities"]) ? report["vulnerabilities"] : {};
+  const entries = isRecord(report["advisories"]) ? report["advisories"] : {};
   const advisories: Advisory[] = [];
-  for (const vulnerability of Object.values(vulnerabilities)) {
-    if (!isRecord(vulnerability)) {
+  for (const advisory of Object.values(entries)) {
+    if (!isRecord(advisory)) {
       continue;
     }
-    for (const via of records(vulnerability["via"])) {
-      const name = text(via["name"]);
-      const id = text(via["url"])?.split("/").pop() ?? null;
-      if (name === null || id === null) {
-        continue;
-      }
-      advisories.push({
-        package: name,
-        version: null,
-        range: text(vulnerability["range"]),
-        ids: [id],
-        severity: severityOf(text(via["severity"])) ?? "UNKNOWN",
-        fixed: null,
-      });
+    const name = text(advisory["module_name"]);
+    const id = text(advisory["github_advisory_id"]);
+    if (name === null || id === null) {
+      continue;
     }
+    advisories.push({
+      package: name,
+      version: foundVersion(advisory),
+      range: text(advisory["vulnerable_versions"]),
+      ids: [id],
+      severity: severityOf(text(advisory["severity"])) ?? "UNKNOWN",
+      fixed: null,
+    });
   }
   return advisories;
 }
 
 /**
  * The advisories of both scanners. osv-scanner's come first, since it gives the installed
- * version and the fix; npm audit adds the ones osv-scanner did not report for that package.
+ * version and the fix; pnpm audit adds the ones osv-scanner did not report for that package.
  */
-export function mergeAdvisories(npmReport: unknown, osvReport: unknown): Advisory[] {
+export function mergeAdvisories(pnpmReport: unknown, osvReport: unknown): Advisory[] {
   const fromOsv = osvAdvisories(osvReport);
   const seen = new Set(
     fromOsv.flatMap((advisory) => advisory.ids.map((id) => `${advisory.package} ${id}`)),
   );
-  const fromNpm = npmAdvisories(npmReport).filter((advisory) => {
+  const fromPnpm = pnpmAdvisories(pnpmReport).filter((advisory) => {
     const key = `${advisory.package} ${advisory.ids[0] ?? ""}`;
     const isNew = !seen.has(key);
     seen.add(key);
     return isNew;
   });
-  return [...fromOsv, ...fromNpm];
+  return [...fromOsv, ...fromPnpm];
 }
 
 async function readJson(path: string): Promise<unknown> {
@@ -431,15 +438,15 @@ export async function readAuditReport(dir: string): Promise<AuditReport> {
     return { state: "unreadable", reason: "summary.json is not JSON" };
   }
   try {
-    const npmPackages = isRecord(summary) ? summary["npm"] : undefined;
+    const pnpmPackages = isRecord(summary) ? summary["pnpm"] : undefined;
     const osvPackages = isRecord(summary) ? summary["osv"] : undefined;
     // dependency-audit.sh writes the reports only when each scanner read a package.
-    if (!isPackageCount(npmPackages) || !isPackageCount(osvPackages)) {
-      throw new InputError("summary.json has no npm and osv package counts above 0");
+    if (!isPackageCount(pnpmPackages) || !isPackageCount(osvPackages)) {
+      throw new InputError("summary.json has no pnpm and osv package counts above 0");
     }
-    const counts = { npmPackages, osvPackages };
+    const counts = { pnpmPackages, osvPackages };
     const advisories = mergeAdvisories(
-      await readJson(join(dir, "npm-audit.json")),
+      await readJson(join(dir, "pnpm-audit.json")),
       await readJson(join(dir, "osv-scanner.json")),
     );
     return { state: "read", ...counts, advisories };
@@ -489,7 +496,7 @@ function auditField(audit: WeeklyRun["audit"]): string {
       const severe = report.advisories.filter(isSevere).length;
       const total = report.advisories.length;
       const read =
-        `npm audit read ${report.npmPackages} packages, ` + `osv-scanner ${report.osvPackages}.`;
+        `pnpm audit read ${report.pnpmPackages} packages, ` + `osv-scanner ${report.osvPackages}.`;
       const advisories = plural(total, "advisory", "advisories");
       if (total === 0) {
         return `:white_check_mark: No known advisory. ${read}`;

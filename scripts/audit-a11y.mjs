@@ -23,19 +23,19 @@
  * Docusaurus's storage key trips loudly instead of silently auditing the
  * wrong theme.
  *
- * This script does NOT start or stop the server itself — run `npm run serve`
+ * This script does NOT start or stop the server itself — run `pnpm run serve`
  * (or point BASE_URL elsewhere) first. Kept deliberately simple: one fewer
  * moving part than managing a child process, and it matches how the
  * Playwright visual spec already expects a server via `webServer` in
  * playwright.config.js.
  *
- *   npm run serve &
- *   npx playwright install chromium   # first run only
- *   npm run audit:a11y
- *   BASE_URL=http://localhost:3010 npm run audit:a11y
- *   npm run audit:a11y -- --routes=/faq,/quickstart
- *   npm run audit:a11y -- --update-baseline   # re-record scripts/a11y-baseline.json
- *   PLAYWRIGHT_CHROMIUM_PATH=/path/to/chrome npm run audit:a11y
+ *   pnpm run serve &
+ *   pnpm exec playwright install chromium   # first run only
+ *   pnpm run audit:a11y
+ *   BASE_URL=http://localhost:3010 pnpm run audit:a11y
+ *   pnpm run audit:a11y -- --routes=/faq,/quickstart
+ *   pnpm run audit:a11y -- --update-baseline   # re-record scripts/a11y-baseline.json
+ *   PLAYWRIGHT_CHROMIUM_PATH=/path/to/chrome pnpm run audit:a11y
  */
 import { chromium } from "@playwright/test";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
@@ -416,7 +416,7 @@ async function main() {
 
   if (fixed.length > 0) {
     console.log("\nFixed since the baseline was recorded. Re-record with:");
-    console.log("  npm run audit:a11y -- --update-baseline");
+    console.log("  pnpm run audit:a11y -- --update-baseline");
   }
 
   console.log("PASS (no new findings)");

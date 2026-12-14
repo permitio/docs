@@ -5,14 +5,15 @@ built with [Docusaurus 3](https://docusaurus.io/).
 
 ## Quick start
 
-You need Node.js 24 (the version in `.nvmrc`) and npm 11.
+You need Node.js 24 (the version in `.nvmrc`) and pnpm, at the version `packageManager` in
+`package.json` pins (`corepack enable` installs it).
 
 ```sh
-npm ci           # install the locked dependencies
-npm start        # dev server on http://localhost:3000, with hot reload
-npm run build    # production build into build/, with the link, route and sidebar checks
-npm run serve    # serve build/ locally
-npm run lint     # ESLint, at zero warnings
+pnpm install --frozen-lockfile  # install the locked dependencies
+pnpm start                      # dev server on http://localhost:3000, with hot reload
+pnpm run build                  # production build into build/, with the link, route and sidebar checks
+pnpm run serve                  # serve build/ locally
+pnpm run lint                   # ESLint, at zero warnings
 ```
 
 ## Writing docs

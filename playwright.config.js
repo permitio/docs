@@ -1,7 +1,7 @@
 const { devices } = require("@playwright/test");
 
 // Local key-page visual baseline (tests/visual/key-pages.spec.js): 14 pages x
-// 2 viewports x 2 themes. Not run in CI; run it with `npm run test:visual`.
+// 2 viewports x 2 themes. Not run in CI; run it with `pnpm run test:visual`.
 
 /**
  * @type {import('@playwright/test').PlaywrightTestConfig}
@@ -9,7 +9,7 @@ const { devices } = require("@playwright/test");
 const config = {
   webServer: {
     port: 3000,
-    command: "npm run serve",
+    command: "pnpm run serve",
     reuseExistingServer: true,
   },
   projects: [

@@ -4,7 +4,7 @@
 // Checks that every doc belongs to exactly one section sidebar (sidebars.js).
 // The navbar tabs are `type: 'docSidebar'` items, so a doc in no sidebar has no
 // active tab and no left navigation, and a doc in two sidebars highlights an
-// arbitrary tab. Run after `docusaurus build` (it is part of `npm run gate`):
+// arbitrary tab. Run after `docusaurus build` (it is part of `pnpm run gate`):
 //
 //   node scripts/sidebar-coverage.mjs
 //

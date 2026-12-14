@@ -4,10 +4,10 @@ import { join } from "path";
 import { KEY_PAGES } from "./key-pages.js";
 
 // Baseline "before" screenshots for the docs-site makeover. Later stages
-// re-run this spec (`npm run test:visual`) to produce "after" shots for the
+// re-run this spec (`pnpm run test:visual`) to produce "after" shots for the
 // same pages, viewports and themes so the two can be diffed.
 //
-// Run it with `npm run test:visual`.
+// Run it with `pnpm run test:visual`.
 
 const siteUrl = process.env.BASE_URL || "http://localhost:3000";
 const stylesheetPath = join(__dirname, "screenshot.css");

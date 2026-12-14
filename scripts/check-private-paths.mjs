@@ -128,7 +128,7 @@ if (selfTest.length) {
   process.exit(1);
 }
 
-const SKIP = /\.(png|jpe?g|gif|webp|ico|mp4|woff2?|ttf|pdf)$|^package-lock\.json$/i;
+const SKIP = /\.(png|jpe?g|gif|webp|ico|mp4|woff2?|ttf|pdf)$|^pnpm-lock\.yaml$/i;
 const files = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
   .split("\0")
   .filter(

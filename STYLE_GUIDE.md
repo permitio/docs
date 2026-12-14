@@ -62,7 +62,7 @@ Call `permit.check()` from your Node.js backend to decide whether a user can per
   ## Create a workspace and name your organization {#2-creating-a-workspace--naming-your-organization}
   ```
 
-  `npm run build` runs `hyperlink --check-anchors` and fails on a broken anchor.
+  `pnpm run build` runs `hyperlink --check-anchors` and fails on a broken anchor.
 
 ## Code samples
 
@@ -165,12 +165,12 @@ A warning states the condition and the consequence.
 | Instead of | Write |
 |---|---|
 | Be careful with your API key. | Anyone with your environment API key can change that environment's policy through the Permit API. Load the key from an environment variable, and don't commit it. |
-| Be careful when renaming headings. | Renaming a heading changes its anchor. Links from other pages to the old anchor break, and `npm run build` fails. |
+| Be careful when renaming headings. | Renaming a heading changes its anchor. Links from other pages to the old anchor break, and `pnpm run build` fails. |
 
 ### Links
 
 - **Link text names the destination.** "See [Sync users](/how-to/sync-users)", never "click [here]" or "this [guide]".
-- **Never link to a sibling page without a file extension.** Netlify serves every page with a trailing slash, so `[Feature parity](./nexus-pdp-feature-parity)` on `/concepts/pdp/nexus-pdp/` resolves to `/concepts/pdp/nexus-pdp/nexus-pdp-feature-parity` and 404s. Use the root-relative route (`/concepts/pdp/nexus-pdp-feature-parity`) or the file (`./nexus-pdp-feature-parity.mdx`), which Docusaurus turns into an absolute URL. `npm run build` runs `links:relative` and fails on the extensionless form.
+- **Never link to a sibling page without a file extension.** Netlify serves every page with a trailing slash, so `[Feature parity](./nexus-pdp-feature-parity)` on `/concepts/pdp/nexus-pdp/` resolves to `/concepts/pdp/nexus-pdp/nexus-pdp-feature-parity` and 404s. Use the root-relative route (`/concepts/pdp/nexus-pdp-feature-parity`) or the file (`./nexus-pdp-feature-parity.mdx`), which Docusaurus turns into an absolute URL. `pnpm run build` runs `links:relative` and fails on the extensionless form.
 - **Link to the page that owns a topic** instead of repeating its steps. Copies drift: two pages with the same steps end up with two different sets of steps.
 
 ### Examples
@@ -221,4 +221,4 @@ Score a page 0 to 2 on each dimension. A page is publishable with no zeroes and 
 - [ ] The page has one primary reader and one content type, and a how-to or tutorial ends with a success check.
 - [ ] Every section makes sense when quoted alone: no "it", "this", or "above" without a noun.
 - [ ] Warnings state the condition and the consequence. Link text names the destination.
-- [ ] `npm run build` passes.
+- [ ] `pnpm run build` passes.

@@ -30,24 +30,24 @@ Important things to know:
 
 ## Quickstart: Local Development
 
-You need Node.js 24 (the version in `.nvmrc`; `nvm use` picks it up) and npm 11.
+You need Node.js 24 (the version in `.nvmrc`; `nvm use` picks it up) and pnpm, at the version `packageManager` in `package.json` pins. `corepack enable` once makes `pnpm` run that version.
 
 1. Clone & Install Dependencies
 
 ```bash
 git clone https://github.com/permitio/docs.git
 cd docs
-npm ci
+pnpm install --frozen-lockfile
 ```
 
-Installing needs macOS, Windows, or x86_64 Linux with glibc 2.35 or newer. On other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, the install script of the `@untitaker/hyperlink` link checker finds no prebuilt binary and the install fails.
+The build needs macOS, Windows, or x86_64 Linux with glibc 2.35 or newer. The `@untitaker/hyperlink` link checker downloads its binary the first time it runs; on other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, it finds no prebuilt binary and `pnpm run build` fails at the link check.
 
-`.npmrc` sets `min-release-age=7`, so `npm install` and `npm update` skip versions published less than 7 days ago. A security fix may be newer: install it with `--min-release-age=0`.
+`pnpm-workspace.yaml` sets `minimumReleaseAge: 10080`, so `pnpm install` and `pnpm update` skip versions published less than 7 days ago. A security fix may be newer: install it with `--minimum-release-age=0`. Dependencies run no install or build scripts unless `allowBuilds` in `pnpm-workspace.yaml` allows them.
 
 1. Start the Local Server
 
 ```bash
-npm start
+pnpm start
 ```
 
 This will launch a local dev server at `http://localhost:3000`. Most changes are hot-reloaded automatically.
@@ -55,7 +55,7 @@ This will launch a local dev server at `http://localhost:3000`. Most changes are
 1. Build
 
 ```bash
-npm run build
+pnpm run build
 ```
 
 This creates a static build in the `build/` directory, the same build Netlify runs for every pull request. It also:

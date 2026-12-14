@@ -72,8 +72,8 @@ async function auditDir(files: Record<string, unknown>): Promise<string> {
 }
 
 const CLEAN_REPORTS = {
-  "summary.json": { npm: 1862, osv: 1642 },
-  "npm-audit.json": { vulnerabilities: {} },
+  "summary.json": { pnpm: 1862, osv: 1642 },
+  "pnpm-audit.json": { advisories: {} },
   "osv-scanner.json": { results: [] },
 };
 
@@ -82,7 +82,7 @@ function weeklyRun(overrides: Partial<WeeklyRun> = {}): WeeklyRun {
     context: CONTEXT,
     audit: {
       result: "success",
-      report: { state: "read", npmPackages: 1862, osvPackages: 1642, advisories: [] },
+      report: { state: "read", pnpmPackages: 1862, osvPackages: 1642, advisories: [] },
     },
     gitleaks: { result: "success", findings: 0 },
     trufflehog: { result: "success", verified: 0 },
@@ -242,16 +242,17 @@ describe("readAuditReport", () => {
   });
 
   for (const summary of [
-    { npm: 1862, osv: 0 },
-    { npm: 0, osv: 1642 },
-    { npm: 1.5, osv: 1642 },
-    { npm: "many" },
+    { pnpm: 1862, osv: 0 },
+    { pnpm: 0, osv: 1642 },
+    { pnpm: 1.5, osv: 1642 },
+    { pnpm: "many" },
+    { npm: 1862, osv: 1642 },
   ]) {
     test(`a summary with no package counts above 0: ${JSON.stringify(summary)}`, async () => {
       const dir = await auditDir({ ...CLEAN_REPORTS, "summary.json": summary });
       assert.deepEqual(await readAuditReport(dir), {
         state: "unreadable",
-        reason: "summary.json has no npm and osv package counts above 0",
+        reason: "summary.json has no pnpm and osv package counts above 0",
       });
     });
   }
@@ -265,7 +266,7 @@ describe("readAuditReport", () => {
   });
 
   test("a report file that is missing", async () => {
-    const dir = await auditDir({ "summary.json": { npm: 1, osv: 1 } });
+    const dir = await auditDir({ "summary.json": { pnpm: 1, osv: 1 } });
     assert.deepEqual(await readAuditReport(dir), {
       state: "unreadable",
       reason: "a report file is missing",
@@ -283,18 +284,47 @@ describe("readAuditReport", () => {
     assert.equal(severe.length, 22);
   });
 
-  test("an npm audit advisory osv-scanner did not report is kept, once", async () => {
-    const via = {
-      name: "lib",
-      url: "https://github.com/advisories/GHSA-aaaa",
+  test("a pnpm audit advisory osv-scanner did not report is kept, once", async () => {
+    const advisory = {
+      module_name: "lib",
+      github_advisory_id: "GHSA-aaaa",
       severity: "moderate",
+      vulnerable_versions: "<1.4.2",
+      findings: [{ version: "1.4.0" }, { version: "1.4.0" }],
     };
     const dir = await auditDir({
       ...CLEAN_REPORTS,
-      "npm-audit.json": {
-        vulnerabilities: {
-          lib: { range: "<1.4.2", via: [via] },
-          parent: { range: "2.0.0", via: ["lib", via] },
+      "pnpm-audit.json": { advisories: { "1": advisory, "2": advisory } },
+    });
+    const report = await readAuditReport(dir);
+    assert.equal(report.state, "read");
+    assert.deepEqual(report.advisories, [
+      {
+        package: "lib",
+        version: "1.4.0",
+        range: "<1.4.2",
+        ids: ["GHSA-aaaa"],
+        severity: "MODERATE",
+        fixed: null,
+      },
+    ]);
+  });
+
+  test("a pnpm audit advisory found at several versions gives its range only", async () => {
+    const dir = await auditDir({
+      ...CLEAN_REPORTS,
+      "pnpm-audit.json": {
+        advisories: {
+          "1": {
+            module_name: "lib",
+            github_advisory_id: "GHSA-bbbb",
+            severity: "bogus",
+            vulnerable_versions: "<2.0.0",
+            findings: [{ version: "1.0.0" }, { version: "1.1.0" }],
+          },
+          "2": { module_name: "lib", severity: "high", findings: [{ version: "1.0.0" }] },
+          "3": { github_advisory_id: "GHSA-cccc", severity: "high" },
+          "4": "not an advisory",
         },
       },
     });
@@ -304,12 +334,20 @@ describe("readAuditReport", () => {
       {
         package: "lib",
         version: null,
-        range: "<1.4.2",
-        ids: ["GHSA-aaaa"],
-        severity: "MODERATE",
+        range: "<2.0.0",
+        ids: ["GHSA-bbbb"],
+        severity: "UNKNOWN",
         fixed: null,
       },
     ]);
+  });
+
+  test("a pnpm audit report that is not an object", async () => {
+    const dir = await auditDir({ ...CLEAN_REPORTS, "pnpm-audit.json": [] });
+    assert.deepEqual(await readAuditReport(dir), {
+      state: "unreadable",
+      reason: "pnpm-audit.json is not a JSON object",
+    });
   });
 
   test("a prerelease fix above a prerelease install is kept", async () => {
@@ -404,7 +442,7 @@ describe("buildWeeklyPayload", () => {
     );
     assert.deepEqual(fields(payload), [
       "*Dependency audit*\n:white_check_mark: No known advisory. " +
-        "npm audit read 1862 packages, osv-scanner 1642.",
+        "pnpm audit read 1862 packages, osv-scanner 1642.",
       "*TruffleHog (verified secrets)*\n:white_check_mark: No verified secret in the history.",
       "*gitleaks (whole history)*\n:white_check_mark: No finding in the history.",
     ]);
@@ -428,7 +466,7 @@ describe("buildWeeklyPayload", () => {
     assert.equal(
       fields(payload)[0],
       "*Dependency audit*\n:rotating_light: *22 HIGH/CRITICAL* of 42 advisories. " +
-        "npm audit read 1862 packages, osv-scanner 1642.",
+        "pnpm audit read 1647 packages, osv-scanner 1647.",
     );
     assert.equal(
       sectionText(payload.blocks[2]),
@@ -449,7 +487,7 @@ describe("buildWeeklyPayload", () => {
   test("advisories, none HIGH/CRITICAL: every package, and untrusted text escaped", () => {
     const report: AuditReport = {
       state: "read",
-      npmPackages: 12,
+      pnpmPackages: 12,
       osvPackages: 12,
       advisories: [
         {
@@ -484,7 +522,7 @@ describe("buildWeeklyPayload", () => {
     };
     const report: AuditReport = {
       state: "read",
-      npmPackages: 1,
+      pnpmPackages: 1,
       osvPackages: 1,
       advisories: [
         { ...advisory, ids: ["GHSA-1"], fixed: "1.0.2" },
@@ -504,7 +542,7 @@ describe("buildWeeklyPayload", () => {
   test("a package name reads as it is spelled in its code span", () => {
     const report: AuditReport = {
       state: "read",
-      npmPackages: 1,
+      pnpmPackages: 1,
       osvPackages: 1,
       advisories: [
         {
@@ -533,7 +571,7 @@ describe("buildWeeklyPayload", () => {
       severity: "CRITICAL" as const,
       fixed: null,
     }));
-    const report: AuditReport = { state: "read", npmPackages: 1, osvPackages: 1, advisories };
+    const report: AuditReport = { state: "read", pnpmPackages: 1, osvPackages: 1, advisories };
     const lines = sectionText(
       buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } })).blocks[2],
     ).split("\n");
@@ -667,7 +705,7 @@ describe("buildWeeklyPayload", () => {
   test("gitleaks findings next to advisories: both in the headline", () => {
     const report: AuditReport = {
       state: "read",
-      npmPackages: 1,
+      pnpmPackages: 1,
       osvPackages: 1,
       advisories: [
         { package: "p", version: "1.0.0", range: null, ids: ["G"], severity: "LOW", fixed: null },
@@ -1217,12 +1255,12 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
   }
 
   describe("dependency-audit.sh", () => {
-    const LOCKFILE = { "package-lock.json": "{}" };
+    const LOCKFILE = { "pnpm-lock.yaml": "" };
 
-    /** npm and osv-scanner stubs that print the fixture reports; osv-scanner read `osv`. */
+    /** pnpm and osv-scanner stubs that print the fixture reports; osv-scanner read `osv`. */
     function scanners(osv: number): Promise<string> {
       return stubs({
-        npm: `cat '${join(FIXTURES, "findings", "npm-audit.json")}'\nexit 1`,
+        pnpm: `cat '${join(FIXTURES, "findings", "pnpm-audit.json")}'\nexit 1`,
         "osv-scanner":
           `cat '${join(FIXTURES, "findings", "osv-scanner.json")}'\n` +
           `echo 'Scanned package-lock.json file and found ${osv} packages' >&2\nexit 1`,
@@ -1241,7 +1279,7 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       assert.equal(run.outputs, "reports=true\n");
       const report = await readAuditReport(reports);
       assert.equal(report.state, "read");
-      assert.equal(report.npmPackages, 1863);
+      assert.equal(report.pnpmPackages, 1647);
       assert.equal(report.osvPackages, 1642);
       assert.equal(report.advisories.length, 42);
     });
@@ -1257,6 +1295,64 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       assert.equal(run.code, 2);
       assert.equal(run.outputs, "");
       assert.deepEqual(await readAuditReport(reports), { state: "missing" });
+    });
+
+    test("pnpm audit that returned an error: exit 2, with its message", async () => {
+      const error = {
+        error: { code: "ERR_PNPM_AUDIT_BAD_RESPONSE", message: "The audit endpoint failed" },
+      };
+      const stubDir = await stubs({
+        pnpm: `printf '%s\\n' '${JSON.stringify(error)}'\nexit 1`,
+        "osv-scanner": "exit 99",
+      });
+      const reports = join(await tempDir(), "audit");
+      const run = await runScript(
+        "dependency-audit.sh",
+        stubDir,
+        { AUDIT_REPORT_DIR: reports },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 2);
+      assert.match(run.stdout, /pnpm audit returned no report: The audit endpoint failed/);
+      assert.equal(run.outputs, "");
+      assert.deepEqual(await readAuditReport(reports), { state: "missing" });
+    });
+
+    test("pnpm audit findings alone fail the audit, one annotation each", async () => {
+      const stubDir = await stubs({
+        pnpm: `cat '${join(FIXTURES, "findings", "pnpm-audit.json")}'\nexit 1`,
+        "osv-scanner":
+          `printf '%s\\n' '{"results": []}'\n` +
+          "echo 'Scanned pnpm-lock.yaml file and found 1647 packages' >&2",
+      });
+      const run = await runScript("dependency-audit.sh", stubDir, {}, LOCKFILE);
+      assert.equal(run.code, 1);
+      assert.match(run.stdout, /^pnpm audit: 42 advisory\(ies\) in 1647 package\(s\) read\.$/m);
+      assert.equal(run.stdout.match(/^::error title=pnpm audit /gm)?.length, 42);
+      const joi = run.stdout.split("\n").find((line) => line.includes("::joi "));
+      assert.match(
+        joi ?? "",
+        /^::error title=pnpm audit high::joi 17\.13\.8: GHSA-4528-x5fx-h6hg /,
+      );
+      assert.match(joi ?? "", /\. Fixed in >=17\.13\.9\.$/);
+    });
+
+    test("pnpm audit that read no package: exit 2", async () => {
+      const report = { advisories: {}, metadata: { totalDependencies: 0 } };
+      const stubDir = await stubs({
+        pnpm: `printf '%s\\n' '${JSON.stringify(report)}'`,
+        "osv-scanner": "exit 99",
+      });
+      const run = await runScript("dependency-audit.sh", stubDir, {}, LOCKFILE);
+      assert.equal(run.code, 2);
+      assert.match(run.stdout, /pnpm audit read no package from pnpm-lock\.yaml/);
+    });
+
+    test("no pnpm-lock.yaml: exit 2 before any scanner runs", async () => {
+      const stubDir = await stubs({ pnpm: "exit 99", "osv-scanner": "exit 99" });
+      const run = await runScript("dependency-audit.sh", stubDir);
+      assert.equal(run.code, 2);
+      assert.match(run.stdout, /pnpm-lock\.yaml is missing from the repository root/);
     });
   });
 
