@@ -139,7 +139,7 @@ Every colour is a role, defined once in `tokens.scss` for light (`:root`) and re
 ### Primary
 
 - **Permit purple** (light `purple`, dark `purple-dark-theme`): fills, rules and icons. The active sidebar and TOC rule, the active tab underline, focus rings, highlighted code lines, card hover borders.
-- **Link purple** (light `link`, dark `link-dark-theme`): every purple *text*. Links, active navigation labels, primary button fills. In dark mode it is one lightness step above the brand purple, the lightest step that clears 4.5:1 on surface-3.
+- **Link purple** (light `link`, dark `link-dark-theme`): every purple _text_. Links, active navigation labels, primary button fills. In dark mode it is one lightness step above the brand purple, the lightest step that clears 4.5:1 on surface-3.
 
 ### Secondary
 

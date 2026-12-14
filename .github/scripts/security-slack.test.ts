@@ -1180,7 +1180,6 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5000 }, () => {
     return { port, received, close: () => server.close() };
   }
 
-
   test("the weekly notice arrives as the JSON payload", async () => {
     const listener = await listen();
     try {
@@ -1251,7 +1250,6 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5000 }, () => {
 describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
   const SCRIPTS = fileURLToPath(new URL("./", import.meta.url));
 
-
   /**
    * Runs a script of .github/scripts with bash in a new directory holding `files`; its exit
    * code, stdout and step outputs.
@@ -1285,7 +1283,6 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
 
   describe("dependency-audit.sh", () => {
     const LOCKFILE = { "pnpm-lock.yaml": "" };
-
 
     test("the reports it keeps are the ones readAuditReport reads", async () => {
       const reports = join(await tempDir(), "audit");

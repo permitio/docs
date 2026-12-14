@@ -36,7 +36,7 @@ function builtRoutes() {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) walk(p);
       else if (e.name === "index.html")
-        pages.push(norm(`/${  path.relative(BUILD, dir).split(path.sep).join("/")}`));
+        pages.push(norm(`/${path.relative(BUILD, dir).split(path.sep).join("/")}`));
     }
   })(BUILD);
   return { sitemap, pages, redirects: redirectFromsFromConfig() };
@@ -53,7 +53,7 @@ if (mode === "--write") {
   for (const r of redirects) byLower.set(r.toLowerCase(), r); // config spelling wins
   const routes = [...byLower.values()].toSorted();
   fs.mkdirSync(path.dirname(FIXTURE), { recursive: true });
-  fs.writeFileSync(FIXTURE, `${JSON.stringify(routes, null, 2)  }\n`);
+  fs.writeFileSync(FIXTURE, `${JSON.stringify(routes, null, 2)}\n`);
   console.log(`Wrote ${routes.length} routes`);
 } else if (mode === "--check") {
   const baseline = JSON.parse(fs.readFileSync(FIXTURE, "utf8"));
@@ -64,8 +64,9 @@ if (mode === "--write") {
   const missing = baseline.filter((r) => !routes.has(r.toLowerCase()));
   if (missing.length > 0) {
     console.error(
-      `Missing ${missing.length} routes (add a redirect or restore the page):\n${ 
-        missing.join("\n")}`,
+      `Missing ${missing.length} routes (add a redirect or restore the page):\n${missing.join(
+        "\n",
+      )}`,
     );
     process.exit(1);
   }

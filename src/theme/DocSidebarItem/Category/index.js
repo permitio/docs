@@ -100,8 +100,7 @@ export default function DocSidebarItemCategory(props) {
   if (visibleChildren.length === 0) {
     return <DocSidebarItemCategoryEmpty {...props} />;
   }
-    return <DocSidebarItemCategoryCollapsible {...props} />;
-  
+  return <DocSidebarItemCategoryCollapsible {...props} />;
 }
 function isCategoryWithHref(category) {
   return typeof category.href === "string";
@@ -161,7 +160,13 @@ function DocSidebarItemCategoryCollapsible({
     activePath,
   });
   useEffect(() => {
-    if (collapsible && expandedItem !== null && expandedItem !== undefined && expandedItem !== index && autoCollapseCategories) {
+    if (
+      collapsible &&
+      expandedItem !== null &&
+      expandedItem !== undefined &&
+      expandedItem !== index &&
+      autoCollapseCategories
+    ) {
       setCollapsed(true);
     }
   }, [collapsible, expandedItem, index, setCollapsed, autoCollapseCategories]);

@@ -106,9 +106,7 @@ for (const keyPage of KEY_PAGES) {
 
         // Confirm the theme actually applied before capturing - a silent
         // mismatch here would make "before" and "after" shots incomparable.
-        const appliedTheme = await page.evaluate(() =>
-          document.documentElement.dataset.theme,
-        );
+        const appliedTheme = await page.evaluate(() => document.documentElement.dataset.theme);
         if (appliedTheme !== theme) {
           throw new Error(
             `theme mismatch for ${keyPage.path}: expected data-theme="${theme}", got "${appliedTheme}"`,

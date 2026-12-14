@@ -134,7 +134,7 @@ function collect() {
 
   const describe = (el) => {
     const cls = typeof el.className === "string" ? el.className : "";
-    const short = cls.trim() ? `.${  cls.trim().split(/\s+/).slice(0, 3).join(".")}` : "";
+    const short = cls.trim() ? `.${cls.trim().split(/\s+/).slice(0, 3).join(".")}` : "";
     return `${el.tagName.toLowerCase()}${short}`;
   };
 
@@ -290,9 +290,7 @@ async function main() {
         // Sanity check: confirm the theme actually applied. If Docusaurus ever
         // changes its storage key or boot-script behaviour, fail loudly here
         // instead of silently auditing the wrong theme.
-        const appliedTheme = await page.evaluate(() =>
-          document.documentElement.dataset.theme,
-        );
+        const appliedTheme = await page.evaluate(() => document.documentElement.dataset.theme);
         if (appliedTheme !== scheme) {
           throw new Error(`theme mismatch: expected data-theme="${scheme}", got "${appliedTheme}"`);
         }
@@ -341,7 +339,7 @@ async function main() {
   }
 
   if (process.argv.includes("--json")) {
-    console.log(`__JSON__${  JSON.stringify(report)}`);
+    console.log(`__JSON__${JSON.stringify(report)}`);
   }
 
   // Collect stable fingerprints for every finding in this run.
@@ -377,7 +375,7 @@ async function main() {
         { generated: new Date().toISOString().slice(0, 10), findings: merged },
         null,
         2,
-      )  }\n`,
+      )}\n`,
     );
     console.log(
       `\nBaseline written: ${merged.length} known finding(s) -> scripts/a11y-baseline.json`,

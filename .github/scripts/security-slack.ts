@@ -500,8 +500,7 @@ function auditField(audit: WeeklyRun["audit"]): string {
     case "read": {
       const severe = report.advisories.filter(isSevere).length;
       const total = report.advisories.length;
-      const read =
-        `pnpm audit read ${report.pnpmPackages} packages, osv-scanner ${report.osvPackages}.`;
+      const read = `pnpm audit read ${report.pnpmPackages} packages, osv-scanner ${report.osvPackages}.`;
       const advisories = plural(total, "advisory", "advisories");
       if (total === 0) {
         return `:white_check_mark: No known advisory. ${read}`;
@@ -587,9 +586,9 @@ function packageLines(advisories: readonly Advisory[]): string[] {
       const fix =
         fixed === null
           ? "no known fix"
-          : `upgrade to ${codeSpan(fixed)}${unfixed > 0
-              ? ` (${plural(unfixed, "advisory", "advisories")} with no known fix)`
-              : ""}`;
+          : `upgrade to ${codeSpan(fixed)}${
+              unfixed > 0 ? ` (${plural(unfixed, "advisory", "advisories")} with no known fix)` : ""
+            }`;
       return (
         `• ${codeSpan(name)} ${installed} — ` +
         `${plural(group.length, "advisory", "advisories")} (${worst} worst) — ${fix}`
