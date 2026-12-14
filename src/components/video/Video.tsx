@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 
 const YOUTUBE_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"]);
 const VIDEO_ID = /^[\w-]{11}$/;
@@ -25,14 +25,16 @@ const youTubeEmbedUrl = (url: string): string | null => {
   return id && VIDEO_ID.test(id) ? `https://www.youtube.com/embed/${id}` : null;
 };
 
-interface Props {
-  /** A YouTube watch, short or embed URL, or the path of an MP4 file. */
-  readonly src: string;
-  readonly autoPlay?: boolean;
-  readonly loop?: boolean;
-  readonly controls?: boolean;
-  readonly className?: string;
-}
+/**
+ * An MP4 gets the <video> element's own props too (muted, playsInline, poster and the rest);
+ * a YouTube link ignores them.
+ */
+type Props = Readonly<
+  Omit<ComponentProps<"video">, "src" | "children"> & {
+    /** A YouTube watch, short or embed URL, or the path of an MP4 file. */
+    src: string;
+  }
+>;
 
 function VideoPlayer({
   src,
@@ -40,6 +42,7 @@ function VideoPlayer({
   loop = true,
   controls = true,
   className = "w-full h-full block",
+  ...videoProps
 }: Props): ReactNode {
   const embedUrl = youTubeEmbedUrl(src);
 
@@ -60,7 +63,13 @@ function VideoPlayer({
   }
 
   return (
-    <video controls={controls} autoPlay={autoPlay} loop={loop} className={className}>
+    <video
+      {...videoProps}
+      controls={controls}
+      autoPlay={autoPlay}
+      loop={loop}
+      className={className}
+    >
       <source src={src} type="video/mp4" />
       Your browser does not support the video tag.
     </video>
