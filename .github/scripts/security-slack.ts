@@ -18,8 +18,7 @@
 //
 // Input, through the environment:
 // - SLACK_NOTICE: weekly, verified-secrets or gate-failure.
-// - SECURITY_SLACK_WEBHOOK_URL (weekly, verified-secrets) or SLACK_WEBHOOK_URL
-//   (gate-failure, the ops channel): the incoming webhook,
+// - SECURITY_SLACK_WEBHOOK_URL: the incoming webhook, for every notice,
 //   https://hooks.slack.com/services/... When it is not set the notice is not posted,
 //   with a warning, and the step passes. It is never printed.
 // - GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA and GITHUB_REF_NAME
@@ -36,8 +35,8 @@
 // - gate-failure: GATE_RESULT, the ci-gate job's result.
 //
 // Exit codes: 0 posted, or nothing to post, or no webhook (a warning); 1 Slack did not
-// take the notice, or the webhook secret is not a Slack webhook; 2 an input is missing or
-// invalid.
+// take the notice, or SECURITY_SLACK_WEBHOOK_URL is not a Slack webhook; 2 an input is
+// missing or invalid.
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -1029,12 +1028,6 @@ async function readLocations(path: string): Promise<string[]> {
 const NOTICES = ["weekly", "verified-secrets", "gate-failure"] as const;
 type Notice = (typeof NOTICES)[number];
 
-const WEBHOOK_SECRET: Readonly<Record<Notice, string>> = {
-  weekly: "SECURITY_SLACK_WEBHOOK_URL",
-  "verified-secrets": "SECURITY_SLACK_WEBHOOK_URL",
-  "gate-failure": "SLACK_WEBHOOK_URL",
-};
-
 const NOT_CONFIGURED: Readonly<Record<Notice, string>> = {
   weekly:
     "SECURITY_SLACK_WEBHOOK_URL is not set on this repository, so the weekly audit result " +
@@ -1043,8 +1036,8 @@ const NOT_CONFIGURED: Readonly<Record<Notice, string>> = {
     "SECURITY_SLACK_WEBHOOK_URL is not set, so where each verified secret is was not posted. Run " +
     "LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh in a clone to see it.",
   "gate-failure":
-    "SLACK_WEBHOOK_URL is not set on this repository, so the failed CI run on master was not " +
-    "posted. Add the ops channel's webhook to enable it.",
+    "SECURITY_SLACK_WEBHOOK_URL is not set on this repository, so the failed CI run on " +
+    "master was not posted. Add the secret to enable notifications.",
 };
 
 /** Builds the notice SLACK_NOTICE names and posts it. Returns the exit code. */
@@ -1070,8 +1063,7 @@ export async function main(io: Io): Promise<number> {
       payload = buildVerifiedSecretsPayload(context, locations);
     }
 
-    const secret = WEBHOOK_SECRET[notice];
-    const rawWebhook = env[secret]?.trim() ?? "";
+    const rawWebhook = env["SECURITY_SLACK_WEBHOOK_URL"]?.trim() ?? "";
     if (rawWebhook === "") {
       log(annotation("warning", "Slack not configured", NOT_CONFIGURED[notice]));
       return 0;
@@ -1082,7 +1074,7 @@ export async function main(io: Io): Promise<number> {
         annotation(
           "error",
           "Slack post failed",
-          `${secret} is not an https://hooks.slack.com/services/ URL. ` +
+          "SECURITY_SLACK_WEBHOOK_URL is not an https://hooks.slack.com/services/ URL. " +
             "Set it to the channel's incoming webhook.",
         ),
       );

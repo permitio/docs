@@ -1057,45 +1057,48 @@ describe("buildGateFailurePayload", () => {
 });
 
 describe("main", { timeout: 5000 }, () => {
-  test("gate-failure: posts to SLACK_WEBHOOK_URL, not the security webhook", async () => {
+  test("gate-failure: posts to SECURITY_SLACK_WEBHOOK_URL", async () => {
     const { code, logs, calls } = await runMain(
-      {
-        SLACK_NOTICE: "gate-failure",
-        GATE_RESULT: "failure",
-        SLACK_WEBHOOK_URL: WEBHOOK,
-        SECURITY_SLACK_WEBHOOK_URL: "",
-      },
+      { SLACK_NOTICE: "gate-failure", GATE_RESULT: "failure", SECURITY_SLACK_WEBHOOK_URL: WEBHOOK },
       [new Response("ok")],
     );
     assert.equal(code, 0);
     assert.deepEqual(logs, ["Posted the gate-failure notice to Slack."]);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0]?.url, WEBHOOK);
+    assert.equal(String(calls[0]?.url), WEBHOOK);
+    const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+    assert.equal(body.text, ":x: CI failed on master in permitio/docs.");
   });
 
-  test("gate-failure with no SLACK_WEBHOOK_URL: a warning naming it, and nothing sent", async () => {
+  test("gate-failure with no webhook: a warning, and nothing sent", async () => {
     const { code, logs, calls } = await runMain({
       SLACK_NOTICE: "gate-failure",
       GATE_RESULT: "failure",
-      SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
+      SECURITY_SLACK_WEBHOOK_URL: "",
     });
     assert.equal(code, 0);
     assert.equal(calls.length, 0);
-    assert.match(logs[0] ?? "", /^::warning title=Slack not configured::SLACK_WEBHOOK_URL is not/);
+    assert.match(
+      logs[0] ?? "",
+      /^::warning title=Slack not configured::SECURITY_SLACK_WEBHOOK_URL is not set on this repository, so the failed CI run on master was not posted\./,
+    );
   });
 
   test("gate-failure with a result that is not a job result: an input error", async () => {
     const { code, logs } = await runMain({
       SLACK_NOTICE: "gate-failure",
       GATE_RESULT: "red",
-      SLACK_WEBHOOK_URL: WEBHOOK,
+      SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
     });
     assert.equal(code, 2);
     assert.match(logs[0] ?? "", /GATE_RESULT is "red"/);
   });
 
   test("an unknown notice: an input error that lists the notices", async () => {
-    const { code, logs } = await runMain({ SLACK_NOTICE: "daily", SLACK_WEBHOOK_URL: WEBHOOK });
+    const { code, logs } = await runMain({
+      SLACK_NOTICE: "daily",
+      SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
+    });
     assert.equal(code, 2);
     assert.match(
       logs[0] ?? "",
