@@ -6,8 +6,9 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -229,7 +230,7 @@ function scanners(osv: number): Promise<string> {
     pnpm: `cat '${join(FIXTURES, "findings", "pnpm-audit.json")}'\nexit 1`,
     "osv-scanner":
       `cat '${join(FIXTURES, "findings", "osv-scanner.json")}'\n` +
-      `echo 'Scanned package-lock.json file and found ${osv} packages' >&2\nexit 1`,
+      `echo 'Scanned pnpm-lock.yaml file and found ${osv} packages' >&2\nexit 1`,
   });
 }
 
@@ -1897,4 +1898,142 @@ describe("check-ci-needs.ts", () => {
     const ci = fileURLToPath(new URL("../workflows/ci.yml", import.meta.url));
     assert.deepEqual(missingNeeds(await readFile(ci, "utf8")), []);
   });
+});
+
+/** Runs a shell script with arguments; its exit code and stdout. */
+async function runWithArgs(
+  script: string,
+  args: readonly string[],
+  env: Env = {},
+): Promise<{ code: number; stdout: string }> {
+  try {
+    const { stdout } = await promisify(execFile)("bash", [script, ...args], {
+      env: { PATH: process.env["PATH"] ?? "", ...env },
+    });
+    return { code: 0, stdout };
+  } catch (error) {
+    const failed = error as { code?: unknown; stdout?: unknown };
+    return {
+      code: typeof failed.code === "number" ? failed.code : -1,
+      stdout: String(failed.stdout ?? ""),
+    };
+  }
+}
+
+async function sha256(path: string): Promise<string> {
+  return createHash("sha256")
+    .update(await readFile(path))
+    .digest("hex");
+}
+
+describe("install-release-binary.sh", { timeout: 20_000 }, () => {
+  const INSTALL = fileURLToPath(new URL("install-release-binary.sh", import.meta.url));
+  const BINARY = "#!/bin/sh\necho tool 1.0\n";
+
+  /** A release asset: the binary alone, or inside tool-1.0/ in a .tar.gz or .tar.xz. */
+  async function asset(kind: "raw" | "tar.gz" | "tar.xz"): Promise<string> {
+    const dir = await tempDir();
+    if (kind === "raw") {
+      await writeFile(join(dir, "tool"), BINARY);
+      return join(dir, "tool");
+    }
+    await mkdir(join(dir, "tool-1.0"));
+    await writeFile(join(dir, "tool-1.0", "tool"), BINARY);
+    const archive = join(dir, `tool.${kind}`);
+    const flag = kind === "tar.gz" ? "-czf" : "-cJf";
+    await promisify(execFile)("tar", [flag, archive, "-C", dir, "tool-1.0"]);
+    return archive;
+  }
+
+  for (const kind of ["raw", "tar.gz", "tar.xz"] as const) {
+    test(`a ${kind} asset with the pinned SHA-256: installs the binary, executable`, async () => {
+      const path = await asset(kind);
+      const binDir = join(await tempDir(), "bin");
+      const inside = kind === "raw" ? "tool" : "tool-1.0/tool";
+      const run = await runWithArgs(INSTALL, [
+        `file://${path}`,
+        await sha256(path),
+        inside,
+        binDir,
+      ]);
+      assert.equal(run.code, 0);
+      assert.equal(await readFile(join(binDir, "tool"), "utf8"), BINARY);
+      const installed = await stat(join(binDir, "tool"));
+      assert.equal(installed.mode & 0o777, 0o755);
+    });
+  }
+
+  test("a SHA-256 that does not match: exit 1, and no binary", async () => {
+    const path = await asset("tar.xz");
+    const binDir = join(await tempDir(), "bin");
+    const run = await runWithArgs(INSTALL, [
+      `file://${path}`,
+      "a".repeat(64),
+      "tool-1.0/tool",
+      binDir,
+    ]);
+    assert.equal(run.code, 1);
+    assert.match(run.stdout, /^::error title=Checksum mismatch::/m);
+    const installed = await readdir(binDir).catch(() => []);
+    assert.deepEqual(installed, []);
+  });
+
+  test("an archive without the binary: exit 1", async () => {
+    const path = await asset("tar.gz");
+    const run = await runWithArgs(INSTALL, [
+      `file://${path}`,
+      await sha256(path),
+      "tool-1.0/other",
+      join(await tempDir(), "bin"),
+    ]);
+    assert.equal(run.code, 1);
+    assert.match(run.stdout, /holds no tool-1\.0\/other/);
+  });
+
+  test("a download that fails: exit 1", async () => {
+    const missing = join(await tempDir(), "missing.tar.gz");
+    const run = await runWithArgs(INSTALL, [
+      `file://${missing}`,
+      "a".repeat(64),
+      "x",
+      await tempDir(),
+    ]);
+    assert.equal(run.code, 1);
+    assert.match(run.stdout, /Could not download/);
+  });
+
+  test("wrong arguments: exit 2", async () => {
+    const dir = await tempDir();
+    const sha = "a".repeat(64);
+    for (const args of [
+      ["file:///x", sha, "x"],
+      ["file:///x", "ABC", "x", dir],
+      ["file:///x", sha, "/abs", dir],
+      ["file:///x", sha, "a/../b", dir],
+    ]) {
+      const run = await runWithArgs(INSTALL, args);
+      assert.equal(run.code, 2, args.join(" "));
+    }
+  });
+});
+
+describe("scripts/hyperlink.sh", () => {
+  const HYPERLINK = fileURLToPath(new URL("../../scripts/hyperlink.sh", import.meta.url));
+
+  for (const [system, machine] of [
+    ["Linux", "aarch64"],
+    ["MINGW64_NT-10.0", "x86_64"],
+  ] as const) {
+    test(`${system} on ${machine}: no prebuilt binary, exit 2 before any download`, async () => {
+      const uname = await stubs({
+        uname: `case $1 in -s) echo '${system}' ;; -m) echo '${machine}' ;; esac`,
+        curl: "echo curl-called; exit 9",
+      });
+      const run = await runWithArgs(HYPERLINK, ["./build"], {
+        PATH: `${uname}:${process.env["PATH"] ?? ""}`,
+      });
+      assert.equal(run.code, 2);
+      assert.doesNotMatch(run.stdout, /curl-called/);
+    });
+  }
 });
