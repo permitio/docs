@@ -36,6 +36,10 @@ const config = {
       removeLegacyPostBuildHeadAttribute: true,
       useCssCascadeLayers: false,
     },
+    // Docusaurus Faster (@docusaurus/faster): Rspack bundles, SWC compiles and minifies the
+    // JavaScript and HTML, Lightning CSS minifies the CSS, and the static pages render in
+    // worker threads. Babel and webpack are no longer used, so there is no babel.config.js.
+    faster: true,
   },
   markdown: {
     mermaid: true,
