@@ -8,10 +8,12 @@ import McpGatewayPathDiagram from "@site/src/components/diagrams/McpGatewayPathD
 // imported per-file; these are registered here because they drop into many
 // pages with zero boilerplate: the next-step CTA (task 4.6) and the coded
 // architecture diagrams (task 5.1).
-export default {
+const components = {
   ...MDXComponents,
   NextStepCallout,
   DecisionFlowDiagram,
   HybridDeploymentDiagram,
   McpGatewayPathDiagram,
 };
+
+export default components;

@@ -1,4 +1,6 @@
 // Posts the Slack notices of the Security workflow (.github/workflows/security.yml).
+// One file, so the workflow runs it with Node alone, with no build or package.
+/* oxlint-disable max-lines */
 // Node 24 runs it as is, stripping the types: `node .github/scripts/security-slack.ts`.
 // It needs no package: fetch, fs and the test runner are Node's own.
 //
@@ -34,7 +36,7 @@ import { join } from "node:path";
 
 export const SLACK_TIMEOUT_MS = 10_000;
 const SLACK_ATTEMPTS = 3;
-const SLACK_RETRY_DELAY_MS = 2_000;
+const SLACK_RETRY_DELAY_MS = 2000;
 // The longest a 429's Retry-After makes the next attempt wait.
 export const SLACK_MAX_RETRY_AFTER_MS = 30_000;
 const SLACK_WEBHOOK_HOST = "hooks.slack.com";
@@ -43,7 +45,7 @@ const SLACK_WEBHOOK_PATH_PREFIX = "/services/";
 // (a proxy's error page) could echo the request URL, which is the credential.
 const SLACK_ERROR_CODE = /^[a-z_]{1,64}$/;
 // A section's text holds at most 3000 characters.
-const SECTION_MAX_CHARS = 2_900;
+const SECTION_MAX_CHARS = 2900;
 const VALUE_MAX_CHARS = 100;
 const MAX_PACKAGE_LINES = 10;
 
@@ -142,14 +144,14 @@ const BROADCAST_MENTION = /@(channel|here|everyone)/gi;
  * - `@channel`, `@here` and `@everyone` get a zero-width space after the `@`.
  */
 function inertText(value: string, maxChars: number): string {
-  const visible = value.replace(WHITESPACE_CONTROLS, " ").replace(INVISIBLE_CHARS, "").trim();
-  const chars = Array.from(visible);
+  const visible = value.replaceAll(WHITESPACE_CONTROLS, " ").replaceAll(INVISIBLE_CHARS, "").trim();
+  const chars = [...visible];
   const cut = chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : visible;
   return cut
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replace(BROADCAST_MENTION, "@\u200B$1");
+    .replaceAll(BROADCAST_MENTION, "@\u200B$1");
 }
 
 /**
@@ -158,7 +160,7 @@ function inertText(value: string, maxChars: number): string {
  * cannot format itself.
  */
 export function escapeMrkdwn(value: string, maxChars = VALUE_MAX_CHARS): string {
-  return inertText(value, maxChars).replace(
+  return inertText(value, maxChars).replaceAll(
     MRKDWN_FORMATTING,
     (char) => MRKDWN_LOOKALIKES[char] ?? char,
   );
@@ -324,8 +326,8 @@ function osvAdvisories(report: unknown): Advisory[] {
       const details = records(entry["vulnerabilities"]);
       for (const group of records(entry["groups"])) {
         const ids = [...strings(group["ids"]), ...strings(group["aliases"])];
-        const matching = details.filter((detail) => ids.includes(String(detail["id"])));
-        const githubSeverity = matching
+        const groupDetails = details.filter((detail) => ids.includes(String(detail["id"])));
+        const githubSeverity = groupDetails
           .map((detail) =>
             severityOf(
               isRecord(detail["database_specific"])
@@ -334,7 +336,7 @@ function osvAdvisories(report: unknown): Advisory[] {
             ),
           )
           .find((severity) => severity !== null);
-        const fixes = matching.flatMap((detail) =>
+        const fixes = groupDetails.flatMap((detail) =>
           records(detail["affected"])
             .filter(
               (affected) => isRecord(affected["package"]) && affected["package"]["name"] === name,
@@ -480,23 +482,26 @@ const isSevere = (advisory: Advisory) =>
 function auditField(audit: WeeklyRun["audit"]): string {
   const { report, result } = audit;
   switch (report.state) {
-    case "missing":
+    case "missing": {
       return (
         `:warning: Did not complete (job ${result}). It left no report, so a quiet ` +
         "run is not evidence of a clean lockfile."
       );
-    case "not-downloaded":
+    }
+    case "not-downloaded": {
       return (
         `:warning: It wrote its reports (job ${result}), but they could not be downloaded, ` +
         "so its findings are not listed here. The run's audit job has them."
       );
-    case "unreadable":
+    }
+    case "unreadable": {
       return `:warning: Its report could not be read: ${escapeMrkdwn(report.reason)}.`;
+    }
     case "read": {
       const severe = report.advisories.filter(isSevere).length;
       const total = report.advisories.length;
       const read =
-        `pnpm audit read ${report.pnpmPackages} packages, ` + `osv-scanner ${report.osvPackages}.`;
+        `pnpm audit read ${report.pnpmPackages} packages, osv-scanner ${report.osvPackages}.`;
       const advisories = plural(total, "advisory", "advisories");
       if (total === 0) {
         return `:white_check_mark: No known advisory. ${read}`;
@@ -518,14 +523,18 @@ function trufflehogField(trufflehog: WeeklyRun["trufflehog"]): string {
     );
   }
   switch (trufflehog.result) {
-    case "success":
+    case "success": {
       return ":white_check_mark: No verified secret in the history.";
-    case "failure":
+    }
+    case "failure": {
       return ":warning: Did not complete: the history was not scanned. The run's log says why.";
-    case "cancelled":
+    }
+    case "cancelled": {
       return ":warning: Cancelled: the history was not scanned.";
-    case "skipped":
+    }
+    case "skipped": {
       return ":warning: Skipped: the history was not scanned.";
+    }
   }
 }
 
@@ -560,7 +569,7 @@ function packageLines(advisories: readonly Advisory[]): string[] {
     byPackage.set(advisory.package, [...(byPackage.get(advisory.package) ?? []), advisory]);
   }
   return [...byPackage.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
+    .toSorted(([a], [b]) => a.localeCompare(b))
     .map(([name, group]) => {
       const versions = [
         ...new Set(group.map((advisory) => advisory.version).filter((v) => v !== null)),
@@ -578,10 +587,9 @@ function packageLines(advisories: readonly Advisory[]): string[] {
       const fix =
         fixed === null
           ? "no known fix"
-          : `upgrade to ${codeSpan(fixed)}` +
-            (unfixed > 0
+          : `upgrade to ${codeSpan(fixed)}${unfixed > 0
               ? ` (${plural(unfixed, "advisory", "advisories")} with no known fix)`
-              : "");
+              : ""}`;
       return (
         `• ${codeSpan(name)} ${installed} — ` +
         `${plural(group.length, "advisory", "advisories")} (${worst} worst) — ${fix}`
@@ -758,7 +766,8 @@ export interface PostOptions {
 
 async function slackErrorCode(response: Response): Promise<string | null> {
   try {
-    const body = (await response.text()).trim();
+    const answer = await response.text();
+    const body = answer.trim();
     return SLACK_ERROR_CODE.test(body) ? body : null;
   } catch {
     return null;
@@ -938,7 +947,8 @@ async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
 
 async function readLocations(path: string): Promise<string[]> {
   try {
-    return (await readFile(path, "utf8")).split("\n").filter((line) => line.trim() !== "");
+    const content = await readFile(path, "utf8");
+    return content.split("\n").filter((line) => line.trim() !== "");
   } catch (error) {
     if (isMissing(error)) {
       return [];
@@ -1014,7 +1024,10 @@ if (import.meta.main) {
   process.exitCode = await main({
     env: process.env,
     fetch: (url, init) => fetch(url, init),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    sleep: (ms) =>
+      new Promise((resolve) => {
+        setTimeout(resolve, ms);
+      }),
     log: (line) => console.log(line),
   });
 }

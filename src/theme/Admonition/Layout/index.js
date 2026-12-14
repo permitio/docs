@@ -10,7 +10,7 @@
 // reader has to read, so it keeps its own case in Manrope
 // (pm-admonition__heading--custom).
 import React from "react";
-import clsx from "clsx";
+import { clsx } from "clsx";
 import Translate from "@docusaurus/Translate";
 import { ThemeClassNames } from "@docusaurus/theme-common";
 

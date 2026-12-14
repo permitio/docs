@@ -25,19 +25,21 @@ const youTubeEmbedUrl = (url) => {
   return id && VIDEO_ID.test(id) ? `https://www.youtube.com/embed/${id}` : null;
 };
 
-const VideoPlayer = ({
+function VideoPlayer({
   src,
   autoPlay = true,
   loop = true,
   controls = true,
   className = "w-full h-full block",
   ...props
-}) => {
+}) {
   const embedUrl = youTubeEmbedUrl(src);
 
   if (embedUrl) {
     return (
       <div className={`relative ${className}`} style={{ paddingTop: "56.25%" }}>
+        {/* oxlint-disable-next-line react/iframe-missing-sandbox -- YouTube's player needs
+            scripts, its own origin, popups and fullscreen, which would lift the sandbox. */}
         <iframe
           src={embedUrl}
           title="YouTube video"
@@ -45,7 +47,7 @@ const VideoPlayer = ({
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
           allowFullScreen
           {...props}
-        ></iframe>
+         />
       </div>
     );
   }
@@ -56,6 +58,6 @@ const VideoPlayer = ({
       Your browser does not support the video tag.
     </video>
   );
-};
+}
 
 export default VideoPlayer;

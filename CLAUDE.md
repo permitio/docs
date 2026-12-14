@@ -16,8 +16,11 @@ such as `<YOUR_API_KEY>`, never a real key.
 - Build and check: `pnpm run build`. It runs the redirect, relative-link and private-path checks,
   the Docusaurus build, the link and anchor check, and the route and sidebar checks. Netlify runs
   the same build on every pull request.
-- Lint: `pnpm run lint` (ESLint at zero warnings) and `prek run --all-files` (every hook in
-  `.pre-commit-config.yaml`, as the `prek` job of CI runs them).
+- Lint, format and type checks: `prek run --all-files` runs every hook in
+  `.pre-commit-config.yaml` (the lockfile check, oxlint at zero warnings, the oxfmt check, tsc,
+  the security-slack tests, gitleaks, actionlint, zizmor, shellcheck, shfmt), as the `prek` job
+  of CI runs them. `pnpm run fix` applies oxlint's fixes and oxfmt. oxfmt leaves `.mdx` pages
+  and `src/sdks/` alone.
 - Dependency audit: `.github/scripts/dependency-audit.sh` (pnpm audit and osv-scanner over
   `pnpm-lock.yaml`).
 

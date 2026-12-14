@@ -1,3 +1,4 @@
+/* oxlint-disable max-lines -- one test file per module, next to it, like the module. */
 // Tests for security-slack.ts. Slack is never called: fetch is a stub that records each
 // request, or sends it to a listener on 127.0.0.1. Run: node --test .github/scripts/*.test.ts
 // A request that never ends fails its test after 5 s instead of hanging the run.
@@ -35,7 +36,7 @@ import {
   type WeeklyRun,
 } from "./security-slack.ts";
 
-const FIXTURES = fileURLToPath(new URL("./testdata/security-slack/", import.meta.url));
+const FIXTURES = fileURLToPath(new URL("testdata/security-slack/", import.meta.url));
 const SECRET_PATH = "T0SECRET/B0SECRET/xoxWebhookSecretToken123";
 const WEBHOOK = `https://hooks.slack.com/services/${SECRET_PATH}`;
 const SHA = "3c987ef536da875237895040797b793b375a86ea";
@@ -115,16 +116,16 @@ interface Recorded {
 /** A fetch stand-in that answers from a list, in order, and records each request. */
 function stubFetch(answers: readonly (Response | Error)[]): { fetch: Fetch; calls: Recorded[] } {
   const calls: Recorded[] = [];
-  const fetch: Fetch = async (url, init) => {
+  const fetch: Fetch = (url, init) => {
     calls.push({ url: url.href, init });
     const answer = answers[calls.length - 1];
     if (answer === undefined) {
-      throw new Error("no more answers");
+      return Promise.reject(new Error("no more answers"));
     }
     if (answer instanceof Error) {
-      throw answer;
+      return Promise.reject(answer);
     }
-    return answer;
+    return Promise.resolve(answer);
   };
   return { fetch, calls };
 }
@@ -136,8 +137,9 @@ async function runMain(env: Env, answers: readonly (Response | Error)[] = []) {
   const code = await main({
     env: { ...RUNNER, ...env },
     fetch: stub.fetch,
-    sleep: async (ms) => {
+    sleep: (ms) => {
       sleeps.push(ms);
+      return Promise.resolve();
     },
     log: (line) => logs.push(line),
   });
@@ -158,6 +160,70 @@ const WEEKLY_ENV: Env = {
   TRUFFLEHOG_RESULT: "success",
   TRUFFLEHOG_VERIFIED: "0",
 };
+
+/** A sleep stand-in that records each wait. */
+function recordSleep(sleeps: number[]): (ms: number) => Promise<void> {
+  return (ms) => {
+    sleeps.push(ms);
+    return Promise.resolve();
+  };
+}
+
+function noSleep(): Promise<void> {
+  return Promise.resolve();
+}
+
+function rateLimited(retryAfter?: string): Response {
+  return new Response("rate_limited", {
+    status: 429,
+    headers: retryAfter === undefined ? {} : { "Retry-After": retryAfter },
+  });
+}
+
+/** A fetch stand-in that never answers, until the request is aborted. */
+const hang: Fetch = (_url, init) =>
+  new Promise((_resolve, reject) => {
+    init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+  });
+
+async function readBody(request: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(Buffer.from(chunk as Uint8Array));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function postLocally(env: Env, port: number) {
+  const logs: string[] = [];
+  const code = await main({
+    env: { ...RUNNER, ...env },
+    // The real fetch, sent to the listener instead of hooks.slack.com.
+    fetch: (url, init) => fetch(`http://127.0.0.1:${port}${url.pathname}`, init),
+    sleep: async () => {},
+    log: (line) => logs.push(line),
+  });
+  return { code, logs };
+}
+
+/** A directory of executable bash stubs, by command name, for the front of PATH. */
+async function stubs(bodies: Readonly<Record<string, string>>): Promise<string> {
+  const dir = await tempDir();
+  for (const [name, body] of Object.entries(bodies)) {
+    await writeFile(join(dir, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  }
+  return dir;
+}
+
+/** pnpm and osv-scanner stubs that print the fixture reports; osv-scanner read `osv`. */
+function scanners(osv: number): Promise<string> {
+  return stubs({
+    pnpm: `cat '${join(FIXTURES, "findings", "pnpm-audit.json")}'\nexit 1`,
+    "osv-scanner":
+      `cat '${join(FIXTURES, "findings", "osv-scanner.json")}'\n` +
+      `echo 'Scanned package-lock.json file and found ${osv} packages' >&2\nexit 1`,
+  });
+}
 
 describe("escapeMrkdwn", () => {
   test("escapes &, < and > so text can neither link nor ping", () => {
@@ -805,11 +871,9 @@ describe("parseWebhookUrl", () => {
   });
 });
 
-describe("postToSlack", { timeout: 5_000 }, () => {
+describe("postToSlack", { timeout: 5000 }, () => {
   const webhook = new URL(WEBHOOK);
   const payload = buildWeeklyPayload(weeklyRun());
-  const noSleep = async () => {};
-
   test("posts the payload as JSON, with no redirects and a timeout", async () => {
     const stub = stubFetch([new Response("ok")]);
     await postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep });
@@ -845,7 +909,7 @@ describe("postToSlack", { timeout: 5_000 }, () => {
     await assert.rejects(
       postToSlack(webhook, payload, {
         fetch: stub.fetch,
-        sleep: async (ms) => void sleeps.push(ms),
+        sleep: recordSleep(sleeps),
       }),
       { message: "Slack answered 503, after 3 attempts." },
     );
@@ -859,18 +923,12 @@ describe("postToSlack", { timeout: 5_000 }, () => {
     assert.equal(stub.calls.length, 2);
   });
 
-  const rateLimited = (retryAfter?: string) =>
-    new Response("rate_limited", {
-      status: 429,
-      headers: retryAfter === undefined ? {} : { "Retry-After": retryAfter },
-    });
-
   for (const [retryAfter, expected] of [
-    ["5", [5_000, 4_000]],
-    ["120", [SLACK_MAX_RETRY_AFTER_MS, 4_000]],
-    ["0", [0, 4_000]],
-    ["Wed, 21 Oct 2026 07:28:00 GMT", [2_000, 4_000]],
-    ["-3", [2_000, 4_000]],
+    ["5", [5000, 4000]],
+    ["120", [SLACK_MAX_RETRY_AFTER_MS, 4000]],
+    ["0", [0, 4000]],
+    ["Wed, 21 Oct 2026 07:28:00 GMT", [2000, 4000]],
+    ["-3", [2000, 4000]],
   ] as const) {
     test(`a 429 with Retry-After ${retryAfter} waits ${expected[0]} ms`, async () => {
       const sleeps: number[] = [];
@@ -878,7 +936,7 @@ describe("postToSlack", { timeout: 5_000 }, () => {
       await assert.rejects(
         postToSlack(webhook, payload, {
           fetch: stub.fetch,
-          sleep: async (ms) => void sleeps.push(ms),
+          sleep: recordSleep(sleeps),
         }),
         { message: "Slack answered 429 (rate_limited), after 3 attempts." },
       );
@@ -887,10 +945,6 @@ describe("postToSlack", { timeout: 5_000 }, () => {
   }
 
   test("a timeout: Slack does not answer in time", async () => {
-    const hang: Fetch = (_url, init) =>
-      new Promise((_resolve, reject) => {
-        init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
-      });
     await assert.rejects(
       postToSlack(webhook, payload, { fetch: hang, sleep: noSleep, timeoutMs: 20 }),
       {
@@ -910,7 +964,7 @@ describe("postToSlack", { timeout: 5_000 }, () => {
   });
 });
 
-describe("main", { timeout: 5_000 }, () => {
+describe("main", { timeout: 5000 }, () => {
   test("weekly: builds the notice and posts it", async () => {
     const { code, logs, calls } = await runMain(WEEKLY_ENV, [new Response("ok")]);
     assert.equal(code, 0);
@@ -1093,19 +1147,11 @@ describe("main", { timeout: 5_000 }, () => {
   });
 });
 
-describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
+describe("posting to a listener on 127.0.0.1", { timeout: 5000 }, () => {
   interface Received {
     readonly path: string;
     readonly contentType: string | undefined;
     readonly body: unknown;
-  }
-
-  async function readBody(request: IncomingMessage): Promise<string> {
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) {
-      chunks.push(Buffer.from(chunk as Uint8Array));
-    }
-    return Buffer.concat(chunks).toString("utf8");
   }
 
   /**
@@ -1134,17 +1180,6 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
     return { port, received, close: () => server.close() };
   }
 
-  async function postLocally(env: Env, port: number) {
-    const logs: string[] = [];
-    const code = await main({
-      env: { ...RUNNER, ...env },
-      // The real fetch, sent to the listener instead of hooks.slack.com.
-      fetch: (url, init) => fetch(`http://127.0.0.1:${port}${url.pathname}`, init),
-      sleep: async () => {},
-      log: (line) => logs.push(line),
-    });
-    return { code, logs };
-  }
 
   test("the weekly notice arrives as the JSON payload", async () => {
     const listener = await listen();
@@ -1163,6 +1198,8 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
         gitleaks: { result: "success", findings: 1 },
         trufflehog: { result: "success", verified: 0 },
       });
+      // A JSON round trip, not a clone: it drops the undefined fields, as the posted JSON does.
+      // oxlint-disable-next-line unicorn/prefer-structured-clone
       assert.deepEqual(request?.body, JSON.parse(JSON.stringify(expected)));
     } finally {
       listener.close();
@@ -1214,14 +1251,6 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
 describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
   const SCRIPTS = fileURLToPath(new URL("./", import.meta.url));
 
-  /** A directory of executable bash stubs, by command name, for the front of PATH. */
-  async function stubs(bodies: Readonly<Record<string, string>>): Promise<string> {
-    const dir = await tempDir();
-    for (const [name, body] of Object.entries(bodies)) {
-      await writeFile(join(dir, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
-    }
-    return dir;
-  }
 
   /**
    * Runs a script of .github/scripts with bash in a new directory holding `files`; its exit
@@ -1257,15 +1286,6 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
   describe("dependency-audit.sh", () => {
     const LOCKFILE = { "pnpm-lock.yaml": "" };
 
-    /** pnpm and osv-scanner stubs that print the fixture reports; osv-scanner read `osv`. */
-    function scanners(osv: number): Promise<string> {
-      return stubs({
-        pnpm: `cat '${join(FIXTURES, "findings", "pnpm-audit.json")}'\nexit 1`,
-        "osv-scanner":
-          `cat '${join(FIXTURES, "findings", "osv-scanner.json")}'\n` +
-          `echo 'Scanned package-lock.json file and found ${osv} packages' >&2\nexit 1`,
-      });
-    }
 
     test("the reports it keeps are the ones readAuditReport reads", async () => {
       const reports = join(await tempDir(), "audit");

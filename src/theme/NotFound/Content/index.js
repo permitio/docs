@@ -1,5 +1,5 @@
 import React, { useCallback } from "react";
-import clsx from "clsx";
+import { clsx } from "clsx";
 import Link from "@docusaurus/Link";
 import Translate from "@docusaurus/Translate";
 import Heading from "@theme/Heading";

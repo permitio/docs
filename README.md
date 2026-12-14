@@ -13,7 +13,7 @@ pnpm install --frozen-lockfile  # install the locked dependencies
 pnpm start                      # dev server on http://localhost:3000, with hot reload
 pnpm run build                  # production build into build/, with the link, route and sidebar checks
 pnpm run serve                  # serve build/ locally
-pnpm run lint                   # ESLint, at zero warnings
+prek run --all-files            # every check: oxlint, oxfmt, tsc, tests, workflows, secrets
 ```
 
 ## Writing docs

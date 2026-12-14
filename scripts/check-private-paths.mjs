@@ -74,20 +74,14 @@ const GITHUB_REPO =
 const START = String.raw`(?:^|[^\w/.-]|\.\./|permitio/)`;
 const ANY_PATH = String.raw`[\w.-]+/`;
 const SRC_PATH = String.raw`(?:\.{0,2}/)?(?:[\w.-]+/)*(?:src/[\w.-]+|[\w-]+\.(?:${EXT})\b)`;
-const NAMED_REPO = new RegExp(
-  START +
-    `(${PRIVATE_REPOS.join("|")})` +
-    "(?:" +
-    [
-      String.raw`/[\w.-]`, // <repo>/path
-      String.raw`\x60?\s*[(:]\s*\x60?${ANY_PATH}`, // <repo> (path, <repo>:path
-      String.raw`\x60\s+\x60${ANY_PATH}`, // `<repo>` `path`
-      String.raw`\s+\x60${ANY_PATH}`, // <repo> `path`
-      String.raw`\x60?\s+\x60?${SRC_PATH}`, // <repo> dir/file.py
-    ].join("|") +
-    ")",
-  "i",
-);
+const AFTER_REPO = [
+  String.raw`/[\w.-]`, // <repo>/path
+  String.raw`\x60?\s*[(:]\s*\x60?${ANY_PATH}`, // <repo> (path, <repo>:path
+  String.raw`\x60\s+\x60${ANY_PATH}`, // `<repo>` `path`
+  String.raw`\s+\x60${ANY_PATH}`, // <repo> `path`
+  String.raw`\x60?\s+\x60?${SRC_PATH}`, // <repo> dir/file.py
+].join("|");
+const NAMED_REPO = new RegExp(`${START}(${PRIVATE_REPOS.join("|")})(?:${AFTER_REPO})`, "i");
 const REPOLESS_SRC = new RegExp(
   String.raw`(?<![\w./:@-])[a-z][\w-]*/src/[\w./-]*[\w-]\.(?:${EXT})\b`,
   "g",
@@ -121,7 +115,7 @@ fs.readFileSync(FIXTURES, "utf8")
     if ((kind === "bad") !== Boolean(findProblem(text)))
       selfTest.push(`  ${FIXTURES}:${i + 1}: expected ${kind}: ${text}`);
   });
-if (selfTest.length) {
+if (selfTest.length > 0) {
   console.error(
     `paths:private self-test failed; the rules no longer match:\n${selfTest.join("\n")}`,
   );
@@ -153,10 +147,10 @@ for (const file of files) {
     });
 }
 
-if (problems.length) {
+if (problems.length > 0) {
+  const list = problems.map((p) => `  ${p}`).join("\n");
   console.error(
-    `Private source citations in tracked files (${problems.length}). This repo is public; remove them:\n` +
-      problems.map((p) => `  ${p}`).join("\n"),
+    `Private source citations in tracked files (${problems.length}). This repo is public; remove them:\n${list}`,
   );
   process.exit(1);
 }

@@ -13,7 +13,7 @@ const mode = process.argv[2];
 const norm = (u) => (u.length > 1 ? u.replace(/\/+$/, "") : u);
 
 // Redirect `from` paths, read from redirects.js (the same source of truth
-// checkRedirects.js and docusaurus.config.js use) rather than trusted to the filesystem walk
+// checkRedirects.mjs and docusaurus.config.js use) rather than trusted to the filesystem walk
 // below. On macOS/APFS (case-insensitive, case-preserving) a build can silently fold a
 // redirect's declared case onto an already-existing lowercase doc directory, so the walk
 // alone would miss (or mis-case) that redirect. Reading redirects.js keeps the exact case
@@ -36,7 +36,7 @@ function builtRoutes() {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) walk(p);
       else if (e.name === "index.html")
-        pages.push(norm("/" + path.relative(BUILD, dir).split(path.sep).join("/")));
+        pages.push(norm(`/${  path.relative(BUILD, dir).split(path.sep).join("/")}`));
     }
   })(BUILD);
   return { sitemap, pages, redirects: redirectFromsFromConfig() };
@@ -51,9 +51,9 @@ if (mode === "--write") {
   const byLower = new Map();
   for (const r of [...sitemap, ...pages]) byLower.set(r.toLowerCase(), r);
   for (const r of redirects) byLower.set(r.toLowerCase(), r); // config spelling wins
-  const routes = [...byLower.values()].sort();
+  const routes = [...byLower.values()].toSorted();
   fs.mkdirSync(path.dirname(FIXTURE), { recursive: true });
-  fs.writeFileSync(FIXTURE, JSON.stringify(routes, null, 2) + "\n");
+  fs.writeFileSync(FIXTURE, `${JSON.stringify(routes, null, 2)  }\n`);
   console.log(`Wrote ${routes.length} routes`);
 } else if (mode === "--check") {
   const baseline = JSON.parse(fs.readFileSync(FIXTURE, "utf8"));
@@ -62,10 +62,10 @@ if (mode === "--write") {
   // differs from the baseline only in case still resolves in production either way.
   const routes = new Set([...sitemap, ...pages, ...redirects].map((r) => r.toLowerCase()));
   const missing = baseline.filter((r) => !routes.has(r.toLowerCase()));
-  if (missing.length) {
+  if (missing.length > 0) {
     console.error(
-      `Missing ${missing.length} routes (add a redirect or restore the page):\n` +
-        missing.join("\n"),
+      `Missing ${missing.length} routes (add a redirect or restore the page):\n${ 
+        missing.join("\n")}`,
     );
     process.exit(1);
   }

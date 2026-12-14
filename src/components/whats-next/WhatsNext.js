@@ -11,18 +11,18 @@ import "./WhatsNext.css";
  */
 function WhatsNext({ progress, customText = "Keep going! You’re doing great!", children }) {
   return (
-    <div className={"container-whats-next"}>
-      <div className={"mdxContent"}>{children}</div>
+    <div className="container-whats-next">
+      <div className="mdxContent">{children}</div>
       <div
-        className={"progressBar"}
+        className="progressBar"
         role="progressbar"
         aria-valuenow={progress}
         aria-valuemin={0}
         aria-valuemax={100}
       >
-        <div className={"progressBarFill"} style={{ width: `${progress}%` }} />
+        <div className="progressBarFill" style={{ width: `${progress}%` }} />
       </div>
-      <p className={"progressText"}>{customText}</p>
+      <p className="progressText">{customText}</p>
     </div>
   );
 }

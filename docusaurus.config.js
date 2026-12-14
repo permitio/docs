@@ -96,7 +96,7 @@ const config = {
     "docusaurus-plugin-sass",
     "docusaurus-plugin-hotjar",
     "docusaurus-plugin-image-zoom",
-    async function TailwindCSSPlugin() {
+    function TailwindCSSPlugin() {
       return {
         name: "docusaurus-tailwindcss",
         configurePostCss(postcssOptions) {

@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 import React, { useEffect, useMemo } from "react";
-import clsx from "clsx";
+import { clsx } from "clsx";
 import {
   ThemeClassNames,
   useThemeConfig,
@@ -99,9 +99,9 @@ export default function DocSidebarItemCategory(props) {
   const visibleChildren = useVisibleSidebarItems(props.item.items, props.activePath);
   if (visibleChildren.length === 0) {
     return <DocSidebarItemCategoryEmpty {...props} />;
-  } else {
-    return <DocSidebarItemCategoryCollapsible {...props} />;
   }
+    return <DocSidebarItemCategoryCollapsible {...props} />;
+  
 }
 function isCategoryWithHref(category) {
   return typeof category.href === "string";
@@ -161,7 +161,7 @@ function DocSidebarItemCategoryCollapsible({
     activePath,
   });
   useEffect(() => {
-    if (collapsible && expandedItem != null && expandedItem !== index && autoCollapseCategories) {
+    if (collapsible && expandedItem !== null && expandedItem !== undefined && expandedItem !== index && autoCollapseCategories) {
       setCollapsed(true);
     }
   }, [collapsible, expandedItem, index, setCollapsed, autoCollapseCategories]);

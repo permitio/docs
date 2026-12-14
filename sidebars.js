@@ -2,6 +2,8 @@
 // so the active tab follows the page's sidebar. Every listed doc belongs to exactly
 // one sidebar; scripts/sidebar-coverage.mjs enforces that at the gate. Doc IDs and
 // slugs never change here, so moving items between sidebars cannot move a URL.
+// One object that lists every page of every sidebar: splitting it would not make it shorter.
+/* oxlint-disable max-lines */
 /** @type {import('@docusaurus/plugin-content-docs').SidebarsConfig} */
 const sidebars = {
   getStarted: [

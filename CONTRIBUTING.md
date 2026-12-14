@@ -66,7 +66,7 @@ This creates a static build in the `build/` directory, the same build Netlify ru
 
 ### Checks before you commit
 
-The hooks in `.pre-commit-config.yaml` run with [prek](https://github.com/j178/prek) (0.6.0 or newer): ESLint, the Prettier check, gitleaks on the staged changes, and actionlint, zizmor, shellcheck and shfmt on the workflows and their scripts. Run `prek install` once to run them on every commit, or `prek run --all-files` to run them on everything. The `prek` job of the CI workflow runs the same hooks on every pull request.
+The hooks in `.pre-commit-config.yaml` run with [prek](https://github.com/j178/prek) (0.6.0 or newer): the pnpm lockfile check, oxlint, the oxfmt check, tsc, the security-slack tests, gitleaks on the staged changes, and actionlint, zizmor, shellcheck and shfmt on the workflows and their scripts. `pnpm run fix` applies oxlint's fixes and formats with oxfmt; oxfmt leaves `.mdx` pages and the code samples in `src/sdks/` alone. Run `prek install` once to run them on every commit, or `prek run --all-files` to run them on everything. The `prek` job of the CI workflow runs the same hooks on every pull request.
 
 Never put a real API key or token in a page or a code sample. Use a placeholder such as `<YOUR_API_KEY>`. gitleaks fails the commit and the pull request when it finds a secret; if it flags a placeholder, add it to the allowlist in `.gitleaks.toml`.
 

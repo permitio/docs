@@ -36,7 +36,7 @@ function check(file) {
     });
 }
 
-if (problems.length) {
+if (problems.length > 0) {
   console.error(
     `Relative doc links must point at the .mdx file (e.g. ./page.mdx):\n${problems.join("\n")}`,
   );

@@ -58,7 +58,7 @@ const versionFile = fs
   .map((f) => path.join(GENERATED, "p", f))
   .filter((f) => f.endsWith(".json"))
   .map((f) => ({ f, mtime: fs.statSync(f).mtimeMs }))
-  .sort((a, b) => b.mtime - a.mtime)
+  .toSorted((a, b) => b.mtime - a.mtime)
   .find(({ f }) => readJson(f).version?.docsSidebars);
 if (!versionFile) fail("no generated version data with docsSidebars found.");
 if (versionFile.mtime < fs.statSync(SIDEBARS).mtimeMs) {
@@ -94,8 +94,8 @@ const problems = [];
 const actual = Object.keys(docsSidebars);
 const missingSidebars = EXPECTED_SIDEBARS.filter((s) => !actual.includes(s));
 const extraSidebars = actual.filter((s) => !EXPECTED_SIDEBARS.includes(s));
-if (missingSidebars.length) problems.push(`missing sidebars: ${missingSidebars.join(", ")}`);
-if (extraSidebars.length) problems.push(`unexpected sidebars: ${extraSidebars.join(", ")}`);
+if (missingSidebars.length > 0) problems.push(`missing sidebars: ${missingSidebars.join(", ")}`);
+if (extraSidebars.length > 0) problems.push(`unexpected sidebars: ${extraSidebars.join(", ")}`);
 
 const listed = docs.filter((d) => !d.unlisted && !d.draft);
 const orphans = listed.filter((d) => !membership.has(d.id) && !ALLOWED_ORPHANS.has(d.id));
@@ -108,7 +108,7 @@ const counts = Object.fromEntries(
   actual.map((s) => [s, [...membership.values()].filter((set) => set.has(s)).length]),
 );
 
-if (problems.length) {
+if (problems.length > 0) {
   console.error(problems.map((p) => `  - ${p}`).join("\n"));
   fail(`${problems.length} problem(s).`);
 }

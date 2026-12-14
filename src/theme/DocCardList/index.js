@@ -2,7 +2,7 @@
 // and an `articleClassName` override for each card wrapper. docs/home.mdx
 // imports this file by relative path, so keep it at this location.
 import React from "react";
-import clsx from "clsx";
+import { clsx } from "clsx";
 import {
   useCurrentSidebarSiblings,
   filterDocCardListItems,

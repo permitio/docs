@@ -7,8 +7,8 @@ const context = require.context("!raw-loader!../../sdks", true);
 
 const filesTree = context
   .keys()
-  .map((path) => path.substring(1))
-  .filter((path) => path.indexOf(".") !== -1)
+  .map((path) => path.slice(1))
+  .filter((path) => path.includes("."))
   .reduce((acc, path) => {
     const arr = path.split("/");
     const file = arr.pop();

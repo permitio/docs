@@ -44,13 +44,15 @@ async function waitForImages(page) {
     const height = document.documentElement.scrollHeight;
     for (let y = 0; y < height; y += step) {
       window.scrollTo(0, y);
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 30);
+      });
     }
     window.scrollTo(0, 0);
   });
 
   await page.evaluate(async () => {
-    const images = Array.from(document.images);
+    const images = [...document.images];
     await Promise.all(
       images.map((img) => {
         if (img.complete) {
@@ -105,7 +107,7 @@ for (const keyPage of KEY_PAGES) {
         // Confirm the theme actually applied before capturing - a silent
         // mismatch here would make "before" and "after" shots incomparable.
         const appliedTheme = await page.evaluate(() =>
-          document.documentElement.getAttribute("data-theme"),
+          document.documentElement.dataset.theme,
         );
         if (appliedTheme !== theme) {
           throw new Error(

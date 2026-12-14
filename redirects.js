@@ -1,5 +1,5 @@
 // Client-side redirects for @docusaurus/plugin-client-redirects.
-// Extracted from docusaurus.config.js so route-inventory.mjs and checkRedirects.js
+// Extracted from docusaurus.config.js so route-inventory.mjs and checkRedirects.mjs
 // can share one source of truth instead of reaching into the plugin config array.
 module.exports = [
   {

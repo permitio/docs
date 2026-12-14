@@ -39,11 +39,10 @@
  */
 import { chromium } from "@playwright/test";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { KEY_PAGES } from "../tests/visual/key-pages.js";
 
-const HERE = dirname(fileURLToPath(import.meta.url));
+const HERE = import.meta.dirname;
 const BASELINE_PATH = join(HERE, "a11y-baseline.json");
 const UPDATE_BASELINE = process.argv.includes("--update-baseline");
 
@@ -52,7 +51,7 @@ const UPDATE_BASELINE = process.argv.includes("--update-baseline");
 // Copy edits to a failing element still surface as new findings; re-record the
 // baseline with --update-baseline when a change only rewords existing text.
 const fingerprint = (route, scheme, kind, detail) =>
-  `${route}|${scheme}|${kind}|${String(detail).replace(/\d+(?:[.,]\d+)*/g, "#")}`;
+  `${route}|${scheme}|${kind}|${String(detail).replaceAll(/\d+(?:[.,]\d+)*/g, "#")}`;
 
 const BASE_URL = process.env.BASE_URL || "http://localhost:3000";
 
@@ -65,10 +64,13 @@ const ROUTES = routesArg
   : ALL_ROUTES;
 
 /** Runs inside the page. Returns contrast failures, clipped elements, and skips. */
+// page.evaluate sends this function to the browser as source, so its helpers must be
+// declared inside it.
+/* oxlint-disable unicorn/consistent-function-scoping */
 function collect() {
   const srgbToLinear = (v) => {
     const c = v / 255;
-    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
   };
   const luminance = ([r, g, b]) =>
     0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
@@ -132,7 +134,7 @@ function collect() {
 
   const describe = (el) => {
     const cls = typeof el.className === "string" ? el.className : "";
-    const short = cls.trim() ? "." + cls.trim().split(/\s+/).slice(0, 3).join(".") : "";
+    const short = cls.trim() ? `.${  cls.trim().split(/\s+/).slice(0, 3).join(".")}` : "";
     return `${el.tagName.toLowerCase()}${short}`;
   };
 
@@ -244,6 +246,7 @@ function collect() {
 
   return { failures, manualReview, clipped: clipped.slice(0, 12) };
 }
+/* oxlint-enable unicorn/consistent-function-scoping */
 
 async function main() {
   const launchOptions = process.env.PLAYWRIGHT_CHROMIUM_PATH
@@ -276,7 +279,7 @@ async function main() {
         const expectedStatus = EXPECTED_STATUS.get(route) ?? 200;
         const response = await page.goto(BASE_URL + route, {
           waitUntil: "networkidle",
-          timeout: 90000,
+          timeout: 90_000,
         });
         const status = response ? response.status() : null;
         if (!response || (status >= 400 && status !== expectedStatus)) {
@@ -288,7 +291,7 @@ async function main() {
         // changes its storage key or boot-script behaviour, fail loudly here
         // instead of silently auditing the wrong theme.
         const appliedTheme = await page.evaluate(() =>
-          document.documentElement.getAttribute("data-theme"),
+          document.documentElement.dataset.theme,
         );
         if (appliedTheme !== scheme) {
           throw new Error(`theme mismatch: expected data-theme="${scheme}", got "${appliedTheme}"`);
@@ -308,11 +311,11 @@ async function main() {
         totalClipped += mobile.clipped.length;
         totalManual += desktop.manualReview.length;
 
-        if (contrast.size || mobile.clipped.length) {
+        if (contrast.size > 0 || mobile.clipped.length > 0) {
           report.push({ route, scheme, contrast: [...contrast.values()], clipped: mobile.clipped });
         }
-      } catch (err) {
-        report.push({ route, scheme, error: String(err.message).slice(0, 140) });
+      } catch (error) {
+        report.push({ route, scheme, error: String(error.message).slice(0, 140) });
         totalContrast += 1;
       } finally {
         await context.close();
@@ -338,7 +341,7 @@ async function main() {
   }
 
   if (process.argv.includes("--json")) {
-    console.log("__JSON__" + JSON.stringify(report));
+    console.log(`__JSON__${  JSON.stringify(report)}`);
   }
 
   // Collect stable fingerprints for every finding in this run.
@@ -356,7 +359,7 @@ async function main() {
   const errored = report.filter((entry) => entry.error);
 
   if (UPDATE_BASELINE) {
-    if (errored.length) {
+    if (errored.length > 0) {
       console.log("\nRefusing to update the baseline: some routes failed to load.");
       console.log(errored.map((e) => `  ${e.route} [${e.scheme}] ${e.error}`).join("\n"));
       process.exit(1);
@@ -367,14 +370,14 @@ async function main() {
       : [];
     const visited = new Set(ROUTES);
     const kept = previous.filter((f) => !visited.has(f.split("|")[0]));
-    const merged = [...new Set([...kept, ...current])].sort();
+    const merged = [...new Set([...kept, ...current])].toSorted();
     writeFileSync(
       BASELINE_PATH,
-      JSON.stringify(
+      `${JSON.stringify(
         { generated: new Date().toISOString().slice(0, 10), findings: merged },
         null,
         2,
-      ) + "\n",
+      )  }\n`,
     );
     console.log(
       `\nBaseline written: ${merged.length} known finding(s) -> scripts/a11y-baseline.json`,
@@ -422,7 +425,9 @@ async function main() {
   console.log("PASS (no new findings)");
 }
 
-main().catch((err) => {
-  console.error(err);
+try {
+  await main();
+} catch (error) {
+  console.error(error);
   process.exit(1);
-});
+}

@@ -4,7 +4,7 @@
 // hashed CSS-module classes, so src/css/components/_code.scss can style them
 // without attribute selectors. Upstream's module styles live in that partial.
 import React from "react";
-import clsx from "clsx";
+import { clsx } from "clsx";
 // `useCodeBlockContext` is exported only from theme-common/internal in 3.10.2
 // (lib/internal.d.ts); upstream CodeBlock/Layout imports it identically.
 import { useCodeBlockContext } from "@docusaurus/theme-common/internal";

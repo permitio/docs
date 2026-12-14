@@ -2,8 +2,9 @@ name: CI
 
 # The site itself is built by Netlify, whose deploy preview runs `pnpm run build`
 # (the link, route and sidebar checks included) on every pull request. This
-# workflow runs the checks Netlify does not: the hooks in .pre-commit-config.yaml,
-# workflow hardening, the secret scan of the new commits and dependency review.
+# workflow runs the checks Netlify does not: the hooks in .pre-commit-config.yaml
+# (lint, format, types, tests, workflow hardening), the secret scan of the new
+# commits and dependency review.
 on:
   # Every PR, whatever its base, and no path filter: GitHub leaves a required
   # check that never runs pending, which blocks the PR.
@@ -27,9 +28,11 @@ defaults:
     shell: bash --noprofile --norc -euo pipefail {0}
 
 jobs:
-  # prek runs every hook in .pre-commit-config.yaml on every file: ESLint, the
-  # Prettier check, actionlint, zizmor (offline) and the file checks. A hook that
-  # would change a file fails the job with the diff.
+  # prek runs every hook in .pre-commit-config.yaml on every file: the lockfile
+  # check, oxlint, the oxfmt check, tsc, the security-slack tests, gitleaks,
+  # actionlint, zizmor, shellcheck, shfmt and the file checks. A hook that would
+  # change a file fails the job with the diff. `prek install` runs the same hooks
+  # on every commit.
   prek:
     name: prek
     runs-on: ubuntu-24.04
@@ -63,7 +66,7 @@ jobs:
           path: ${{ steps.pnpm.outputs.store }}
           key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
 
-      # ESLint, Prettier and tsc run from node_modules, so CI runs the versions in
+      # oxlint, oxfmt and tsc run from node_modules, so CI runs the versions in
       # pnpm-lock.yaml. No install scripts: the linters need none.
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
@@ -91,36 +94,12 @@ jobs:
           path: ~/.cache/prek
           key: prek-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
 
+      # With a token, zizmor adds its online audits (impostor commits, known
+      # vulnerable actions). The job's token can only read this public repository.
       - name: Run prek
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: prek run --all-files --show-diff-on-failure --color=always
-
-  # A gate that runs in a workflow an attacker can rewrite is not a gate.
-  workflow-hardening:
-    name: Workflow Hardening
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # No inputs: the runner builds the action's Dockerfile and runs actionlint
-      # with no arguments, which exits 1 on any finding.
-      - name: actionlint
-        uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
-
-      # zizmor with its online audits, which the prek hook skips.
-      - name: zizmor
-        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
-        with:
-          # Findings stay in the job log and the exit code instead of code
-          # scanning.
-          advanced-security: false
-          persona: regular
-          # The action defaults to the newest zizmor. Move this with the action's
-          # pin, to a release at least 7 days old.
-          version: "1.33.1"
 
   # gitleaks on the commits a pull request or a push adds, with the rules and
   # allowlist in .gitleaks.toml and the reviewed findings in .gitleaksignore. It
@@ -192,7 +171,6 @@ jobs:
       - dependency-review
       - prek
       - secret-scan
-      - workflow-hardening
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -201,7 +179,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
-          EXPECTED_JOBS: 4
+          EXPECTED_JOBS: 3
         run: |
           if ! results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS"); then
             echo "::error title=CI::Could not read the job results."

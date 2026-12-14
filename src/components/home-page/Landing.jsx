@@ -1,5 +1,5 @@
 import React from "react";
-import clsx from "clsx";
+import { clsx } from "clsx";
 import Link from "@docusaurus/Link";
 import { trackLandingClick } from "./track";
 import styles from "./landing.module.scss";
@@ -196,6 +196,8 @@ export function CheckSnippet({ category }) {
         tabIndex={0}
         aria-label="Permission check with the Node.js SDK"
       >
+        {/* oxlint-disable react/jsx-curly-brace-presence -- The braces keep the quotes and
+            the // of the snippet as text: bare, JSX would read // as a comment. */}
         <code>
           <span className={styles.tkComment}>{"// Ask the PDP next to your service"}</span>
           {"\n"}
@@ -216,6 +218,7 @@ export function CheckSnippet({ category }) {
           <span className={styles.tkComment}>{"// resource"}</span>
           {"\n"});
         </code>
+        {/* oxlint-enable react/jsx-curly-brace-presence */}
       </pre>
       <p className={styles.snippetFoot}>
         Every SDK exposes the same check.{" "}
