@@ -33,9 +33,11 @@ such as `<YOUR_API_KEY>`, never a real key.
   authentication settings). It holds new versions back for 7 days (`minimumReleaseAge: 10080`).
   A vulnerability fix does not wait: add its exact version to `minimumReleaseAgeExclude`
   (`pnpm audit --fix=update` does it), name the advisory in the PR, and pnpm prunes the entry
-  once the lockfile no longer uses that version. Dependencies run no install or build scripts
-  unless `allowBuilds` sets them to `true`; allow one only when the site needs it, and say why in
-  the PR.
+  once the lockfile no longer uses that version. Dependabot's security PRs skip the wait when
+  they resolve but never write that entry, so `pnpm install` (CI's prek job, Netlify) fails on
+  such a PR with "lockfile entries failed verification": push the listed `name@version`
+  entries to the PR. Dependencies run no install or build scripts unless `allowBuilds` sets them
+  to `true`; allow one only when the site needs it, and say why in the PR.
 - Dependency versions in `package.json` are exact.
 - Fix a vulnerable transitive dependency by upgrading what pulls it in. Use `overrides` in
   `pnpm-workspace.yaml` only when there is no other route, and say why in the PR. An override is a
