@@ -157,7 +157,7 @@ Every colour is a role, defined once in `tokens.scss` for light (`:root`) and re
 
 **The One Purple Rule.** Purple means interactive or current. Do not spend it on decoration; a purple thing on the page should be clickable, focused, or the current location.
 
-**The Measured Contrast Rule.** Every new foreground/background pair gets its ratio written next to the token in `tokens.scss`, measured on all four surfaces in both themes. `scripts/audit-a11y.mjs` must stay at zero.
+**The Measured Contrast Rule.** Every new foreground/background pair gets its ratio written next to the token in `tokens.scss`, measured on all four surfaces in both themes. `scripts/audit-a11y.mts` must stay at zero.
 
 **Intentional exceptions to generic checks.** A warm cream page and a purple accent both match generic "AI palette" detectors. Here they are the pinned www.permit.io brand, not a default, and stay.
 
@@ -257,7 +257,7 @@ Text selection is a purple wash (`--pm-selection`, 16% light / 20% dark, chosen 
 - Use `--pm-*` tokens or the Infima variables mapped onto them; add a token (with its measured ratios) before adding a colour.
 - Target `ThemeClassNames`, Infima and `pm-*` classes; restate upstream module styles on a stable class when you swizzle.
 - Keep motion to 120-180ms colour and border transitions (ease-out), and honour `prefers-reduced-motion`. Hover never lifts or glows a card; the one movement is a 0.25rem nudge of an arrow on home cards and task links.
-- Check both themes at 1440px and 390px, and run `scripts/audit-a11y.mjs`, before shipping a visual change.
+- Check both themes at 1440px and 390px, and run `scripts/audit-a11y.mts`, before shipping a visual change.
 
 ### Don't:
 

@@ -17,13 +17,13 @@ Important things to know:
 - Docs live in the `docs/` folder.
 - We use `.mdx` for all docs.
 - Deployment is handled by **Netlify** and happens automatically on merge to `master`.
-- Sidebar structure is configured in `sidebars.js`
+- Sidebar structure is configured in `sidebars.ts`
 
 ## File Structure
 
 ```bash
 /docs           # All docs and tutorials
-/sidebars.js    # Controls sidebar nav structure
+/sidebars.ts    # Controls sidebar nav structure
 /static         # Public assets (images, videos, etc.)
 ```
 

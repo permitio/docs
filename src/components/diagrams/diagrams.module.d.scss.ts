@@ -1,0 +1,35 @@
+// The classes of diagrams.module.scss, which CSS modules exports as this object.
+declare const styles: {
+  readonly caption: string;
+  readonly flow: string;
+  readonly flowBody: string;
+  readonly flowNode: string;
+  readonly flowStage: string;
+  readonly flowText: string;
+  readonly flowTitle: string;
+  readonly frame: string;
+  readonly frameBody: string;
+  readonly frameLabel: string;
+  readonly hybrid: string;
+  readonly hybridItem: string;
+  readonly hybridList: string;
+  readonly hybridMeta: string;
+  readonly hybridNetwork: string;
+  readonly hybridNetworkBody: string;
+  readonly hybridNetworkHead: string;
+  readonly hybridPanel: string;
+  readonly hybridPdp: string;
+  readonly hybridPdpBody: string;
+  readonly hybridSync: string;
+  readonly hybridSyncPill: string;
+  readonly hybridSyncText: string;
+  readonly hybridTitle: string;
+  readonly hybridTitleText: string;
+  readonly receipt: string;
+  readonly receiptHead: string;
+  readonly receiptRow: string;
+  readonly receiptRows: string;
+  readonly receiptTitle: string;
+  readonly verdict: string;
+};
+export default styles;

@@ -19,7 +19,7 @@ prek run --all-files            # every check: oxlint, oxfmt, tsc, tests, workfl
 ## Writing docs
 
 - Docs live in `docs/`, as `.mdx` (Markdown with React) or `.md` files.
-- The sidebars are configured in `sidebars.js`.
+- The sidebars are configured in `sidebars.ts`.
 - [CONTRIBUTING.md](CONTRIBUTING.md) covers the local setup, the checks before a commit and the
   review process; [STYLE_GUIDE.md](STYLE_GUIDE.md) covers voice, page structure and components.
 
