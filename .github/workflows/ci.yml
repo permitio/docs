@@ -3,8 +3,9 @@ name: CI
 # The site itself is built by Netlify, whose deploy preview runs `pnpm run build`
 # (the link, route and sidebar checks included) on every pull request. This
 # workflow runs the checks Netlify does not: the hooks in .pre-commit-config.yaml
-# (lint, format, types, tests, workflow hardening), the secret scan of the new
-# commits, dependency review and the dependency audit. The ci-gate job sums them
+# (lint, format, types, tests, workflow hardening), the secret scans of the new
+# commits (gitleaks, and TruffleHog's verified secrets), dependency review and the
+# dependency audit. The ci-gate job sums them
 # up as the one check, CI, that master's ruleset requires with Netlify's preview.
 on:
   # Every PR, whatever its base, and no path filter: GitHub leaves a required
@@ -103,10 +104,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: prek run --all-files --show-diff-on-failure --color=always
 
-  # gitleaks on the commits a pull request or a push adds, with the rules and
-  # allowlist in .gitleaks.toml and the reviewed findings in .gitleaksignore. It
-  # fails on a finding, printed with the secret left out, and when it cannot scan.
-  # security.yml scans the whole history weekly.
+  # gitleaks and TruffleHog on the commits a pull request or a push adds. gitleaks
+  # uses the rules and allowlist in .gitleaks.toml and the reviewed findings in
+  # .gitleaksignore; TruffleHog keeps only verified secrets, which still work
+  # (.github/scripts/trufflehog-verified.sh). Each fails on a finding, printed with
+  # the secret left out, and when it cannot scan. security.yml scans the whole
+  # history with both twice a week.
   secret-scan:
     name: Secret Scan
     runs-on: ubuntu-24.04
@@ -139,6 +142,30 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BEFORE_SHA: ${{ github.event.before }}
         run: .github/scripts/gitleaks-scan.sh
+
+      # The same pin as security.yml's TruffleHog job; see there.
+      - name: Install TruffleHog
+        if: ${{ !cancelled() }}
+        env:
+          TRUFFLEHOG_VERSION: 3.100.1
+          TRUFFLEHOG_SHA256: b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
+        run: |
+          release="https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}"
+          .github/scripts/install-release-binary.sh \
+            "${release}/trufflehog_${TRUFFLEHOG_VERSION}_linux_amd64.tar.gz" \
+            "${TRUFFLEHOG_SHA256}" trufflehog "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      # Runs when gitleaks found something too, so the job shows both results. Each
+      # candidate goes to its provider to be verified. A verified secret's location
+      # stays on the runner (the log is public): run the script in a clone to see it.
+      - name: Scan the new commits for verified secrets
+        if: ${{ !cancelled() }}
+        env:
+          SINCE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
+        run: .github/scripts/trufflehog-verified.sh
 
   # Fails a PR that adds a dependency version with a high or critical advisory.
   # The audit job checks the whole lockfile.

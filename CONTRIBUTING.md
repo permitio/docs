@@ -69,7 +69,7 @@ This creates a static build in the `build/` directory, the same build Netlify ru
 
 The hooks in `.pre-commit-config.yaml` run with [prek](https://github.com/j178/prek) (0.6.0 or newer): the pnpm lockfile check, oxlint, the oxfmt check, tsc, the tests of the workflow scripts, a check that the CI gate needs every CI job, gitleaks on the staged changes, actionlint and zizmor on the workflows, shellcheck and shfmt on the shell scripts in `.github/scripts/` and `scripts/`, and typos (a word it should accept goes in `_typos.toml`). `pnpm run fix` applies oxlint's fixes and formats with oxfmt; oxfmt leaves `.mdx` pages and the code samples in `src/sdks/` alone. Run `prek install` once to run them on every commit, or `prek run --all-files` to run them on everything. The `prek` job of the CI workflow runs the same hooks on every pull request; the `CI` check passes only when every CI job does, and a pull request merges once it and Netlify's deploy preview pass.
 
-Never put a real API key or token in a page or a code sample. Use a placeholder such as `<YOUR_API_KEY>`. gitleaks fails the commit and the pull request when it finds a secret; if it flags a placeholder, add it to the allowlist in `.gitleaks.toml`.
+Never put a real API key or token in a page or a code sample. Use a placeholder such as `<YOUR_API_KEY>`. gitleaks fails the commit and the pull request when it finds a secret; if it flags a placeholder, add it to the allowlist in `.gitleaks.toml`. The pull request also fails when TruffleHog finds a secret in its commits that still works: revoke it where it was issued, since it stays in the history.
 
 ---
 

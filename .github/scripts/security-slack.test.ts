@@ -1606,6 +1606,103 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       assert.equal(run.code, 2);
       assert.equal(run.outputs, "");
     });
+
+    type Commits = Readonly<{ first: string; last: string }>;
+
+    /**
+     * Runs the script in a repository of three commits, with a trufflehog stub that writes
+     * its arguments to `args` ("" when it never ran). `env` gets the first and last commit ids.
+     */
+    async function inRepo(env: (ids: Commits) => Env) {
+      const repo = await tempDir();
+      await gitIn(repo, "init", "-q");
+      const commits: string[] = [];
+      for (const n of [1, 2, 3]) {
+        await gitIn(repo, "commit", "-q", "--allow-empty", "-m", `c${n}`);
+        const head = await gitIn(repo, "rev-parse", "HEAD");
+        commits.push(head.stdout.trim());
+      }
+      const argsFile = join(await tempDir(), "args");
+      const stub = await stubs({
+        trufflehog: `printf '%s\\n' "$@" > '${argsFile}'\nprintf '%s\\n' '${FINISHED}' >&2`,
+      });
+      const ids = { first: commits[0] ?? "", last: commits[2] ?? "" };
+      let code = 0;
+      let stdout = "";
+      try {
+        ({ stdout } = await promisify(execFile)("bash", [join(SCRIPTS, "trufflehog-verified.sh")], {
+          cwd: repo,
+          env: {
+            PATH: `${stub}:${process.env["PATH"] ?? ""}`,
+            LOCATIONS_FILE: join(await tempDir(), "locations.txt"),
+            ...env(ids),
+          },
+        }));
+      } catch (error) {
+        const failed = error as { code?: unknown; stdout?: unknown };
+        code = typeof failed.code === "number" ? failed.code : -1;
+        stdout = String(failed.stdout ?? "");
+      }
+      const args = await readFile(argsFile, "utf8").catch(() => "");
+      return { code, stdout, args, ids };
+    }
+
+    test("a pull request's range: only the commits after SINCE_COMMIT up to HEAD_COMMIT", async () => {
+      const run = await inRepo(({ first, last }) => ({ SINCE_COMMIT: first, HEAD_COMMIT: last }));
+      const { first, last } = run.ids;
+      assert.equal(run.code, 0);
+      assert.match(run.stdout, /^Scanning 2 commit\(s\): /m);
+      assert.match(run.args, new RegExp(`^--since-commit=${first}$`, "m"));
+      assert.match(run.args, new RegExp(`^--branch=${last}$`, "m"));
+    });
+
+    test("SINCE_COMMIT all zeros: every commit HEAD_COMMIT reaches", async () => {
+      const run = await inRepo(({ last }) => ({ SINCE_COMMIT: "0".repeat(40), HEAD_COMMIT: last }));
+      assert.equal(run.code, 0);
+      assert.match(run.stdout, /^Scanning 3 commit\(s\): /m);
+      assert.doesNotMatch(run.args, /--since-commit/);
+      assert.match(run.args, /^--branch=/m);
+    });
+
+    test("no HEAD_COMMIT: the whole history, with no range flags", async () => {
+      const run = await inRepo(() => ({}));
+      assert.equal(run.code, 0);
+      assert.match(run.args, /^git$/m);
+      assert.doesNotMatch(run.args, /--since-commit|--branch/);
+    });
+
+    for (const [name, env, message] of [
+      [
+        "a range that holds no commit",
+        ({ last }: Commits) => ({ SINCE_COMMIT: last, HEAD_COMMIT: last }),
+        /holds no commit/,
+      ],
+      [
+        "a commit the clone does not have",
+        ({ last }: Commits) => ({
+          SINCE_COMMIT: "f".repeat(40),
+          HEAD_COMMIT: last,
+        }),
+        /git cannot read the range/,
+      ],
+      [
+        "a SINCE_COMMIT that is not a commit id",
+        ({ last }: Commits) => ({ SINCE_COMMIT: "HEAD~1", HEAD_COMMIT: last }),
+        /SINCE_COMMIT is 'HEAD~1', not a commit id/,
+      ],
+      [
+        "SINCE_COMMIT without HEAD_COMMIT",
+        ({ first }: Commits) => ({ SINCE_COMMIT: first }),
+        /without HEAD_COMMIT/,
+      ],
+    ] as const) {
+      test(`${name}: exit 2, and TruffleHog never runs`, async () => {
+        const run = await inRepo(env);
+        assert.equal(run.code, 2);
+        assert.match(run.stdout, message);
+        assert.equal(run.args, "");
+      });
+    }
   });
 
   describe("dependency-gate.sh", () => {

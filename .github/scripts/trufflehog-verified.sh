@@ -4,6 +4,11 @@
 # authenticating with them at their provider. Each candidate it finds is sent to
 # its provider, which may log a failed sign-in.
 #
+# With HEAD_COMMIT set, it scans only the commits a pull request or a push adds:
+# SINCE_COMMIT..HEAD_COMMIT, as git log reads it, or every commit HEAD_COMMIT
+# reaches when SINCE_COMMIT is empty or all zeros (a push that creates a branch).
+# Without it, the whole history.
+#
 # The log of a public repository's run is public, so it gets only how many secrets
 # TruffleHog verified and which detectors found them. Where each one is goes to the
 # file LOCATIONS_FILE names, which stays on the runner: one line per secret, with its
@@ -18,7 +23,8 @@
 # message can tell a working secret from a scan that did not complete.
 #
 # Exit codes: 0 no verified secret; 1 a verified secret; 2 the scan did not complete,
-# LOCATIONS_FILE is not set, or TruffleHog's results are not JSON lines.
+# LOCATIONS_FILE is not set, the range is not one git can read or holds no commit,
+# or TruffleHog's results are not JSON lines.
 set -euo pipefail
 
 did_not_complete() {
@@ -31,11 +37,41 @@ if [[ -z ${LOCATIONS_FILE:-} ]]; then
 fi
 : >"${LOCATIONS_FILE}"
 
+NO_COMMIT=0000000000000000000000000000000000000000
+commit_id() {
+  if [[ ! ${2} =~ ^[0-9a-f]{40}$ ]]; then
+    did_not_complete "$1 is '${2}', not a commit id."
+  fi
+}
+
+range_args=()
+if [[ -n ${HEAD_COMMIT:-} ]]; then
+  commit_id HEAD_COMMIT "${HEAD_COMMIT}"
+  range=${HEAD_COMMIT}
+  if [[ -n ${SINCE_COMMIT:-} && ${SINCE_COMMIT} != "${NO_COMMIT}" ]]; then
+    commit_id SINCE_COMMIT "${SINCE_COMMIT}"
+    range="${SINCE_COMMIT}..${HEAD_COMMIT}"
+    range_args+=("--since-commit=${SINCE_COMMIT}")
+  fi
+  range_args+=("--branch=${HEAD_COMMIT}")
+  # Like gitleaks, TruffleHog would scan nothing and pass on a range git cannot read.
+  if ! commits=$(git rev-list --count "${range}" 2>/dev/null); then
+    did_not_complete "git cannot read the range ${range}."
+  fi
+  if ((commits == 0)); then
+    did_not_complete "The range ${range} holds no commit."
+  fi
+  echo "Scanning ${commits} commit(s): ${range}"
+elif [[ -n ${SINCE_COMMIT:-} ]]; then
+  did_not_complete "SINCE_COMMIT is set without HEAD_COMMIT, the end of the range."
+fi
+
 results=$(mktemp)
 log=$(mktemp)
 status=0
-trufflehog git "file://${PWD}" --results=verified --json --no-update \
-  --fail --fail-on-scan-errors >"${results}" 2>"${log}" || status=$?
+# The ${a[@]+...} form keeps bash 3.2 (macOS) from calling an empty array unbound.
+trufflehog git "file://${PWD}" ${range_args[@]+"${range_args[@]}"} --results=verified --json \
+  --no-update --fail --fail-on-scan-errors >"${results}" 2>"${log}" || status=$?
 
 # The log is JSON lines. Its errors say why a scan did not complete.
 jq -rR 'fromjson? | select(.level == "error") | "TruffleHog: \(.msg): \(.error // "")"' "${log}"
