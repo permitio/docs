@@ -17,17 +17,20 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  buildGateFailurePayload,
   buildVerifiedSecretsPayload,
   buildWeeklyPayload,
   codeSpan,
   compareVersions,
   escapeMrkdwn,
   main,
+  mergeAdvisories,
   parseWebhookUrl,
   postToSlack,
   readAuditReport,
   runContext,
   SLACK_MAX_RETRY_AFTER_MS,
+  type Advisory as AuditAdvisory,
   type AuditReport,
   type Block,
   type Env,
@@ -35,6 +38,8 @@ import {
   type SlackPayload,
   type WeeklyRun,
 } from "./security-slack.ts";
+import { auditGate, blockingAdvisories } from "./audit-gate.ts";
+import { missingNeeds } from "./check-ci-needs.ts";
 
 const FIXTURES = fileURLToPath(new URL("testdata/security-slack/", import.meta.url));
 const SECRET_PATH = "T0SECRET/B0SECRET/xoxWebhookSecretToken123";
@@ -87,6 +92,7 @@ function weeklyRun(overrides: Partial<WeeklyRun> = {}): WeeklyRun {
     },
     gitleaks: { result: "success", findings: 0 },
     trufflehog: { result: "success", verified: 0 },
+    dependabot: { open: 0, oldestDays: null },
     ...overrides,
   };
 }
@@ -159,6 +165,8 @@ const WEEKLY_ENV: Env = {
   GITLEAKS_FINDINGS: "1",
   TRUFFLEHOG_RESULT: "success",
   TRUFFLEHOG_VERIFIED: "0",
+  DEPENDABOT_OPEN: "3",
+  DEPENDABOT_OLDEST_DAYS: "9",
 };
 
 /** A sleep stand-in that records each wait. */
@@ -223,6 +231,54 @@ function scanners(osv: number): Promise<string> {
       `cat '${join(FIXTURES, "findings", "osv-scanner.json")}'\n` +
       `echo 'Scanned package-lock.json file and found ${osv} packages' >&2\nexit 1`,
   });
+}
+
+/** The toJSON(needs) of a job that needs these jobs, with these results. */
+function needsJson(results: Readonly<Record<string, string>>): string {
+  return JSON.stringify(
+    Object.fromEntries(Object.entries(results).map(([job, result]) => [job, { result }])),
+  );
+}
+
+function gitIn(cwd: string, ...args: string[]) {
+  return promisify(execFile)(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args],
+    { cwd },
+  );
+}
+
+/** The fixed version mergeAdvisories gives a pnpm audit advisory found at `version`. */
+function pnpmFixedFor(patched: string, version: string): string | null | undefined {
+  const report = {
+    advisories: {
+      "1": {
+        module_name: "pkg",
+        github_advisory_id: "GHSA-1",
+        severity: "high",
+        patched_versions: patched,
+        findings: [{ version }],
+      },
+    },
+  };
+  return mergeAdvisories(report, { results: [] })[0]?.fixed;
+}
+
+function gateAdvisory(severity: AuditAdvisory["severity"], fixed: string | null): AuditAdvisory {
+  return { package: "pkg", version: "1.0.0", range: null, ids: ["GHSA-x"], severity, fixed };
+}
+
+/** A CI workflow with the jobs prek and audit, and a ci-gate job with `gateNeeds`. */
+function ciWorkflow(gateNeeds: string, extra = ""): string {
+  return (
+    "name: CI\non: push\njobs:\n  prek:\n    runs-on: x\n  audit:\n    runs-on: x\n" +
+    `  ci-gate:\n    name: CI\n${gateNeeds}    runs-on: x\n${extra}`
+  );
+}
+
+/** The weekly notice's blocks, as JSON, for this Dependabot queue. */
+function dependabotBlocks(dependabot: WeeklyRun["dependabot"]): string {
+  return JSON.stringify(buildWeeklyPayload(weeklyRun({ dependabot })).blocks);
 }
 
 describe("escapeMrkdwn", () => {
@@ -511,6 +567,7 @@ describe("buildWeeklyPayload", () => {
         "pnpm audit read 1862 packages, osv-scanner 1642.",
       "*TruffleHog (verified secrets)*\n:white_check_mark: No verified secret in the history.",
       "*gitleaks (whole history)*\n:white_check_mark: No finding in the history.",
+      "*Dependabot queue*\n:white_check_mark: No open pull request.",
     ]);
     assert.equal(payload.blocks.length, 3, "no package section");
     assert.equal(
@@ -964,7 +1021,88 @@ describe("postToSlack", { timeout: 5000 }, () => {
   });
 });
 
+describe("buildWeeklyPayload: the Dependabot queue", () => {
+  test("an empty queue, a queue and its oldest age, a stale queue", () => {
+    assert.match(dependabotBlocks({ open: 0, oldestDays: null }), /No open pull request\./);
+    assert.match(
+      dependabotBlocks({ open: 1, oldestDays: 2 }),
+      /:inbox_tray: 1 open pull request, the oldest 2 days old\./,
+    );
+    assert.match(
+      dependabotBlocks({ open: 4, oldestDays: 8 }),
+      /:warning: 4 open pull requests, the oldest 8 days old\./,
+    );
+  });
+
+  test("not counted", () => {
+    assert.match(
+      dependabotBlocks({ open: null, oldestDays: null }),
+      /Not counted: the run says why\./,
+    );
+  });
+});
+
+describe("buildGateFailurePayload", () => {
+  test("names the branch, the repository and the run", () => {
+    const payload = buildGateFailurePayload(CONTEXT, "failure");
+    assert.equal(payload.text, ":x: CI failed on master in permitio/docs.");
+    assert.match(JSON.stringify(payload.blocks), /View the run/);
+  });
+
+  test("a cancelled gate says so, and a branch name is escaped", () => {
+    const context = runContext({ ...RUNNER, GITHUB_REF_NAME: "<!here>" });
+    const payload = buildGateFailurePayload(context, "cancelled");
+    assert.equal(payload.text, ":x: CI ended cancelled on &lt;!here&gt; in permitio/docs.");
+  });
+});
+
 describe("main", { timeout: 5000 }, () => {
+  test("gate-failure: posts to SLACK_WEBHOOK_URL, not the security webhook", async () => {
+    const { code, logs, calls } = await runMain(
+      {
+        SLACK_NOTICE: "gate-failure",
+        GATE_RESULT: "failure",
+        SLACK_WEBHOOK_URL: WEBHOOK,
+        SECURITY_SLACK_WEBHOOK_URL: "",
+      },
+      [new Response("ok")],
+    );
+    assert.equal(code, 0);
+    assert.deepEqual(logs, ["Posted the gate-failure notice to Slack."]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.url, WEBHOOK);
+  });
+
+  test("gate-failure with no SLACK_WEBHOOK_URL: a warning naming it, and nothing sent", async () => {
+    const { code, logs, calls } = await runMain({
+      SLACK_NOTICE: "gate-failure",
+      GATE_RESULT: "failure",
+      SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
+    });
+    assert.equal(code, 0);
+    assert.equal(calls.length, 0);
+    assert.match(logs[0] ?? "", /^::warning title=Slack not configured::SLACK_WEBHOOK_URL is not/);
+  });
+
+  test("gate-failure with a result that is not a job result: an input error", async () => {
+    const { code, logs } = await runMain({
+      SLACK_NOTICE: "gate-failure",
+      GATE_RESULT: "red",
+      SLACK_WEBHOOK_URL: WEBHOOK,
+    });
+    assert.equal(code, 2);
+    assert.match(logs[0] ?? "", /GATE_RESULT is "red"/);
+  });
+
+  test("an unknown notice: an input error that lists the notices", async () => {
+    const { code, logs } = await runMain({ SLACK_NOTICE: "daily", SLACK_WEBHOOK_URL: WEBHOOK });
+    assert.equal(code, 2);
+    assert.match(
+      logs[0] ?? "",
+      /SLACK_NOTICE is not one of weekly, verified-secrets, gate-failure/,
+    );
+  });
+
   test("weekly: builds the notice and posts it", async () => {
     const { code, logs, calls } = await runMain(WEEKLY_ENV, [new Response("ok")]);
     assert.equal(code, 0);
@@ -1196,6 +1334,7 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5000 }, () => {
         audit: { result: "failure", report },
         gitleaks: { result: "success", findings: 1 },
         trufflehog: { result: "success", verified: 0 },
+        dependabot: { open: 3, oldestDays: 9 },
       });
       // A JSON round trip, not a clone: it drops the undefined fields, as the posted JSON does.
       // oxlint-disable-next-line unicorn/prefer-structured-clone
@@ -1279,6 +1418,41 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       stdout = String(failed.stdout ?? "");
     }
     return { code, stdout, outputs: await readFile(output, "utf8"), work };
+  }
+
+  /** Runs gitleaks-history.sh in a repository with `commits` commits, and a gitleaks stub with 2 findings. */
+  async function history(commits: number, config = true) {
+    const repo = await tempDir();
+    await gitIn(repo, "init", "-q");
+    if (config) {
+      await writeFile(join(repo, ".gitleaks.toml"), "");
+    }
+    for (let n = 0; n < commits; n += 1) {
+      await gitIn(repo, "commit", "-q", "--allow-empty", "-m", `c${n}`);
+    }
+    const sarif = JSON.stringify({ runs: [{ results: [{}, {}] }] });
+    const gitleaks = await stubs({
+      gitleaks:
+        "while [[ $# -gt 0 ]]; do [[ $1 == --report-path ]] && out=$2; shift; done\n" +
+        `echo '${sarif}' > "$out"`,
+    });
+    const output = join(await tempDir(), "github-output");
+    await writeFile(output, "");
+    let code = 0;
+    try {
+      await promisify(execFile)("bash", [join(SCRIPTS, "gitleaks-history.sh")], {
+        cwd: repo,
+        env: {
+          PATH: `${gitleaks}:${process.env["PATH"] ?? ""}`,
+          GITHUB_OUTPUT: output,
+          RUNNER_TEMP: await tempDir(),
+        },
+      });
+    } catch (error) {
+      const failed = error as { code?: unknown };
+      code = typeof failed.code === "number" ? failed.code : -1;
+    }
+    return { code, outputs: await readFile(output, "utf8") };
   }
 
   describe("dependency-audit.sh", () => {
@@ -1428,5 +1602,295 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       assert.equal(run.code, 2);
       assert.equal(run.outputs, "");
     });
+  });
+
+  describe("dependency-gate.sh", () => {
+    const LOCKFILE = { "pnpm-lock.yaml": "" };
+
+    test("findings: each one a warning, and the fixable HIGH ones fail the job", async () => {
+      const reports = await tempDir();
+      const run = await runScript(
+        "dependency-gate.sh",
+        await scanners(1642),
+        { AUDIT_REPORT_DIR: reports },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 1);
+      assert.match(run.stdout, /^::warning title=pnpm audit /m);
+      assert.match(run.stdout, /^::warning title=osv-scanner::/m);
+      assert.doesNotMatch(run.stdout, /^::error title=(pnpm audit|osv-scanner)/m);
+      assert.match(run.stdout, /^::error title=Dependency audit::\S+ .*\((HIGH|CRITICAL)\)/m);
+      assert.match(run.stdout, /fixable HIGH or CRITICAL advisory\(ies\) block the merge/);
+    });
+
+    test("no finding: it passes without running the gate", async () => {
+      const clean = await stubs({
+        pnpm: `echo '{"advisories":{},"metadata":{"totalDependencies":12}}'`,
+        "osv-scanner":
+          `echo '{"results":[]}'\n` +
+          `echo 'Scanned pnpm-lock.yaml file and found 12 packages' >&2`,
+      });
+      const run = await runScript(
+        "dependency-gate.sh",
+        clean,
+        { AUDIT_REPORT_DIR: await tempDir() },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 0);
+      assert.doesNotMatch(run.stdout, /block the merge/);
+    });
+
+    test("an audit that did not complete stays a failure, exit 2", async () => {
+      const run = await runScript(
+        "dependency-gate.sh",
+        await scanners(0),
+        { AUDIT_REPORT_DIR: await tempDir() },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 2);
+    });
+
+    test("no AUDIT_REPORT_DIR: it stops before scanning", async () => {
+      const run = await runScript("dependency-gate.sh", await scanners(1642), {}, LOCKFILE);
+      assert.notEqual(run.code, 0);
+      assert.doesNotMatch(run.stdout, /pnpm audit:/);
+    });
+  });
+
+  describe("dependency-audit.sh annotations", () => {
+    test("scanner text cannot end the annotation or start another command", async () => {
+      const report = {
+        advisories: {
+          "1": {
+            module_name: "evil",
+            severity: "high",
+            github_advisory_id: "GHSA-1",
+            title: "50% off\n::error::forged",
+            patched_versions: ">=2.0.0",
+            findings: [{ version: "1.0.0" }],
+          },
+        },
+        metadata: { totalDependencies: 3 },
+      };
+      const scanner = await stubs({
+        pnpm: `echo '${JSON.stringify(report)}'\nexit 1`,
+        "osv-scanner": `echo '{"results":[]}'\necho 'found 3 packages' >&2`,
+      });
+      const run = await runScript("dependency-audit.sh", scanner, {}, { "pnpm-lock.yaml": "" });
+      assert.equal(run.code, 1);
+      assert.match(run.stdout, /50%25 off%0A::error::forged/);
+      assert.doesNotMatch(run.stdout, /^::error::forged/m);
+    });
+
+    test("AUDIT_ANNOTATION must be error or warning", async () => {
+      const run = await runScript(
+        "dependency-audit.sh",
+        await scanners(1642),
+        { AUDIT_ANNOTATION: "notice" },
+        { "pnpm-lock.yaml": "" },
+      );
+      assert.equal(run.code, 2);
+    });
+  });
+
+  describe("dependabot-queue.sh", () => {
+    const ENV = { GITHUB_REPOSITORY: "permitio/docs" };
+
+    test("counts the open pull requests and the oldest one's age in days", async () => {
+      const day = 86_400_000;
+      const prs = [
+        { createdAt: new Date(Date.now() - 9.5 * day).toISOString().replace(/\.\d+Z$/, "Z") },
+        { createdAt: new Date(Date.now() - 2 * day).toISOString().replace(/\.\d+Z$/, "Z") },
+      ];
+      const gh = await stubs({ gh: `echo '${JSON.stringify(prs)}'` });
+      const run = await runScript("dependabot-queue.sh", gh, ENV);
+      assert.equal(run.code, 0);
+      assert.equal(run.outputs, "open=2\noldest_days=9\n");
+    });
+
+    test("none open: 0, and no age", async () => {
+      const run = await runScript("dependabot-queue.sh", await stubs({ gh: "echo '[]'" }), ENV);
+      assert.equal(run.code, 0);
+      assert.equal(run.outputs, "open=0\noldest_days=\n");
+    });
+
+    test("the API call fails: a warning, exit 1, no counts", async () => {
+      const run = await runScript("dependabot-queue.sh", await stubs({ gh: "exit 1" }), ENV);
+      assert.equal(run.code, 1);
+      assert.match(run.stdout, /^::warning title=Dependabot queue not counted::/m);
+      assert.equal(run.outputs, "");
+    });
+  });
+
+  describe("ci-result.sh", () => {
+    test("every job succeeded: it passes", async () => {
+      const run = await runScript("ci-result.sh", "", {
+        NEEDS_JSON: needsJson({ prek: "success", audit: "success" }),
+      });
+      assert.equal(run.code, 0);
+      assert.match(run.stdout, /Every job succeeded/);
+    });
+
+    for (const result of ["failure", "cancelled", "skipped"]) {
+      test(`a ${result} job fails it, and is named`, async () => {
+        const run = await runScript("ci-result.sh", "", {
+          NEEDS_JSON: needsJson({ prek: "success", audit: result }),
+        });
+        assert.equal(run.code, 1);
+        assert.ok(run.stdout.includes(`Jobs that did not succeed: audit (${result})`));
+      });
+    }
+
+    test("a job in ALLOW_SKIPPED may be skipped; failing still fails", async () => {
+      const skipped = await runScript("ci-result.sh", "", {
+        NEEDS_JSON: needsJson({ prek: "success", "dependency-review": "skipped" }),
+        ALLOW_SKIPPED: "dependency-review",
+      });
+      assert.equal(skipped.code, 0);
+      const failed = await runScript("ci-result.sh", "", {
+        NEEDS_JSON: needsJson({ prek: "success", "dependency-review": "failure" }),
+        ALLOW_SKIPPED: "dependency-review",
+      });
+      assert.equal(failed.code, 1);
+    });
+
+    test("ALLOW_SKIPPED matches whole job names only", async () => {
+      const run = await runScript("ci-result.sh", "", {
+        NEEDS_JSON: needsJson({ review: "skipped" }),
+        ALLOW_SKIPPED: "dependency-review",
+      });
+      assert.equal(run.code, 1);
+    });
+
+    test("no job, or results that are not JSON: exit 2", async () => {
+      const none = await runScript("ci-result.sh", "", { NEEDS_JSON: "{}" });
+      assert.equal(none.code, 2);
+      const unreadable = await runScript("ci-result.sh", "", { NEEDS_JSON: "not json" });
+      assert.equal(unreadable.code, 2);
+    });
+  });
+
+  describe("gitleaks-history.sh", () => {
+    test("counts the findings into the step output, and passes", async () => {
+      const run = await history(2);
+      assert.equal(run.code, 0);
+      assert.equal(run.outputs, "findings=2\n");
+    });
+
+    test("a clone without the history: exit 2, no count", async () => {
+      const run = await history(1);
+      assert.equal(run.code, 2);
+      assert.equal(run.outputs, "");
+    });
+
+    test("no .gitleaks.toml: exit 2", async () => {
+      const run = await history(2, false);
+      assert.equal(run.code, 2);
+    });
+  });
+});
+
+describe("mergeAdvisories: pnpm audit's fixed version", () => {
+  test("the >= bound of patched_versions", () => {
+    assert.equal(pnpmFixedFor(">=1.2.3", "1.0.0"), "1.2.3");
+  });
+
+  test("the lowest bound above the installed version, of several", () => {
+    assert.equal(pnpmFixedFor(">=1.2.3 <2.0.0 || >=2.1.0", "2.0.5"), "2.1.0");
+    assert.equal(pnpmFixedFor(">=2.1.0 || >=1.2.3 <2.0.0", "1.0.0"), "1.2.3");
+  });
+
+  test("no fix yet, or none above the installed version: null", () => {
+    assert.equal(pnpmFixedFor("<0.0.0", "1.0.0"), null);
+    assert.equal(pnpmFixedFor(">=1.0.0", "1.0.0"), null);
+  });
+});
+
+describe("audit-gate.ts", () => {
+  test("only HIGH and CRITICAL advisories with a fixed version block", () => {
+    const all = [
+      gateAdvisory("CRITICAL", "2.0.0"),
+      gateAdvisory("HIGH", "1.0.1"),
+      gateAdvisory("HIGH", null),
+      gateAdvisory("MODERATE", "1.0.1"),
+      gateAdvisory("LOW", "1.0.1"),
+      gateAdvisory("UNKNOWN", "1.0.1"),
+    ];
+    assert.deepEqual(blockingAdvisories(all), all.slice(0, 2));
+  });
+
+  test("the fixture's fixable HIGH and CRITICAL advisories fail it, one error each", async () => {
+    const logs: string[] = [];
+    const code = await auditGate(join(FIXTURES, "findings"), (line) => {
+      logs.push(line);
+    });
+    assert.equal(code, 1);
+    const report = await readAuditReport(join(FIXTURES, "findings"));
+    assert.equal(report.state, "read");
+    const expected = report.state === "read" ? blockingAdvisories(report.advisories).length : -1;
+    assert.ok(expected > 0);
+    const errors = logs.filter((line) => line.startsWith("::error title=Dependency audit::"));
+    assert.equal(errors.length, expected);
+  });
+
+  test("an advisory's text is encoded, so it cannot end the annotation", async () => {
+    const dir = await tempDir();
+    const pnpmReport = {
+      advisories: {
+        "1": {
+          module_name: "50%-off\n::error::forged",
+          severity: "high",
+          github_advisory_id: "GHSA-1",
+          vulnerable_versions: "<2.0.0",
+          patched_versions: ">=2.0.0",
+          findings: [{ version: "1.0.0" }],
+        },
+      },
+      metadata: { totalDependencies: 3 },
+    };
+    await writeFile(join(dir, "pnpm-audit.json"), JSON.stringify(pnpmReport));
+    await writeFile(join(dir, "osv-scanner.json"), JSON.stringify({ results: [] }));
+    await writeFile(join(dir, "summary.json"), JSON.stringify({ pnpm: 3, osv: 3 }));
+    const logs: string[] = [];
+    const code = await auditGate(dir, (line) => {
+      logs.push(line);
+    });
+    assert.equal(code, 1);
+    assert.match(logs[0] ?? "", /^::error title=Dependency audit::50%25-off%0A::error::forged /);
+  });
+
+  test("reports it cannot read: exit 2", async () => {
+    const logs: string[] = [];
+    const code = await auditGate(await tempDir(), (line) => {
+      logs.push(line);
+    });
+    assert.equal(code, 2);
+    assert.match(logs[0] ?? "", /^::error title=Dependency audit::Could not read the audit/);
+  });
+});
+
+describe("check-ci-needs.ts", () => {
+  test("a block list or an inline list that names every job: nothing missing", () => {
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs:\n      - prek\n      - audit\n")), []);
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs: [prek, audit]\n")), []);
+  });
+
+  test("a job left out of needs is reported", () => {
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs: [prek]\n")), ["audit"]);
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs: prek\n")), ["audit"]);
+  });
+
+  test("a job that runs after the gate is not one it must need", () => {
+    const notify = "  notify:\n    needs: [ci-gate]\n    runs-on: x\n";
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs: [prek, audit]\n", notify)), []);
+  });
+
+  test("a workflow without the gate job is an error", () => {
+    assert.throws(() => missingNeeds("jobs:\n  prek:\n    runs-on: x\n"), /no ci-gate job/);
+  });
+
+  test("ci.yml itself: the gate needs every job", async () => {
+    const ci = fileURLToPath(new URL("../workflows/ci.yml", import.meta.url));
+    assert.deepEqual(missingNeeds(await readFile(ci, "utf8")), []);
   });
 });

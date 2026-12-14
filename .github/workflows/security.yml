@@ -1,41 +1,17 @@
 name: Security
 
-# The weekly dependency audit and secret scans of the whole history. A lockfile
-# that was clean when it merged does not stay clean: advisories are published
-# against versions that already shipped, so the audit runs every week as well as
-# on the pull requests and pushes that change the dependencies. The weekly and
-# manual runs post their results to Slack (the notify job).
+# The scheduled dependency audit and secret scans of the whole history, posted to
+# Slack (the notify job). A lockfile that was clean when it merged does not stay
+# clean: advisories are published against versions that already shipped. Pull
+# requests and pushes are checked by ci.yml (the audit and secret-scan jobs).
 on:
   schedule:
-    - cron: "0 9 * * 1" # Mondays 09:00 UTC
+    - cron: "0 9 * * 1,4" # Mondays and Thursdays 09:00 UTC
   workflow_dispatch: {}
-  pull_request:
-    paths:
-      - package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - .gitleaks.toml
-      - .gitleaksignore
-      - .github/workflows/security.yml
-      - .github/scripts/**
-  push:
-    branches:
-      - master
-    paths:
-      - package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - .gitleaks.toml
-      - .gitleaksignore
-      - .github/workflows/security.yml
-      - .github/scripts/**
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-# Read-only. The history scan alone also writes its findings to code scanning.
-# Slack is reached through its own webhook secret.
+# Read-only. The history scan alone also writes its findings to code scanning,
+# and the notify job reads the open pull requests to count Dependabot's. Slack is
+# reached through its own webhook secret.
 permissions:
   contents: read
 
@@ -45,9 +21,9 @@ defaults:
 
 jobs:
   # pnpm audit and osv-scanner over pnpm-lock.yaml
-  # (.github/scripts/dependency-audit.sh). Any finding fails the job; so does a
-  # scanner that did not complete or read no package. GitHub emails the failure of
-  # a scheduled run to whoever last changed the schedule.
+  # (.github/scripts/dependency-audit.sh). Findings go to Slack and leave the job
+  # green, so a red run means the scan itself broke: a scanner that did not
+  # complete or read no package fails it.
   audit:
     name: Dependency Audit
     runs-on: ubuntu-24.04
@@ -85,17 +61,18 @@ jobs:
             osv-scanner "${RUNNER_TEMP}/bin"
           echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
 
+      # Exit 1 (findings) is a result to report, not a failure; exit 2 is.
       - name: Audit pnpm-lock.yaml
         id: audit
         env:
           AUDIT_REPORT_DIR: ${{ runner.temp }}/audit
-        run: .github/scripts/dependency-audit.sh
+        run: .github/scripts/dependency-audit.sh || [[ $? -eq 1 ]]
 
       # The reports the notify job builds the Slack message from, so only on the
       # runs that notify. A scan that did not complete leaves none, and the message
       # says so.
       - name: Keep the audit reports
-        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependency-audit
@@ -138,28 +115,9 @@ jobs:
 
       - name: Scan the history
         id: scan
-        run: |
-          if [[ ! -f .gitleaks.toml ]]; then
-            echo "::error title=Secret scan did not run::.gitleaks.toml is missing from the repository root."
-            exit 2
-          fi
-          commits=$(git rev-list --count HEAD)
-          if ((commits < 2)); then
-            echo "::error title=Secret scan did not run::The clone holds ${commits} commit(s), not the history."
-            exit 2
-          fi
-          sarif="${RUNNER_TEMP}/gitleaks.sarif"
-          gitleaks git --config .gitleaks.toml --redact --no-banner --exit-code 0 \
-            --report-format sarif --report-path "${sarif}"
-          findings=$(jq '[.runs[].results[]] | length' "${sarif}")
-          echo "gitleaks scanned ${commits} commits and found ${findings} finding(s)."
-          echo "gitleaks scanned ${commits} commits: ${findings} finding(s)." >> "$GITHUB_STEP_SUMMARY"
-          echo "findings=${findings}" >> "$GITHUB_OUTPUT"
+        run: .github/scripts/gitleaks-history.sh
 
-      # A pull request's token cannot write security events when it comes from a
-      # fork, and its findings would belong to the PR's merge ref, not master.
       - name: Upload the findings to code scanning
-        if: github.event_name != 'pull_request'
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/gitleaks.sarif
@@ -210,14 +168,14 @@ jobs:
       # for the notify job: it runs when the scan failed, and posts when the scan
       # wrote a location.
       - name: Set up Node
-        if: ${{ failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        if: failure()
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
 
       - name: Post where the verified secrets are to Slack
-        if: ${{ failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        if: failure()
         env:
           SLACK_NOTICE: verified-secrets
           LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
@@ -233,7 +191,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: [audit, gitleaks, trufflehog]
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -256,6 +217,15 @@ jobs:
           name: dependency-audit
           path: ${{ runner.temp }}/audit
 
+      # How many Dependabot pull requests wait for review, and the oldest one's age.
+      # A failure leaves the counts empty and the message says they were not counted.
+      - name: Count the Dependabot queue
+        id: queue
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/dependabot-queue.sh
+
       # .github/scripts/security-slack.ts builds the message and posts it. Without
       # SECURITY_SLACK_WEBHOOK_URL (a fork, or a repository that has not set it) it
       # posts nothing and warns, so a missing webhook reads as unconfigured rather
@@ -270,5 +240,7 @@ jobs:
           GITLEAKS_FINDINGS: ${{ needs.gitleaks.outputs.findings }}
           TRUFFLEHOG_RESULT: ${{ needs.trufflehog.result }}
           TRUFFLEHOG_VERIFIED: ${{ needs.trufflehog.outputs.verified }}
+          DEPENDABOT_OPEN: ${{ steps.queue.outputs.open }}
+          DEPENDABOT_OLDEST_DAYS: ${{ steps.queue.outputs.oldest_days }}
           SECURITY_SLACK_WEBHOOK_URL: ${{ secrets.SECURITY_SLACK_WEBHOOK_URL }}
         run: node .github/scripts/security-slack.ts

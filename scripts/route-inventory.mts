@@ -15,9 +15,9 @@ const norm = (u: string): string => (u.length > 1 ? u.replace(/\/+$/, "") : u);
 // checkRedirects.mts and docusaurus.config.ts use) rather than trusted to the filesystem walk
 // below. On macOS/APFS (case-insensitive, case-preserving) a build can silently fold a
 // redirect's declared case onto an already-existing lowercase doc directory, so the walk
-// alone would miss (or mis-case) that redirect. Reading redirects.mts keeps the exact case
+// alone would miss that redirect, or record it in the wrong case. Reading redirects.mts keeps the exact case
 // Netlify/CI will see.
-function redirectFromsFromConfig(): string[] {
+function redirectSourcesFromConfig(): string[] {
   return redirectConfig.flatMap((r) => r.from).map(norm);
 }
 
@@ -37,7 +37,7 @@ function builtRoutes() {
         pages.push(norm(`/${path.relative(BUILD, dir).split(path.sep).join("/")}`));
     }
   })(BUILD);
-  return { sitemap, pages, redirects: redirectFromsFromConfig() };
+  return { sitemap, pages, redirects: redirectSourcesFromConfig() };
 }
 
 const { sitemap, pages, redirects } = builtRoutes();

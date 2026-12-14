@@ -41,7 +41,7 @@ cd docs
 pnpm install --frozen-lockfile
 ```
 
-The build needs macOS, Windows, or x86_64 Linux with glibc 2.35 or newer. The `@untitaker/hyperlink` link checker downloads its binary the first time it runs; on other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, it finds no prebuilt binary and `pnpm run build` fails at the link check.
+The build needs macOS or x86_64 Linux with glibc 2.35 or newer (on Windows, use WSL). `scripts/hyperlink.sh` downloads the [hyperlink](https://github.com/untitaker/hyperlink) link checker the first time it runs and checks it against a pinned SHA-256; on other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, there is no prebuilt binary and `pnpm run build` stops at the link check.
 
 `pnpm-workspace.yaml` sets `minimumReleaseAge: 10080`, so `pnpm install` and `pnpm update` skip versions published less than 7 days ago. A security fix may be newer: install it with `--minimum-release-age=0`. Dependencies run no install or build scripts unless `allowBuilds` in `pnpm-workspace.yaml` allows them.
 
@@ -67,7 +67,7 @@ This creates a static build in the `build/` directory, the same build Netlify ru
 
 ### Checks before you commit
 
-The hooks in `.pre-commit-config.yaml` run with [prek](https://github.com/j178/prek) (0.6.0 or newer): the pnpm lockfile check, oxlint, the oxfmt check, tsc, the security-slack tests, gitleaks on the staged changes, and actionlint, zizmor, shellcheck and shfmt on the workflows and their scripts. `pnpm run fix` applies oxlint's fixes and formats with oxfmt; oxfmt leaves `.mdx` pages and the code samples in `src/sdks/` alone. Run `prek install` once to run them on every commit, or `prek run --all-files` to run them on everything. The `prek` job of the CI workflow runs the same hooks on every pull request.
+The hooks in `.pre-commit-config.yaml` run with [prek](https://github.com/j178/prek) (0.6.0 or newer): the pnpm lockfile check, oxlint, the oxfmt check, tsc, the tests of the workflow scripts, a check that the CI gate needs every CI job, gitleaks on the staged changes, actionlint, zizmor, shellcheck and shfmt on the workflows and their scripts, and typos (a word it should accept goes in `_typos.toml`). `pnpm run fix` applies oxlint's fixes and formats with oxfmt; oxfmt leaves `.mdx` pages and the code samples in `src/sdks/` alone. Run `prek install` once to run them on every commit, or `prek run --all-files` to run them on everything. The `prek` job of the CI workflow runs the same hooks on every pull request; the `CI` check passes only when every CI job does, and a pull request merges once it and Netlify's deploy preview pass.
 
 Never put a real API key or token in a page or a code sample. Use a placeholder such as `<YOUR_API_KEY>`. gitleaks fails the commit and the pull request when it finds a secret; if it flags a placeholder, add it to the allowlist in `.gitleaks.toml`.
 

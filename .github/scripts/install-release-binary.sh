@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Installs one binary from a release asset after checking the asset against the
 # SHA-256 the workflow pins, so a replaced release asset fails the job instead of
-# running. A .tar.gz asset is an archive that holds <binary> (a path inside it);
-# any other asset is the binary itself.
+# running. A .tar.gz or .tar.xz asset is an archive that holds <binary> (a path
+# inside it); any other asset is the binary itself.
 #
 # Usage: install-release-binary.sh <url> <sha256> <binary> <bin-dir>
 #
@@ -49,8 +49,8 @@ fi
 
 name=$(basename "${binary}")
 mkdir -p "${bin_dir}"
-if [[ ${url} == *.tar.gz ]]; then
-  if ! tar -xzf "${asset}" -C "${work}" "${binary}"; then
+if [[ ${url} == *.tar.gz || ${url} == *.tar.xz ]]; then
+  if ! tar -xf "${asset}" -C "${work}" "${binary}"; then
     echo "::error title=Install failed::${url} holds no ${binary}."
     exit 1
   fi

@@ -11,12 +11,15 @@
 // - verified-secrets: where each secret TruffleHog verified is (detector, file, line,
 //   commit, never the secret). The public log leaves that out, so Slack is the only
 //   place it goes.
+// - gate-failure: the CI check master's ruleset requires failed on a push to master
+//   (the notify-gate-failure job of ci.yml), with the commit and the run.
 //
 // Input, through the environment:
-// - SLACK_NOTICE: weekly or verified-secrets.
-// - SECURITY_SLACK_WEBHOOK_URL: the incoming webhook, https://hooks.slack.com/services/...
-//   When it is not set the notice is not posted, with a warning, and the step passes.
-//   It is never printed.
+// - SLACK_NOTICE: weekly, verified-secrets or gate-failure.
+// - SECURITY_SLACK_WEBHOOK_URL (weekly, verified-secrets) or SLACK_WEBHOOK_URL
+//   (gate-failure, the ops channel): the incoming webhook,
+//   https://hooks.slack.com/services/... When it is not set the notice is not posted,
+//   with a warning, and the step passes. It is never printed.
 // - GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA and GITHUB_REF_NAME
 //   come from the runner.
 // - weekly: AUDIT_DIR (the audit job's artifact: summary.json, pnpm-audit.json and
@@ -24,12 +27,15 @@
 //   audit job wrote them, else empty), AUDIT_RESULT, GITLEAKS_RESULT,
 //   TRUFFLEHOG_RESULT (each job's result), GITLEAKS_FINDINGS (the gitleaks job's
 //   finding count) and TRUFFLEHOG_VERIFIED (how many secrets the trufflehog job
-//   verified). A count is empty when its job stopped before it counted.
+//   verified), DEPENDABOT_OPEN and DEPENDABOT_OLDEST_DAYS (the open Dependabot pull
+//   requests and the oldest one's age in days, from dependabot-queue.sh). A count is
+//   empty when its job or step stopped before it counted.
 // - verified-secrets: LOCATIONS_FILE, which trufflehog-verified.sh writes.
+// - gate-failure: GATE_RESULT, the ci-gate job's result.
 //
 // Exit codes: 0 posted, or nothing to post, or no webhook (a warning); 1 Slack did not
-// take the notice, or SECURITY_SLACK_WEBHOOK_URL is not a Slack webhook; 2 an input is missing
-// or invalid.
+// take the notice, or the webhook secret is not a Slack webhook; 2 an input is missing or
+// invalid.
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -92,6 +98,8 @@ export interface WeeklyRun {
   readonly gitleaks: { readonly result: JobResult; readonly findings: number | null };
   /** `verified`: how many secrets the scan verified; null when it did not count them. */
   readonly trufflehog: { readonly result: JobResult; readonly verified: number | null };
+  /** Open Dependabot pull requests, and the oldest one's age; null when not counted. */
+  readonly dependabot: { readonly open: number | null; readonly oldestDays: number | null };
 }
 
 export interface MrkdwnText {
@@ -370,6 +378,22 @@ function foundVersion(advisory: Record<string, unknown>): string | null {
   return others.length === 0 ? (version ?? null) : null;
 }
 
+/**
+ * The lowest version that patched_versions allows above the installed one: each `>=` bound in
+ * it, such as `>=1.2.3` or `>=1.2.3 <2.0.0 || >=2.1.0`. Null when it allows none, as in
+ * `<0.0.0` (no fix yet).
+ */
+function patchedFloor(patched: string | null, version: string | null): string | null {
+  if (patched === null) {
+    return null;
+  }
+  const floors = [...patched.matchAll(/>=\s*v?(\d+(?:\.\d+)*(?:-[\w.]+)?)/g)]
+    .map((match) => match[1])
+    .filter((floor): floor is string => floor !== undefined)
+    .filter((floor) => version === null || compareVersions(floor, version) > 0);
+  return lowest(floors);
+}
+
 /** pnpm audit's advisories, each on the package it names (not the packages that pull it in). */
 function pnpmAdvisories(report: unknown): Advisory[] {
   if (!isRecord(report)) {
@@ -386,13 +410,14 @@ function pnpmAdvisories(report: unknown): Advisory[] {
     if (name === null || id === null) {
       continue;
     }
+    const version = foundVersion(advisory);
     advisories.push({
       package: name,
-      version: foundVersion(advisory),
+      version,
       range: text(advisory["vulnerable_versions"]),
       ids: [id],
       severity: severityOf(text(advisory["severity"])) ?? "UNKNOWN",
-      fixed: null,
+      fixed: patchedFloor(text(advisory["patched_versions"]), version),
     });
   }
   return advisories;
@@ -541,6 +566,19 @@ function trufflehogField(trufflehog: WeeklyRun["trufflehog"]): string {
  * The scan step sets the finding count; only the upload to code scanning runs after it,
  * so a job that failed with a count is an upload that did not finish.
  */
+function dependabotField(dependabot: WeeklyRun["dependabot"]): string {
+  const { open, oldestDays } = dependabot;
+  if (open === null) {
+    return ":grey_question: Not counted: the run says why.";
+  }
+  if (open === 0) {
+    return ":white_check_mark: No open pull request.";
+  }
+  const queue = plural(open, "open pull request", "open pull requests");
+  const age = oldestDays === null ? "" : `, the oldest ${plural(oldestDays, "day", "days")} old`;
+  return `${oldestDays !== null && oldestDays > 7 ? ":warning:" : ":inbox_tray:"} ${queue}${age}.`;
+}
+
 function gitleaksField(gitleaks: WeeklyRun["gitleaks"]): string {
   const { result, findings } = gitleaks;
   if (findings === null) {
@@ -673,6 +711,7 @@ export function buildWeeklyPayload(run: WeeklyRun): SlackPayload {
           text: `*TruffleHog (verified secrets)*\n${trufflehogField(run.trufflehog)}`,
         },
         { type: "mrkdwn", text: `*gitleaks (whole history)*\n${gitleaksField(run.gitleaks)}` },
+        { type: "mrkdwn", text: `*Dependabot queue*\n${dependabotField(run.dependabot)}` },
       ],
     },
   ];
@@ -725,6 +764,30 @@ export function buildVerifiedSecretsPayload(
         },
       },
       { type: "section", text: { type: "mrkdwn", text: fitLines(lines, 20) } },
+      contextBlock(context),
+    ],
+    unfurl_links: false,
+    unfurl_media: false,
+  };
+}
+
+/** The CI check failed on master: which commit, and the run that says why. */
+export function buildGateFailurePayload(context: RunContext, result: JobResult): SlackPayload {
+  const repo = escapeMrkdwn(context.repo);
+  const branch = escapeMrkdwn(context.branch);
+  const title = `CI ${result === "failure" ? "failed" : `ended ${result}`} on ${branch} in ${repo}.`;
+  return {
+    text: `:x: ${title}`,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text:
+            `:x: *${title}* Every pull request now merges onto a broken ${branch}; the run ` +
+            "says which job failed.",
+        },
+      },
       contextBlock(context),
     ],
     unfurl_links: false,
@@ -922,6 +985,10 @@ function optionalCount(env: Env, name: string): number | null {
 async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
   const findings = optionalCount(env, "GITLEAKS_FINDINGS");
   const verified = optionalCount(env, "TRUFFLEHOG_VERIFIED");
+  const dependabot = {
+    open: optionalCount(env, "DEPENDABOT_OPEN"),
+    oldestDays: optionalCount(env, "DEPENDABOT_OLDEST_DAYS"),
+  };
   const audit = { result: jobResult(env, "AUDIT_RESULT"), dir: required(env, "AUDIT_DIR") };
   const reportsWritten = env["AUDIT_REPORTS"] ?? "";
   if (reportsWritten !== "" && reportsWritten !== "true") {
@@ -941,6 +1008,7 @@ async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
     },
     gitleaks: { result: gitleaks, findings },
     trufflehog: { result: trufflehog, verified },
+    dependabot,
   };
 }
 
@@ -956,27 +1024,41 @@ async function readLocations(path: string): Promise<string[]> {
   }
 }
 
-const NOT_CONFIGURED = {
+const NOTICES = ["weekly", "verified-secrets", "gate-failure"] as const;
+type Notice = (typeof NOTICES)[number];
+
+const WEBHOOK_SECRET: Readonly<Record<Notice, string>> = {
+  weekly: "SECURITY_SLACK_WEBHOOK_URL",
+  "verified-secrets": "SECURITY_SLACK_WEBHOOK_URL",
+  "gate-failure": "SLACK_WEBHOOK_URL",
+};
+
+const NOT_CONFIGURED: Readonly<Record<Notice, string>> = {
   weekly:
     "SECURITY_SLACK_WEBHOOK_URL is not set on this repository, so the weekly audit result " +
     "was not posted. Add the secret to enable notifications.",
   "verified-secrets":
     "SECURITY_SLACK_WEBHOOK_URL is not set, so where each verified secret is was not posted. Run " +
     "LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh in a clone to see it.",
-} as const;
+  "gate-failure":
+    "SLACK_WEBHOOK_URL is not set on this repository, so the failed CI run on master was not " +
+    "posted. Add the ops channel's webhook to enable it.",
+};
 
 /** Builds the notice SLACK_NOTICE names and posts it. Returns the exit code. */
 export async function main(io: Io): Promise<number> {
   const { env, log } = io;
   try {
-    const notice = env["SLACK_NOTICE"];
-    if (notice !== "weekly" && notice !== "verified-secrets") {
-      throw new InputError("SLACK_NOTICE is not weekly or verified-secrets.");
+    const notice = NOTICES.find((known) => known === env["SLACK_NOTICE"]);
+    if (notice === undefined) {
+      throw new InputError(`SLACK_NOTICE is not one of ${NOTICES.join(", ")}.`);
     }
     const context = runContext(env);
     let payload: SlackPayload;
     if (notice === "weekly") {
       payload = buildWeeklyPayload(await weeklyRun(env, context));
+    } else if (notice === "gate-failure") {
+      payload = buildGateFailurePayload(context, jobResult(env, "GATE_RESULT"));
     } else {
       const locations = await readLocations(required(env, "LOCATIONS_FILE"));
       if (locations.length === 0) {
@@ -986,7 +1068,8 @@ export async function main(io: Io): Promise<number> {
       payload = buildVerifiedSecretsPayload(context, locations);
     }
 
-    const rawWebhook = env["SECURITY_SLACK_WEBHOOK_URL"]?.trim() ?? "";
+    const secret = WEBHOOK_SECRET[notice];
+    const rawWebhook = env[secret]?.trim() ?? "";
     if (rawWebhook === "") {
       log(annotation("warning", "Slack not configured", NOT_CONFIGURED[notice]));
       return 0;
@@ -997,7 +1080,7 @@ export async function main(io: Io): Promise<number> {
         annotation(
           "error",
           "Slack post failed",
-          "SECURITY_SLACK_WEBHOOK_URL is not an https://hooks.slack.com/services/ URL. " +
+          `${secret} is not an https://hooks.slack.com/services/ URL. ` +
             "Set it to the channel's incoming webhook.",
         ),
       );

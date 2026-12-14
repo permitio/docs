@@ -79,7 +79,7 @@ const redirects: PluginOptions["redirects"] = [
     to: "/updates-and-feedback/roadmap",
   },
 
-  // Backward compatability links for side-navigation (full rewrite).
+  // Backward compatibility links for side-navigation (full rewrite).
 
   {
     from: [

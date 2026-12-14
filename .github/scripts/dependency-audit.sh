@@ -4,8 +4,9 @@
 # advisories from other sources). Run it from the repository root. It reads the
 # lockfile only, so it needs no `pnpm install`. Both must be on PATH.
 #
-# Every finding is printed as an error annotation and listed in the job summary
-# when GITHUB_STEP_SUMMARY is set. A clean result needs both scanners to have read
+# Every finding is printed as an annotation, an error unless AUDIT_ANNOTATION is
+# `warning` (dependency-gate.sh, which decides what blocks a merge), and listed in
+# the job summary when GITHUB_STEP_SUMMARY is set. A clean result needs both scanners to have read
 # at least one package, so a scan that silently read nothing fails.
 #
 # When AUDIT_REPORT_DIR is set, the scanners' reports are kept there once both
@@ -21,6 +22,11 @@ set -euo pipefail
 
 LOCKFILE=pnpm-lock.yaml
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+level=${AUDIT_ANNOTATION:-error}
+if [[ ${level} != error && ${level} != warning ]]; then
+  echo "::error title=Dependency audit did not complete::AUDIT_ANNOTATION must be error or warning."
+  exit 2
+fi
 
 did_not_complete() {
   echo "::error title=Dependency audit did not complete::$1"
@@ -87,18 +93,24 @@ if ((pnpm_findings == 0 && osv_findings == 0)); then
 fi
 
 # One line per advisory, with the versions it was found at and the fixed range.
-jq -r '
+# Scanner text is encoded for the workflow command, so a % or a line break in an
+# advisory title cannot end the annotation or start another command.
+jq -r --arg level "${level}" '
+  def data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+  def property: data | gsub(":"; "%3A") | gsub(","; "%2C");
   .advisories[]
-  | "::error title=pnpm audit \(.severity)::\(.module_name) "
-    + ([.findings[]?.version] | unique | join(", "))
-    + ": \(.github_advisory_id) \(.title). Fixed in \(.patched_versions)."
+  | "::\($level) title=\("pnpm audit \(.severity)" | property)::"
+    + ("\(.module_name) " + ([.findings[]?.version] | unique | join(", "))
+       + ": \(.github_advisory_id) \(.title). Fixed in \(.patched_versions)." | data)
 ' "${work}/pnpm.json"
-jq -r '
+jq -r --arg level "${level}" '
+  def data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
   .results[]?.packages[]?
   | . as $p
   | .groups[]
-  | "::error title=osv-scanner::\($p.package.name) \($p.package.version): \(.ids | join(", "))"
-    + (if .max_severity != "" then " (CVSS \(.max_severity))" else "" end)
+  | "::\($level) title=osv-scanner::"
+    + ("\($p.package.name) \($p.package.version): \(.ids | join(", "))"
+       + (if .max_severity != "" then " (CVSS \(.max_severity))" else "" end) | data)
 ' "${work}/osv.json"
 {
   echo

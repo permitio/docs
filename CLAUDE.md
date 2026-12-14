@@ -18,11 +18,13 @@ such as `<YOUR_API_KEY>`, never a real key.
   the same build on every pull request.
 - Lint, format and type checks: `prek run --all-files` runs every hook in
   `.pre-commit-config.yaml` (the lockfile check, oxlint at zero warnings, the oxfmt check, tsc,
-  the security-slack tests, gitleaks, actionlint, zizmor, shellcheck, shfmt), as the `prek` job
-  of CI runs them. `pnpm run fix` applies oxlint's fixes and oxfmt. oxfmt leaves `.mdx` pages
+  the workflow script tests, the ci-gate needs check, gitleaks, actionlint, zizmor, shellcheck,
+  shfmt, typos), as the `prek` job of CI runs them. `_typos.toml` lists words typos must accept. `pnpm run fix` applies oxlint's fixes and oxfmt. oxfmt leaves `.mdx` pages
   and `src/sdks/` alone.
 - Dependency audit: `.github/scripts/dependency-audit.sh` (pnpm audit and osv-scanner over
-  `pnpm-lock.yaml`).
+  `pnpm-lock.yaml`). The CI workflow's audit job fails only on a HIGH or CRITICAL advisory that has
+  a fixed version (`dependency-gate.sh`); the weekly security workflow reports every finding to
+  Slack.
 
 ## Dependencies
 
@@ -42,3 +44,8 @@ such as `<YOUR_API_KEY>`, never a real key.
 Every action is pinned to a full commit SHA with its version in a comment, every checkout sets
 `persist-credentials: false`, and every workflow starts from `permissions: contents: read`.
 actionlint and zizmor must pass (`prek run --all-files`).
+
+The `ci-gate` job of `ci.yml` (check name `CI`) is the check master's ruleset requires, with
+Netlify's deploy preview. It needs every other job of `ci.yml` and fails unless each succeeded;
+the `ci-needs` hook fails when a job is missing from its `needs`. A new CI job goes into those
+`needs`, not into the ruleset.
