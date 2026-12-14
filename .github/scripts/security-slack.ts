@@ -1,13 +1,15 @@
-// Posts the Slack notices of the Security workflow (.github/workflows/security.yml).
-// One file, so the workflow runs it with Node alone, with no build or package.
-/* oxlint-disable max-lines */
+// Posts the Slack notices of the Security workflow (.github/workflows/security.yml) and
+// the notice of a failed CI on master (the notify-gate-failure job of ci.yml).
+/* oxlint-disable max-lines -- One file, so the workflows run it with Node alone, with no
+   build or package. */
 // Node 24 runs it as is, stripping the types: `node .github/scripts/security-slack.ts`.
 // It needs no package: fetch, fs and the test runner are Node's own.
 //
 // SLACK_NOTICE picks the notice:
 // - weekly: the weekly or manual run's results. The dependency audit's findings
-//   (packages, advisory counts, versions to upgrade to), TruffleHog's result and the
-//   number of gitleaks findings, with the repository, branch, commit and run.
+//   (packages, advisory counts, versions to upgrade to), TruffleHog's result, the
+//   number of gitleaks findings and the open Dependabot pull requests, with the
+//   repository, branch, commit and run.
 // - verified-secrets: where each secret TruffleHog verified is (detector, file, line,
 //   commit, never the secret). The public log leaves that out, so Slack is the only
 //   place it goes.
