@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The CI check that master's ruleset requires (the ci-gate job of ci.yml). It
+# The ci-gate check that master's ruleset requires (the ci-gate job of ci.yml). It
 # passes only when every job it needs succeeded, so a required job can never
 # pass by failing, being cancelled or not running. ALLOW_SKIPPED names the jobs
 # that may be skipped on this event (Dependency Review runs on pull requests

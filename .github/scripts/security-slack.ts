@@ -13,7 +13,7 @@
 // - verified-secrets: where each secret TruffleHog verified is (detector, file, line,
 //   commit, never the secret). The public log leaves that out, so Slack is the only
 //   place it goes.
-// - gate-failure: the CI check master's ruleset requires failed on a push to master
+// - gate-failure: the ci-gate check master's ruleset requires failed on a push to master
 //   (the notify-gate-failure job of ci.yml), with the commit and the run.
 //
 // Input, through the environment:
@@ -773,7 +773,7 @@ export function buildVerifiedSecretsPayload(
   };
 }
 
-/** The CI check failed on master: which commit, and the run that says why. */
+/** The ci-gate check failed on master: which commit, and the run that says why. */
 export function buildGateFailurePayload(context: RunContext, result: JobResult): SlackPayload {
   const repo = escapeMrkdwn(context.repo);
   const branch = escapeMrkdwn(context.branch);

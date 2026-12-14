@@ -45,7 +45,7 @@ Every action is pinned to a full commit SHA with its version in a comment, every
 `persist-credentials: false`, and every workflow starts from `permissions: contents: read`.
 actionlint and zizmor must pass (`prek run --all-files`).
 
-The `ci-gate` job of `ci.yml` (check name `CI`) is the check master's ruleset requires, with
+The `ci-gate` job of `ci.yml` (check `ci-gate`) is the check master's ruleset requires, with
 Netlify's deploy preview. It needs every other job of `ci.yml` and fails unless each succeeded;
 the `ci-needs` hook fails when a job is missing from its `needs`. A new CI job goes into those
 `needs`, not into the ruleset.
