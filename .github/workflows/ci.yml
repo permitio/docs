@@ -1,9 +1,12 @@
 name: CI
 
-# The site itself is built by Netlify, whose deploy preview runs `npm run build`
+# The site itself is built by Netlify, whose deploy preview runs `pnpm run build`
 # (the link, route and sidebar checks included) on every pull request. This
-# workflow runs the checks Netlify does not: the hooks in .pre-commit-config.yaml,
-# workflow hardening, the secret scan of the new commits and dependency review.
+# workflow runs the checks Netlify does not: the hooks in .pre-commit-config.yaml
+# (lint, format, types, tests, workflow hardening), the secret scans of the new
+# commits (gitleaks, and TruffleHog's verified secrets), dependency review and the
+# dependency audit. The ci-gate job sums them
+# up as the one check, CI, that master's ruleset requires with Netlify's preview.
 on:
   # Every PR, whatever its base, and no path filter: GitHub leaves a required
   # check that never runs pending, which blocks the PR.
@@ -27,9 +30,12 @@ defaults:
     shell: bash --noprofile --norc -euo pipefail {0}
 
 jobs:
-  # prek runs every hook in .pre-commit-config.yaml on every file: ESLint, the
-  # Prettier check, actionlint, zizmor (offline) and the file checks. A hook that
-  # would change a file fails the job with the diff.
+  # prek runs every hook in .pre-commit-config.yaml on every file: the lockfile
+  # check, oxlint, the oxfmt check, tsc, the workflow script tests, the ci-gate
+  # needs check, gitleaks, actionlint, zizmor, shellcheck, shfmt, typos and the
+  # file checks. A hook that would
+  # change a file fails the job with the diff. `prek install` runs the same hooks
+  # on every commit.
   prek:
     name: prek
     runs-on: ubuntu-24.04
@@ -48,10 +54,37 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
-      # ESLint and Prettier run from node_modules, so CI runs the versions in
-      # package-lock.json. No install scripts: the linters need none.
+      # Corepack, which comes with Node.js 24, runs the pnpm version that
+      # packageManager in package.json pins, checked against the hash there. The
+      # repository's allowed actions do not include pnpm/action-setup.
+      - name: Set up pnpm
+        id: pnpm
+        run: |
+          corepack enable pnpm
+          echo "store=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the pnpm store
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ steps.pnpm.outputs.store }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+
+      # oxlint, oxfmt and tsc run from node_modules, so CI runs the versions in
+      # pnpm-lock.yaml. No install scripts: the linters need none. pnpm rejects a
+      # lockfile entry younger than minimumReleaseAge, which a Dependabot security
+      # PR holds when the fix is new: the error says what to add.
       - name: Install dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
+        run: |
+          log="${RUNNER_TEMP}/pnpm-install.log"
+          if ! pnpm install --frozen-lockfile --ignore-scripts 2>&1 | tee "${log}"; then
+            if grep -q "failed verification" "${log}"; then
+              echo "::error title=Release age::A lockfile entry above is younger than" \
+                "minimumReleaseAge. If it is a vulnerability fix, add each listed version" \
+                "(name@version) to minimumReleaseAgeExclude in pnpm-workspace.yaml (CLAUDE.md," \
+                "\"Dependencies\")."
+            fi
+            exit 1
+          fi
 
       # Dependabot does not update this pin. To move it, take the version and the
       # x86_64-unknown-linux-gnu archive's .sha256 from
@@ -76,41 +109,19 @@ jobs:
           path: ~/.cache/prek
           key: prek-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
 
+      # With a token, zizmor adds its online audits (impostor commits, known
+      # vulnerable actions). The job's token can only read this public repository.
       - name: Run prek
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: prek run --all-files --show-diff-on-failure --color=always
 
-  # A gate that runs in a workflow an attacker can rewrite is not a gate.
-  workflow-hardening:
-    name: Workflow Hardening
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # No inputs: the runner builds the action's Dockerfile and runs actionlint
-      # with no arguments, which exits 1 on any finding.
-      - name: actionlint
-        uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
-
-      # zizmor with its online audits, which the prek hook skips.
-      - name: zizmor
-        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
-        with:
-          # Findings stay in the job log and the exit code instead of code
-          # scanning.
-          advanced-security: false
-          persona: regular
-          # The action defaults to the newest zizmor. Move this with the action's
-          # pin, to a release at least 7 days old.
-          version: "1.33.1"
-
-  # gitleaks on the commits a pull request or a push adds, with the rules and
-  # allowlist in .gitleaks.toml and the reviewed findings in .gitleaksignore. It
-  # fails on a finding, printed with the secret left out, and when it cannot scan.
-  # security.yml scans the whole history weekly.
+  # gitleaks and TruffleHog on the commits a pull request or a push adds. gitleaks
+  # uses the rules and allowlist in .gitleaks.toml and the reviewed findings in
+  # .gitleaksignore; TruffleHog keeps only verified secrets, which still work
+  # (.github/scripts/trufflehog-verified.sh). Each fails on a finding, printed with
+  # the secret left out, and when it cannot scan. security.yml scans the whole
+  # history with both twice a week.
   secret-scan:
     name: Secret Scan
     runs-on: ubuntu-24.04
@@ -144,8 +155,32 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
         run: .github/scripts/gitleaks-scan.sh
 
+      # The same pin as security.yml's TruffleHog job; see there.
+      - name: Install TruffleHog
+        if: ${{ !cancelled() }}
+        env:
+          TRUFFLEHOG_VERSION: 3.100.1
+          TRUFFLEHOG_SHA256: b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
+        run: |
+          release="https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}"
+          .github/scripts/install-release-binary.sh \
+            "${release}/trufflehog_${TRUFFLEHOG_VERSION}_linux_amd64.tar.gz" \
+            "${TRUFFLEHOG_SHA256}" trufflehog "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      # Runs when gitleaks found something too, so the job shows both results. Each
+      # candidate goes to its provider to be verified. A verified secret's location
+      # stays on the runner (the log is public): run the script in a clone to see it.
+      - name: Scan the new commits for verified secrets
+        if: ${{ !cancelled() }}
+        env:
+          SINCE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
+        run: .github/scripts/trufflehog-verified.sh
+
   # Fails a PR that adds a dependency version with a high or critical advisory.
-  # security.yml audits the whole lockfile on PRs that change it, and weekly.
+  # The audit job checks the whole lockfile.
   dependency-review:
     name: Dependency Review
     if: github.event_name == 'pull_request'
@@ -166,43 +201,103 @@ jobs:
           fail-on-severity: high
           comment-summary-in-pr: on-failure
 
-  # The one check the master ruleset requires. It fails when a needed job failed,
-  # was cancelled or was skipped where it should run, and when the number of
-  # results is not EXPECTED_JOBS: change EXPECTED_JOBS when you change needs.
-  # Renaming this job leaves a required check that never reports.
-  ci:
+  # pnpm audit and osv-scanner over pnpm-lock.yaml on every pull request and push,
+  # whatever it changes: an advisory published since the last change still counts.
+  # Every advisory shows as a warning; a HIGH or CRITICAL one that a newer version
+  # fixes fails the job (.github/scripts/dependency-gate.sh). security.yml posts all
+  # of them to Slack twice a week.
+  audit:
+    name: Dependency Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      # pnpm audit reads the lockfile only, so nothing is installed.
+      - name: Set up pnpm
+        run: corepack enable pnpm
+
+      # The same pin as security.yml; see there.
+      - name: Install osv-scanner
+        env:
+          OSV_SCANNER_VERSION: 2.7.1
+          OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        run: |
+          release="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}"
+          .github/scripts/install-release-binary.sh \
+            "${release}/osv-scanner_linux_amd64" "${OSV_SCANNER_SHA256}" \
+            osv-scanner "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Audit pnpm-lock.yaml
+        env:
+          AUDIT_REPORT_DIR: ${{ runner.temp }}/audit
+        run: .github/scripts/dependency-gate.sh
+
+  # The one check the master ruleset requires: the job is ci-gate, the check is
+  # its name, CI. It needs every other job of this workflow (the ci-needs hook of
+  # .pre-commit-config.yaml fails otherwise) and fails when one failed, was
+  # cancelled or did not run, except Dependency Review on a push, where it never
+  # runs (.github/scripts/ci-result.sh). Renaming it leaves a required check
+  # that never reports.
+  ci-gate:
     name: CI
     if: always()
     needs:
+      - audit
       - dependency-review
       - prek
       - secret-scan
-      - workflow-hardening
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
     steps:
+      - name: Checkout the result script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Check the needed jobs
         env:
-          NEEDS: ${{ toJSON(needs) }}
-          EVENT: ${{ github.event_name }}
-          EXPECTED_JOBS: 4
-        run: |
-          if ! results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS"); then
-            echo "::error title=CI::Could not read the job results."
-            exit 2
-          fi
-          printf '%s\n' "$results"
-          count=$(grep -c . <<<"$results" || true)
-          if [[ $count -ne $EXPECTED_JOBS ]]; then
-            echo "::error title=CI::${count} job results, expected ${EXPECTED_JOBS}."
-            exit 2
-          fi
-          failed=$(grep -v ' success$' <<<"$results" || true)
-          if [[ $EVENT == push ]]; then
-            failed=$(grep -vx 'dependency-review skipped' <<<"$failed" || true)
-          fi
-          if [[ -n $failed ]]; then
-            echo "::error title=CI::Jobs that did not succeed: ${failed//$'\n'/, }"
-            exit 1
-          fi
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          ALLOW_SKIPPED: ${{ github.event_name != 'pull_request' && 'dependency-review' || '' }}
+        run: .github/scripts/ci-result.sh
+
+  # When CI fails on a push to master, Slack hears of it through the channel of
+  # the Security workflow's notices (SECURITY_SLACK_WEBHOOK_URL): every open PR
+  # then merges onto a broken master. No secret, no post (a warning). It needs
+  # ci-gate, so the ci-needs hook leaves it out of ci-gate's needs.
+  notify-gate-failure:
+    name: Notify Slack of a failed CI on master
+    needs: [ci-gate]
+    if: ${{ always() && github.event_name == 'push' && needs.ci-gate.result != 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout the notifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Post to Slack
+        env:
+          SLACK_NOTICE: gate-failure
+          GATE_RESULT: ${{ needs.ci-gate.result }}
+          SECURITY_SLACK_WEBHOOK_URL: ${{ secrets.SECURITY_SLACK_WEBHOOK_URL }}
+        run: node .github/scripts/security-slack.ts

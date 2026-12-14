@@ -1,3 +1,4 @@
+/* oxlint-disable max-lines -- one test file per module, next to it, like the module. */
 // Tests for security-slack.ts. Slack is never called: fetch is a stub that records each
 // request, or sends it to a listener on 127.0.0.1. Run: node --test .github/scripts/*.test.ts
 // A request that never ends fails its test after 5 s instead of hanging the run.
@@ -5,8 +6,9 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -16,17 +18,20 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  buildGateFailurePayload,
   buildVerifiedSecretsPayload,
   buildWeeklyPayload,
   codeSpan,
   compareVersions,
   escapeMrkdwn,
   main,
+  mergeAdvisories,
   parseWebhookUrl,
   postToSlack,
   readAuditReport,
   runContext,
   SLACK_MAX_RETRY_AFTER_MS,
+  type Advisory as AuditAdvisory,
   type AuditReport,
   type Block,
   type Env,
@@ -34,8 +39,10 @@ import {
   type SlackPayload,
   type WeeklyRun,
 } from "./security-slack.ts";
+import { auditGate, blockingAdvisories } from "./audit-gate.ts";
+import { missingNeeds } from "./check-ci-needs.ts";
 
-const FIXTURES = fileURLToPath(new URL("./testdata/security-slack/", import.meta.url));
+const FIXTURES = fileURLToPath(new URL("testdata/security-slack/", import.meta.url));
 const SECRET_PATH = "T0SECRET/B0SECRET/xoxWebhookSecretToken123";
 const WEBHOOK = `https://hooks.slack.com/services/${SECRET_PATH}`;
 const SHA = "3c987ef536da875237895040797b793b375a86ea";
@@ -72,8 +79,8 @@ async function auditDir(files: Record<string, unknown>): Promise<string> {
 }
 
 const CLEAN_REPORTS = {
-  "summary.json": { npm: 1862, osv: 1642 },
-  "npm-audit.json": { vulnerabilities: {} },
+  "summary.json": { pnpm: 1862, osv: 1642 },
+  "pnpm-audit.json": { advisories: {} },
   "osv-scanner.json": { results: [] },
 };
 
@@ -82,10 +89,11 @@ function weeklyRun(overrides: Partial<WeeklyRun> = {}): WeeklyRun {
     context: CONTEXT,
     audit: {
       result: "success",
-      report: { state: "read", npmPackages: 1862, osvPackages: 1642, advisories: [] },
+      report: { state: "read", pnpmPackages: 1862, osvPackages: 1642, advisories: [] },
     },
     gitleaks: { result: "success", findings: 0 },
     trufflehog: { result: "success", verified: 0 },
+    dependabot: { open: 0, oldestDays: null },
     ...overrides,
   };
 }
@@ -115,16 +123,16 @@ interface Recorded {
 /** A fetch stand-in that answers from a list, in order, and records each request. */
 function stubFetch(answers: readonly (Response | Error)[]): { fetch: Fetch; calls: Recorded[] } {
   const calls: Recorded[] = [];
-  const fetch: Fetch = async (url, init) => {
+  const fetch: Fetch = (url, init) => {
     calls.push({ url: url.href, init });
     const answer = answers[calls.length - 1];
     if (answer === undefined) {
-      throw new Error("no more answers");
+      return Promise.reject(new Error("no more answers"));
     }
     if (answer instanceof Error) {
-      throw answer;
+      return Promise.reject(answer);
     }
-    return answer;
+    return Promise.resolve(answer);
   };
   return { fetch, calls };
 }
@@ -136,8 +144,9 @@ async function runMain(env: Env, answers: readonly (Response | Error)[] = []) {
   const code = await main({
     env: { ...RUNNER, ...env },
     fetch: stub.fetch,
-    sleep: async (ms) => {
+    sleep: (ms) => {
       sleeps.push(ms);
+      return Promise.resolve();
     },
     log: (line) => logs.push(line),
   });
@@ -157,7 +166,121 @@ const WEEKLY_ENV: Env = {
   GITLEAKS_FINDINGS: "1",
   TRUFFLEHOG_RESULT: "success",
   TRUFFLEHOG_VERIFIED: "0",
+  DEPENDABOT_OPEN: "3",
+  DEPENDABOT_OLDEST_DAYS: "9",
 };
+
+/** A sleep stand-in that records each wait. */
+function recordSleep(sleeps: number[]): (ms: number) => Promise<void> {
+  return (ms) => {
+    sleeps.push(ms);
+    return Promise.resolve();
+  };
+}
+
+function noSleep(): Promise<void> {
+  return Promise.resolve();
+}
+
+function rateLimited(retryAfter?: string): Response {
+  return new Response("rate_limited", {
+    status: 429,
+    headers: retryAfter === undefined ? {} : { "Retry-After": retryAfter },
+  });
+}
+
+/** A fetch stand-in that never answers, until the request is aborted. */
+const hang: Fetch = (_url, init) =>
+  new Promise((_resolve, reject) => {
+    init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+  });
+
+async function readBody(request: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(Buffer.from(chunk as Uint8Array));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function postLocally(env: Env, port: number) {
+  const logs: string[] = [];
+  const code = await main({
+    env: { ...RUNNER, ...env },
+    // The real fetch, sent to the listener instead of hooks.slack.com.
+    fetch: (url, init) => fetch(`http://127.0.0.1:${port}${url.pathname}`, init),
+    sleep: async () => {},
+    log: (line) => logs.push(line),
+  });
+  return { code, logs };
+}
+
+/** A directory of executable bash stubs, by command name, for the front of PATH. */
+async function stubs(bodies: Readonly<Record<string, string>>): Promise<string> {
+  const dir = await tempDir();
+  for (const [name, body] of Object.entries(bodies)) {
+    await writeFile(join(dir, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  }
+  return dir;
+}
+
+/** pnpm and osv-scanner stubs that print the fixture reports; osv-scanner read `osv`. */
+function scanners(osv: number): Promise<string> {
+  return stubs({
+    pnpm: `cat '${join(FIXTURES, "findings", "pnpm-audit.json")}'\nexit 1`,
+    "osv-scanner":
+      `cat '${join(FIXTURES, "findings", "osv-scanner.json")}'\n` +
+      `echo 'Scanned pnpm-lock.yaml file and found ${osv} packages' >&2\nexit 1`,
+  });
+}
+
+/** The toJSON(needs) of a job that needs these jobs, with these results. */
+function needsJson(results: Readonly<Record<string, string>>): string {
+  return JSON.stringify(
+    Object.fromEntries(Object.entries(results).map(([job, result]) => [job, { result }])),
+  );
+}
+
+function gitIn(cwd: string, ...args: string[]) {
+  return promisify(execFile)(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args],
+    { cwd },
+  );
+}
+
+/** The fixed version mergeAdvisories gives a pnpm audit advisory found at `version`. */
+function pnpmFixedFor(patched: string, version: string): string | null | undefined {
+  const report = {
+    advisories: {
+      "1": {
+        module_name: "pkg",
+        github_advisory_id: "GHSA-1",
+        severity: "high",
+        patched_versions: patched,
+        findings: [{ version }],
+      },
+    },
+  };
+  return mergeAdvisories(report, { results: [] })[0]?.fixed;
+}
+
+function gateAdvisory(severity: AuditAdvisory["severity"], fixed: string | null): AuditAdvisory {
+  return { package: "pkg", version: "1.0.0", range: null, ids: ["GHSA-x"], severity, fixed };
+}
+
+/** A CI workflow with the jobs prek and audit, and a ci-gate job with `gateNeeds`. */
+function ciWorkflow(gateNeeds: string, extra = ""): string {
+  return (
+    "name: CI\non: push\njobs:\n  prek:\n    runs-on: x\n  audit:\n    runs-on: x\n" +
+    `  ci-gate:\n    name: CI\n${gateNeeds}    runs-on: x\n${extra}`
+  );
+}
+
+/** The weekly notice's blocks, as JSON, for this Dependabot queue. */
+function dependabotBlocks(dependabot: WeeklyRun["dependabot"]): string {
+  return JSON.stringify(buildWeeklyPayload(weeklyRun({ dependabot })).blocks);
+}
 
 describe("escapeMrkdwn", () => {
   test("escapes &, < and > so text can neither link nor ping", () => {
@@ -242,16 +365,17 @@ describe("readAuditReport", () => {
   });
 
   for (const summary of [
-    { npm: 1862, osv: 0 },
-    { npm: 0, osv: 1642 },
-    { npm: 1.5, osv: 1642 },
-    { npm: "many" },
+    { pnpm: 1862, osv: 0 },
+    { pnpm: 0, osv: 1642 },
+    { pnpm: 1.5, osv: 1642 },
+    { pnpm: "many" },
+    { npm: 1862, osv: 1642 },
   ]) {
     test(`a summary with no package counts above 0: ${JSON.stringify(summary)}`, async () => {
       const dir = await auditDir({ ...CLEAN_REPORTS, "summary.json": summary });
       assert.deepEqual(await readAuditReport(dir), {
         state: "unreadable",
-        reason: "summary.json has no npm and osv package counts above 0",
+        reason: "summary.json has no pnpm and osv package counts above 0",
       });
     });
   }
@@ -265,7 +389,7 @@ describe("readAuditReport", () => {
   });
 
   test("a report file that is missing", async () => {
-    const dir = await auditDir({ "summary.json": { npm: 1, osv: 1 } });
+    const dir = await auditDir({ "summary.json": { pnpm: 1, osv: 1 } });
     assert.deepEqual(await readAuditReport(dir), {
       state: "unreadable",
       reason: "a report file is missing",
@@ -283,18 +407,47 @@ describe("readAuditReport", () => {
     assert.equal(severe.length, 22);
   });
 
-  test("an npm audit advisory osv-scanner did not report is kept, once", async () => {
-    const via = {
-      name: "lib",
-      url: "https://github.com/advisories/GHSA-aaaa",
+  test("a pnpm audit advisory osv-scanner did not report is kept, once", async () => {
+    const advisory = {
+      module_name: "lib",
+      github_advisory_id: "GHSA-aaaa",
       severity: "moderate",
+      vulnerable_versions: "<1.4.2",
+      findings: [{ version: "1.4.0" }, { version: "1.4.0" }],
     };
     const dir = await auditDir({
       ...CLEAN_REPORTS,
-      "npm-audit.json": {
-        vulnerabilities: {
-          lib: { range: "<1.4.2", via: [via] },
-          parent: { range: "2.0.0", via: ["lib", via] },
+      "pnpm-audit.json": { advisories: { "1": advisory, "2": advisory } },
+    });
+    const report = await readAuditReport(dir);
+    assert.equal(report.state, "read");
+    assert.deepEqual(report.advisories, [
+      {
+        package: "lib",
+        version: "1.4.0",
+        range: "<1.4.2",
+        ids: ["GHSA-aaaa"],
+        severity: "MODERATE",
+        fixed: null,
+      },
+    ]);
+  });
+
+  test("a pnpm audit advisory found at several versions gives its range only", async () => {
+    const dir = await auditDir({
+      ...CLEAN_REPORTS,
+      "pnpm-audit.json": {
+        advisories: {
+          "1": {
+            module_name: "lib",
+            github_advisory_id: "GHSA-bbbb",
+            severity: "bogus",
+            vulnerable_versions: "<2.0.0",
+            findings: [{ version: "1.0.0" }, { version: "1.1.0" }],
+          },
+          "2": { module_name: "lib", severity: "high", findings: [{ version: "1.0.0" }] },
+          "3": { github_advisory_id: "GHSA-cccc", severity: "high" },
+          "4": "not an advisory",
         },
       },
     });
@@ -304,12 +457,20 @@ describe("readAuditReport", () => {
       {
         package: "lib",
         version: null,
-        range: "<1.4.2",
-        ids: ["GHSA-aaaa"],
-        severity: "MODERATE",
+        range: "<2.0.0",
+        ids: ["GHSA-bbbb"],
+        severity: "UNKNOWN",
         fixed: null,
       },
     ]);
+  });
+
+  test("a pnpm audit report that is not an object", async () => {
+    const dir = await auditDir({ ...CLEAN_REPORTS, "pnpm-audit.json": [] });
+    assert.deepEqual(await readAuditReport(dir), {
+      state: "unreadable",
+      reason: "pnpm-audit.json is not a JSON object",
+    });
   });
 
   test("a prerelease fix above a prerelease install is kept", async () => {
@@ -404,9 +565,10 @@ describe("buildWeeklyPayload", () => {
     );
     assert.deepEqual(fields(payload), [
       "*Dependency audit*\n:white_check_mark: No known advisory. " +
-        "npm audit read 1862 packages, osv-scanner 1642.",
+        "pnpm audit read 1862 packages, osv-scanner 1642.",
       "*TruffleHog (verified secrets)*\n:white_check_mark: No verified secret in the history.",
       "*gitleaks (whole history)*\n:white_check_mark: No finding in the history.",
+      "*Dependabot queue*\n:white_check_mark: No open pull request.",
     ]);
     assert.equal(payload.blocks.length, 3, "no package section");
     assert.equal(
@@ -428,7 +590,7 @@ describe("buildWeeklyPayload", () => {
     assert.equal(
       fields(payload)[0],
       "*Dependency audit*\n:rotating_light: *22 HIGH/CRITICAL* of 42 advisories. " +
-        "npm audit read 1862 packages, osv-scanner 1642.",
+        "pnpm audit read 1647 packages, osv-scanner 1647.",
     );
     assert.equal(
       sectionText(payload.blocks[2]),
@@ -449,7 +611,7 @@ describe("buildWeeklyPayload", () => {
   test("advisories, none HIGH/CRITICAL: every package, and untrusted text escaped", () => {
     const report: AuditReport = {
       state: "read",
-      npmPackages: 12,
+      pnpmPackages: 12,
       osvPackages: 12,
       advisories: [
         {
@@ -484,7 +646,7 @@ describe("buildWeeklyPayload", () => {
     };
     const report: AuditReport = {
       state: "read",
-      npmPackages: 1,
+      pnpmPackages: 1,
       osvPackages: 1,
       advisories: [
         { ...advisory, ids: ["GHSA-1"], fixed: "1.0.2" },
@@ -504,7 +666,7 @@ describe("buildWeeklyPayload", () => {
   test("a package name reads as it is spelled in its code span", () => {
     const report: AuditReport = {
       state: "read",
-      npmPackages: 1,
+      pnpmPackages: 1,
       osvPackages: 1,
       advisories: [
         {
@@ -533,7 +695,7 @@ describe("buildWeeklyPayload", () => {
       severity: "CRITICAL" as const,
       fixed: null,
     }));
-    const report: AuditReport = { state: "read", npmPackages: 1, osvPackages: 1, advisories };
+    const report: AuditReport = { state: "read", pnpmPackages: 1, osvPackages: 1, advisories };
     const lines = sectionText(
       buildWeeklyPayload(weeklyRun({ audit: { result: "failure", report } })).blocks[2],
     ).split("\n");
@@ -667,7 +829,7 @@ describe("buildWeeklyPayload", () => {
   test("gitleaks findings next to advisories: both in the headline", () => {
     const report: AuditReport = {
       state: "read",
-      npmPackages: 1,
+      pnpmPackages: 1,
       osvPackages: 1,
       advisories: [
         { package: "p", version: "1.0.0", range: null, ids: ["G"], severity: "LOW", fixed: null },
@@ -767,11 +929,9 @@ describe("parseWebhookUrl", () => {
   });
 });
 
-describe("postToSlack", { timeout: 5_000 }, () => {
+describe("postToSlack", { timeout: 5000 }, () => {
   const webhook = new URL(WEBHOOK);
   const payload = buildWeeklyPayload(weeklyRun());
-  const noSleep = async () => {};
-
   test("posts the payload as JSON, with no redirects and a timeout", async () => {
     const stub = stubFetch([new Response("ok")]);
     await postToSlack(webhook, payload, { fetch: stub.fetch, sleep: noSleep });
@@ -807,7 +967,7 @@ describe("postToSlack", { timeout: 5_000 }, () => {
     await assert.rejects(
       postToSlack(webhook, payload, {
         fetch: stub.fetch,
-        sleep: async (ms) => void sleeps.push(ms),
+        sleep: recordSleep(sleeps),
       }),
       { message: "Slack answered 503, after 3 attempts." },
     );
@@ -821,18 +981,12 @@ describe("postToSlack", { timeout: 5_000 }, () => {
     assert.equal(stub.calls.length, 2);
   });
 
-  const rateLimited = (retryAfter?: string) =>
-    new Response("rate_limited", {
-      status: 429,
-      headers: retryAfter === undefined ? {} : { "Retry-After": retryAfter },
-    });
-
   for (const [retryAfter, expected] of [
-    ["5", [5_000, 4_000]],
-    ["120", [SLACK_MAX_RETRY_AFTER_MS, 4_000]],
-    ["0", [0, 4_000]],
-    ["Wed, 21 Oct 2026 07:28:00 GMT", [2_000, 4_000]],
-    ["-3", [2_000, 4_000]],
+    ["5", [5000, 4000]],
+    ["120", [SLACK_MAX_RETRY_AFTER_MS, 4000]],
+    ["0", [0, 4000]],
+    ["Wed, 21 Oct 2026 07:28:00 GMT", [2000, 4000]],
+    ["-3", [2000, 4000]],
   ] as const) {
     test(`a 429 with Retry-After ${retryAfter} waits ${expected[0]} ms`, async () => {
       const sleeps: number[] = [];
@@ -840,7 +994,7 @@ describe("postToSlack", { timeout: 5_000 }, () => {
       await assert.rejects(
         postToSlack(webhook, payload, {
           fetch: stub.fetch,
-          sleep: async (ms) => void sleeps.push(ms),
+          sleep: recordSleep(sleeps),
         }),
         { message: "Slack answered 429 (rate_limited), after 3 attempts." },
       );
@@ -849,10 +1003,6 @@ describe("postToSlack", { timeout: 5_000 }, () => {
   }
 
   test("a timeout: Slack does not answer in time", async () => {
-    const hang: Fetch = (_url, init) =>
-      new Promise((_resolve, reject) => {
-        init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
-      });
     await assert.rejects(
       postToSlack(webhook, payload, { fetch: hang, sleep: noSleep, timeoutMs: 20 }),
       {
@@ -872,7 +1022,91 @@ describe("postToSlack", { timeout: 5_000 }, () => {
   });
 });
 
-describe("main", { timeout: 5_000 }, () => {
+describe("buildWeeklyPayload: the Dependabot queue", () => {
+  test("an empty queue, a queue and its oldest age, a stale queue", () => {
+    assert.match(dependabotBlocks({ open: 0, oldestDays: null }), /No open pull request\./);
+    assert.match(
+      dependabotBlocks({ open: 1, oldestDays: 2 }),
+      /:inbox_tray: 1 open pull request, the oldest 2 days old\./,
+    );
+    assert.match(
+      dependabotBlocks({ open: 4, oldestDays: 8 }),
+      /:warning: 4 open pull requests, the oldest 8 days old\./,
+    );
+  });
+
+  test("not counted", () => {
+    assert.match(
+      dependabotBlocks({ open: null, oldestDays: null }),
+      /Not counted: the run says why\./,
+    );
+  });
+});
+
+describe("buildGateFailurePayload", () => {
+  test("names the branch, the repository and the run", () => {
+    const payload = buildGateFailurePayload(CONTEXT, "failure");
+    assert.equal(payload.text, ":x: CI failed on master in permitio/docs.");
+    assert.match(JSON.stringify(payload.blocks), /View the run/);
+  });
+
+  test("a cancelled gate says so, and a branch name is escaped", () => {
+    const context = runContext({ ...RUNNER, GITHUB_REF_NAME: "<!here>" });
+    const payload = buildGateFailurePayload(context, "cancelled");
+    assert.equal(payload.text, ":x: CI ended cancelled on &lt;!here&gt; in permitio/docs.");
+  });
+});
+
+describe("main", { timeout: 5000 }, () => {
+  test("gate-failure: posts to SECURITY_SLACK_WEBHOOK_URL", async () => {
+    const { code, logs, calls } = await runMain(
+      { SLACK_NOTICE: "gate-failure", GATE_RESULT: "failure", SECURITY_SLACK_WEBHOOK_URL: WEBHOOK },
+      [new Response("ok")],
+    );
+    assert.equal(code, 0);
+    assert.deepEqual(logs, ["Posted the gate-failure notice to Slack."]);
+    assert.equal(calls.length, 1);
+    assert.equal(String(calls[0]?.url), WEBHOOK);
+    const body = JSON.parse(String(calls[0]?.init.body)) as SlackPayload;
+    assert.equal(body.text, ":x: CI failed on master in permitio/docs.");
+  });
+
+  test("gate-failure with no webhook: a warning, and nothing sent", async () => {
+    const { code, logs, calls } = await runMain({
+      SLACK_NOTICE: "gate-failure",
+      GATE_RESULT: "failure",
+      SECURITY_SLACK_WEBHOOK_URL: "",
+    });
+    assert.equal(code, 0);
+    assert.equal(calls.length, 0);
+    assert.match(
+      logs[0] ?? "",
+      /^::warning title=Slack not configured::SECURITY_SLACK_WEBHOOK_URL is not set on this repository, so the failed CI run on master was not posted\./,
+    );
+  });
+
+  test("gate-failure with a result that is not a job result: an input error", async () => {
+    const { code, logs } = await runMain({
+      SLACK_NOTICE: "gate-failure",
+      GATE_RESULT: "red",
+      SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
+    });
+    assert.equal(code, 2);
+    assert.match(logs[0] ?? "", /GATE_RESULT is "red"/);
+  });
+
+  test("an unknown notice: an input error that lists the notices", async () => {
+    const { code, logs } = await runMain({
+      SLACK_NOTICE: "daily",
+      SECURITY_SLACK_WEBHOOK_URL: WEBHOOK,
+    });
+    assert.equal(code, 2);
+    assert.match(
+      logs[0] ?? "",
+      /SLACK_NOTICE is not one of weekly, verified-secrets, gate-failure/,
+    );
+  });
+
   test("weekly: builds the notice and posts it", async () => {
     const { code, logs, calls } = await runMain(WEEKLY_ENV, [new Response("ok")]);
     assert.equal(code, 0);
@@ -1055,19 +1289,11 @@ describe("main", { timeout: 5_000 }, () => {
   });
 });
 
-describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
+describe("posting to a listener on 127.0.0.1", { timeout: 5000 }, () => {
   interface Received {
     readonly path: string;
     readonly contentType: string | undefined;
     readonly body: unknown;
-  }
-
-  async function readBody(request: IncomingMessage): Promise<string> {
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) {
-      chunks.push(Buffer.from(chunk as Uint8Array));
-    }
-    return Buffer.concat(chunks).toString("utf8");
   }
 
   /**
@@ -1096,18 +1322,6 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
     return { port, received, close: () => server.close() };
   }
 
-  async function postLocally(env: Env, port: number) {
-    const logs: string[] = [];
-    const code = await main({
-      env: { ...RUNNER, ...env },
-      // The real fetch, sent to the listener instead of hooks.slack.com.
-      fetch: (url, init) => fetch(`http://127.0.0.1:${port}${url.pathname}`, init),
-      sleep: async () => {},
-      log: (line) => logs.push(line),
-    });
-    return { code, logs };
-  }
-
   test("the weekly notice arrives as the JSON payload", async () => {
     const listener = await listen();
     try {
@@ -1124,7 +1338,10 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
         audit: { result: "failure", report },
         gitleaks: { result: "success", findings: 1 },
         trufflehog: { result: "success", verified: 0 },
+        dependabot: { open: 3, oldestDays: 9 },
       });
+      // A JSON round trip, not a clone: it drops the undefined fields, as the posted JSON does.
+      // oxlint-disable-next-line unicorn/prefer-structured-clone
       assert.deepEqual(request?.body, JSON.parse(JSON.stringify(expected)));
     } finally {
       listener.close();
@@ -1176,15 +1393,6 @@ describe("posting to a listener on 127.0.0.1", { timeout: 5_000 }, () => {
 describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
   const SCRIPTS = fileURLToPath(new URL("./", import.meta.url));
 
-  /** A directory of executable bash stubs, by command name, for the front of PATH. */
-  async function stubs(bodies: Readonly<Record<string, string>>): Promise<string> {
-    const dir = await tempDir();
-    for (const [name, body] of Object.entries(bodies)) {
-      await writeFile(join(dir, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
-    }
-    return dir;
-  }
-
   /**
    * Runs a script of .github/scripts with bash in a new directory holding `files`; its exit
    * code, stdout and step outputs.
@@ -1216,18 +1424,43 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
     return { code, stdout, outputs: await readFile(output, "utf8"), work };
   }
 
-  describe("dependency-audit.sh", () => {
-    const LOCKFILE = { "package-lock.json": "{}" };
-
-    /** npm and osv-scanner stubs that print the fixture reports; osv-scanner read `osv`. */
-    function scanners(osv: number): Promise<string> {
-      return stubs({
-        npm: `cat '${join(FIXTURES, "findings", "npm-audit.json")}'\nexit 1`,
-        "osv-scanner":
-          `cat '${join(FIXTURES, "findings", "osv-scanner.json")}'\n` +
-          `echo 'Scanned package-lock.json file and found ${osv} packages' >&2\nexit 1`,
-      });
+  /** Runs gitleaks-history.sh in a repository with `commits` commits, and a gitleaks stub with 2 findings. */
+  async function history(commits: number, config = true) {
+    const repo = await tempDir();
+    await gitIn(repo, "init", "-q");
+    if (config) {
+      await writeFile(join(repo, ".gitleaks.toml"), "");
     }
+    for (let n = 0; n < commits; n += 1) {
+      await gitIn(repo, "commit", "-q", "--allow-empty", "-m", `c${n}`);
+    }
+    const sarif = JSON.stringify({ runs: [{ results: [{}, {}] }] });
+    const gitleaks = await stubs({
+      gitleaks:
+        "while [[ $# -gt 0 ]]; do [[ $1 == --report-path ]] && out=$2; shift; done\n" +
+        `echo '${sarif}' > "$out"`,
+    });
+    const output = join(await tempDir(), "github-output");
+    await writeFile(output, "");
+    let code = 0;
+    try {
+      await promisify(execFile)("bash", [join(SCRIPTS, "gitleaks-history.sh")], {
+        cwd: repo,
+        env: {
+          PATH: `${gitleaks}:${process.env["PATH"] ?? ""}`,
+          GITHUB_OUTPUT: output,
+          RUNNER_TEMP: await tempDir(),
+        },
+      });
+    } catch (error) {
+      const failed = error as { code?: unknown };
+      code = typeof failed.code === "number" ? failed.code : -1;
+    }
+    return { code, outputs: await readFile(output, "utf8") };
+  }
+
+  describe("dependency-audit.sh", () => {
+    const LOCKFILE = { "pnpm-lock.yaml": "" };
 
     test("the reports it keeps are the ones readAuditReport reads", async () => {
       const reports = join(await tempDir(), "audit");
@@ -1241,7 +1474,7 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       assert.equal(run.outputs, "reports=true\n");
       const report = await readAuditReport(reports);
       assert.equal(report.state, "read");
-      assert.equal(report.npmPackages, 1863);
+      assert.equal(report.pnpmPackages, 1647);
       assert.equal(report.osvPackages, 1642);
       assert.equal(report.advisories.length, 42);
     });
@@ -1257,6 +1490,64 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       assert.equal(run.code, 2);
       assert.equal(run.outputs, "");
       assert.deepEqual(await readAuditReport(reports), { state: "missing" });
+    });
+
+    test("pnpm audit that returned an error: exit 2, with its message", async () => {
+      const error = {
+        error: { code: "ERR_PNPM_AUDIT_BAD_RESPONSE", message: "The audit endpoint failed" },
+      };
+      const stubDir = await stubs({
+        pnpm: `printf '%s\\n' '${JSON.stringify(error)}'\nexit 1`,
+        "osv-scanner": "exit 99",
+      });
+      const reports = join(await tempDir(), "audit");
+      const run = await runScript(
+        "dependency-audit.sh",
+        stubDir,
+        { AUDIT_REPORT_DIR: reports },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 2);
+      assert.match(run.stdout, /pnpm audit returned no report: The audit endpoint failed/);
+      assert.equal(run.outputs, "");
+      assert.deepEqual(await readAuditReport(reports), { state: "missing" });
+    });
+
+    test("pnpm audit findings alone fail the audit, one annotation each", async () => {
+      const stubDir = await stubs({
+        pnpm: `cat '${join(FIXTURES, "findings", "pnpm-audit.json")}'\nexit 1`,
+        "osv-scanner":
+          `printf '%s\\n' '{"results": []}'\n` +
+          "echo 'Scanned pnpm-lock.yaml file and found 1647 packages' >&2",
+      });
+      const run = await runScript("dependency-audit.sh", stubDir, {}, LOCKFILE);
+      assert.equal(run.code, 1);
+      assert.match(run.stdout, /^pnpm audit: 42 advisory\(ies\) in 1647 package\(s\) read\.$/m);
+      assert.equal(run.stdout.match(/^::error title=pnpm audit /gm)?.length, 42);
+      const joi = run.stdout.split("\n").find((line) => line.includes("::joi "));
+      assert.match(
+        joi ?? "",
+        /^::error title=pnpm audit high::joi 17\.13\.8: GHSA-4528-x5fx-h6hg /,
+      );
+      assert.match(joi ?? "", /\. Fixed in >=17\.13\.9\.$/);
+    });
+
+    test("pnpm audit that read no package: exit 2", async () => {
+      const report = { advisories: {}, metadata: { totalDependencies: 0 } };
+      const stubDir = await stubs({
+        pnpm: `printf '%s\\n' '${JSON.stringify(report)}'`,
+        "osv-scanner": "exit 99",
+      });
+      const run = await runScript("dependency-audit.sh", stubDir, {}, LOCKFILE);
+      assert.equal(run.code, 2);
+      assert.match(run.stdout, /pnpm audit read no package from pnpm-lock\.yaml/);
+    });
+
+    test("no pnpm-lock.yaml: exit 2 before any scanner runs", async () => {
+      const stubDir = await stubs({ pnpm: "exit 99", "osv-scanner": "exit 99" });
+      const run = await runScript("dependency-audit.sh", stubDir);
+      assert.equal(run.code, 2);
+      assert.match(run.stdout, /pnpm-lock\.yaml is missing from the repository root/);
     });
   });
 
@@ -1315,5 +1606,531 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       assert.equal(run.code, 2);
       assert.equal(run.outputs, "");
     });
+
+    type Commits = Readonly<{ first: string; last: string }>;
+
+    /**
+     * Runs the script in a repository of three commits, with a trufflehog stub that writes
+     * its arguments to `args` ("" when it never ran). `env` gets the first and last commit ids.
+     */
+    async function inRepo(env: (ids: Commits) => Env) {
+      const repo = await tempDir();
+      await gitIn(repo, "init", "-q");
+      const commits: string[] = [];
+      for (const n of [1, 2, 3]) {
+        await gitIn(repo, "commit", "-q", "--allow-empty", "-m", `c${n}`);
+        const head = await gitIn(repo, "rev-parse", "HEAD");
+        commits.push(head.stdout.trim());
+      }
+      const argsFile = join(await tempDir(), "args");
+      const stub = await stubs({
+        trufflehog: `printf '%s\\n' "$@" > '${argsFile}'\nprintf '%s\\n' '${FINISHED}' >&2`,
+      });
+      const ids = { first: commits[0] ?? "", last: commits[2] ?? "" };
+      let code = 0;
+      let stdout = "";
+      try {
+        ({ stdout } = await promisify(execFile)("bash", [join(SCRIPTS, "trufflehog-verified.sh")], {
+          cwd: repo,
+          env: {
+            PATH: `${stub}:${process.env["PATH"] ?? ""}`,
+            LOCATIONS_FILE: join(await tempDir(), "locations.txt"),
+            ...env(ids),
+          },
+        }));
+      } catch (error) {
+        const failed = error as { code?: unknown; stdout?: unknown };
+        code = typeof failed.code === "number" ? failed.code : -1;
+        stdout = String(failed.stdout ?? "");
+      }
+      const args = await readFile(argsFile, "utf8").catch(() => "");
+      return { code, stdout, args, ids };
+    }
+
+    test("a pull request's range: only the commits after SINCE_COMMIT up to HEAD_COMMIT", async () => {
+      const run = await inRepo(({ first, last }) => ({ SINCE_COMMIT: first, HEAD_COMMIT: last }));
+      const { first, last } = run.ids;
+      assert.equal(run.code, 0);
+      assert.match(run.stdout, /^Scanning 2 commit\(s\): /m);
+      assert.match(run.args, new RegExp(`^--since-commit=${first}$`, "m"));
+      assert.match(run.args, new RegExp(`^--branch=${last}$`, "m"));
+    });
+
+    test("SINCE_COMMIT all zeros: every commit HEAD_COMMIT reaches", async () => {
+      const run = await inRepo(({ last }) => ({ SINCE_COMMIT: "0".repeat(40), HEAD_COMMIT: last }));
+      assert.equal(run.code, 0);
+      assert.match(run.stdout, /^Scanning 3 commit\(s\): /m);
+      assert.doesNotMatch(run.args, /--since-commit/);
+      assert.match(run.args, /^--branch=/m);
+    });
+
+    test("no HEAD_COMMIT: the whole history, with no range flags", async () => {
+      const run = await inRepo(() => ({}));
+      assert.equal(run.code, 0);
+      assert.match(run.args, /^git$/m);
+      assert.doesNotMatch(run.args, /--since-commit|--branch/);
+    });
+
+    for (const [name, env, message] of [
+      [
+        "a range that holds no commit",
+        ({ last }: Commits) => ({ SINCE_COMMIT: last, HEAD_COMMIT: last }),
+        /holds no commit/,
+      ],
+      [
+        "a commit the clone does not have",
+        ({ last }: Commits) => ({
+          SINCE_COMMIT: "f".repeat(40),
+          HEAD_COMMIT: last,
+        }),
+        /git cannot read the range/,
+      ],
+      [
+        "a SINCE_COMMIT that is not a commit id",
+        ({ last }: Commits) => ({ SINCE_COMMIT: "HEAD~1", HEAD_COMMIT: last }),
+        /SINCE_COMMIT is 'HEAD~1', not a commit id/,
+      ],
+      [
+        "SINCE_COMMIT without HEAD_COMMIT",
+        ({ first }: Commits) => ({ SINCE_COMMIT: first }),
+        /without HEAD_COMMIT/,
+      ],
+    ] as const) {
+      test(`${name}: exit 2, and TruffleHog never runs`, async () => {
+        const run = await inRepo(env);
+        assert.equal(run.code, 2);
+        assert.match(run.stdout, message);
+        assert.equal(run.args, "");
+      });
+    }
   });
+
+  describe("dependency-gate.sh", () => {
+    const LOCKFILE = { "pnpm-lock.yaml": "" };
+
+    test("findings: each one a warning, and the fixable HIGH ones fail the job", async () => {
+      const reports = await tempDir();
+      const run = await runScript(
+        "dependency-gate.sh",
+        await scanners(1642),
+        { AUDIT_REPORT_DIR: reports },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 1);
+      assert.match(run.stdout, /^::warning title=pnpm audit /m);
+      assert.match(run.stdout, /^::warning title=osv-scanner::/m);
+      assert.doesNotMatch(run.stdout, /^::error title=(pnpm audit|osv-scanner)/m);
+      assert.match(run.stdout, /^::error title=Dependency audit::\S+ .*\((HIGH|CRITICAL)\)/m);
+      assert.match(run.stdout, /fixable HIGH or CRITICAL advisory\(ies\) block the merge/);
+      assert.match(run.stdout, /^To fix: pnpm audit --fix=update\./m);
+    });
+
+    test("no finding: it passes without running the gate", async () => {
+      const clean = await stubs({
+        pnpm: `echo '{"advisories":{},"metadata":{"totalDependencies":12}}'`,
+        "osv-scanner":
+          `echo '{"results":[]}'\n` +
+          `echo 'Scanned pnpm-lock.yaml file and found 12 packages' >&2`,
+      });
+      const run = await runScript(
+        "dependency-gate.sh",
+        clean,
+        { AUDIT_REPORT_DIR: await tempDir() },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 0);
+      assert.doesNotMatch(run.stdout, /block the merge|To fix:/);
+    });
+
+    test("an audit that did not complete stays a failure, exit 2", async () => {
+      const run = await runScript(
+        "dependency-gate.sh",
+        await scanners(0),
+        { AUDIT_REPORT_DIR: await tempDir() },
+        LOCKFILE,
+      );
+      assert.equal(run.code, 2);
+    });
+
+    test("no AUDIT_REPORT_DIR: it stops before scanning", async () => {
+      const run = await runScript("dependency-gate.sh", await scanners(1642), {}, LOCKFILE);
+      assert.notEqual(run.code, 0);
+      assert.doesNotMatch(run.stdout, /pnpm audit:/);
+    });
+  });
+
+  describe("dependency-audit.sh annotations", () => {
+    test("scanner text cannot end the annotation or start another command", async () => {
+      const report = {
+        advisories: {
+          "1": {
+            module_name: "evil",
+            severity: "high",
+            github_advisory_id: "GHSA-1",
+            title: "50% off\n::error::forged",
+            patched_versions: ">=2.0.0",
+            findings: [{ version: "1.0.0" }],
+          },
+        },
+        metadata: { totalDependencies: 3 },
+      };
+      const scanner = await stubs({
+        pnpm: `echo '${JSON.stringify(report)}'\nexit 1`,
+        "osv-scanner": `echo '{"results":[]}'\necho 'found 3 packages' >&2`,
+      });
+      const run = await runScript("dependency-audit.sh", scanner, {}, { "pnpm-lock.yaml": "" });
+      assert.equal(run.code, 1);
+      assert.match(run.stdout, /50%25 off%0A::error::forged/);
+      assert.doesNotMatch(run.stdout, /^::error::forged/m);
+    });
+
+    test("AUDIT_ANNOTATION must be error or warning", async () => {
+      const run = await runScript(
+        "dependency-audit.sh",
+        await scanners(1642),
+        { AUDIT_ANNOTATION: "notice" },
+        { "pnpm-lock.yaml": "" },
+      );
+      assert.equal(run.code, 2);
+    });
+  });
+
+  describe("dependabot-queue.sh", () => {
+    const ENV = { GITHUB_REPOSITORY: "permitio/docs" };
+
+    test("counts the open pull requests and the oldest one's age in days", async () => {
+      const day = 86_400_000;
+      const prs = [
+        { createdAt: new Date(Date.now() - 9.5 * day).toISOString().replace(/\.\d+Z$/, "Z") },
+        { createdAt: new Date(Date.now() - 2 * day).toISOString().replace(/\.\d+Z$/, "Z") },
+      ];
+      const gh = await stubs({ gh: `echo '${JSON.stringify(prs)}'` });
+      const run = await runScript("dependabot-queue.sh", gh, ENV);
+      assert.equal(run.code, 0);
+      assert.equal(run.outputs, "open=2\noldest_days=9\n");
+    });
+
+    test("none open: 0, and no age", async () => {
+      const run = await runScript("dependabot-queue.sh", await stubs({ gh: "echo '[]'" }), ENV);
+      assert.equal(run.code, 0);
+      assert.equal(run.outputs, "open=0\noldest_days=\n");
+    });
+
+    test("the API call fails: a warning, exit 1, no counts", async () => {
+      const run = await runScript("dependabot-queue.sh", await stubs({ gh: "exit 1" }), ENV);
+      assert.equal(run.code, 1);
+      assert.match(run.stdout, /^::warning title=Dependabot queue not counted::/m);
+      assert.equal(run.outputs, "");
+    });
+  });
+
+  describe("ci-result.sh", () => {
+    test("every job succeeded: it passes", async () => {
+      const run = await runScript("ci-result.sh", "", {
+        NEEDS_JSON: needsJson({ prek: "success", audit: "success" }),
+      });
+      assert.equal(run.code, 0);
+      assert.match(run.stdout, /Every job succeeded/);
+    });
+
+    for (const result of ["failure", "cancelled", "skipped"]) {
+      test(`a ${result} job fails it, and is named`, async () => {
+        const run = await runScript("ci-result.sh", "", {
+          NEEDS_JSON: needsJson({ prek: "success", audit: result }),
+        });
+        assert.equal(run.code, 1);
+        assert.ok(run.stdout.includes(`Jobs that did not succeed: audit (${result})`));
+      });
+    }
+
+    test("a job in ALLOW_SKIPPED may be skipped; failing still fails", async () => {
+      const skipped = await runScript("ci-result.sh", "", {
+        NEEDS_JSON: needsJson({ prek: "success", "dependency-review": "skipped" }),
+        ALLOW_SKIPPED: "dependency-review",
+      });
+      assert.equal(skipped.code, 0);
+      const failed = await runScript("ci-result.sh", "", {
+        NEEDS_JSON: needsJson({ prek: "success", "dependency-review": "failure" }),
+        ALLOW_SKIPPED: "dependency-review",
+      });
+      assert.equal(failed.code, 1);
+    });
+
+    test("ALLOW_SKIPPED matches whole job names only", async () => {
+      const run = await runScript("ci-result.sh", "", {
+        NEEDS_JSON: needsJson({ review: "skipped" }),
+        ALLOW_SKIPPED: "dependency-review",
+      });
+      assert.equal(run.code, 1);
+    });
+
+    test("no job, or results that are not JSON: exit 2", async () => {
+      const none = await runScript("ci-result.sh", "", { NEEDS_JSON: "{}" });
+      assert.equal(none.code, 2);
+      const unreadable = await runScript("ci-result.sh", "", { NEEDS_JSON: "not json" });
+      assert.equal(unreadable.code, 2);
+    });
+  });
+
+  describe("gitleaks-history.sh", () => {
+    test("counts the findings into the step output, and passes", async () => {
+      const run = await history(2);
+      assert.equal(run.code, 0);
+      assert.equal(run.outputs, "findings=2\n");
+    });
+
+    test("a clone without the history: exit 2, no count", async () => {
+      const run = await history(1);
+      assert.equal(run.code, 2);
+      assert.equal(run.outputs, "");
+    });
+
+    test("no .gitleaks.toml: exit 2", async () => {
+      const run = await history(2, false);
+      assert.equal(run.code, 2);
+    });
+  });
+});
+
+describe("mergeAdvisories: pnpm audit's fixed version", () => {
+  test("the >= bound of patched_versions", () => {
+    assert.equal(pnpmFixedFor(">=1.2.3", "1.0.0"), "1.2.3");
+  });
+
+  test("the lowest bound above the installed version, of several", () => {
+    assert.equal(pnpmFixedFor(">=1.2.3 <2.0.0 || >=2.1.0", "2.0.5"), "2.1.0");
+    assert.equal(pnpmFixedFor(">=2.1.0 || >=1.2.3 <2.0.0", "1.0.0"), "1.2.3");
+  });
+
+  test("no fix yet, or none above the installed version: null", () => {
+    assert.equal(pnpmFixedFor("<0.0.0", "1.0.0"), null);
+    assert.equal(pnpmFixedFor(">=1.0.0", "1.0.0"), null);
+  });
+});
+
+describe("audit-gate.ts", () => {
+  test("only HIGH and CRITICAL advisories with a fixed version block", () => {
+    const all = [
+      gateAdvisory("CRITICAL", "2.0.0"),
+      gateAdvisory("HIGH", "1.0.1"),
+      gateAdvisory("HIGH", null),
+      gateAdvisory("MODERATE", "1.0.1"),
+      gateAdvisory("LOW", "1.0.1"),
+      gateAdvisory("UNKNOWN", "1.0.1"),
+    ];
+    assert.deepEqual(blockingAdvisories(all), all.slice(0, 2));
+  });
+
+  test("the fixture's fixable HIGH and CRITICAL advisories fail it, one error each", async () => {
+    const logs: string[] = [];
+    const code = await auditGate(join(FIXTURES, "findings"), (line) => {
+      logs.push(line);
+    });
+    assert.equal(code, 1);
+    const report = await readAuditReport(join(FIXTURES, "findings"));
+    assert.equal(report.state, "read");
+    const expected = report.state === "read" ? blockingAdvisories(report.advisories).length : -1;
+    assert.ok(expected > 0);
+    const errors = logs.filter((line) => line.startsWith("::error title=Dependency audit::"));
+    assert.equal(errors.length, expected);
+  });
+
+  test("an advisory's text is encoded, so it cannot end the annotation", async () => {
+    const dir = await tempDir();
+    const pnpmReport = {
+      advisories: {
+        "1": {
+          module_name: "50%-off\n::error::forged",
+          severity: "high",
+          github_advisory_id: "GHSA-1",
+          vulnerable_versions: "<2.0.0",
+          patched_versions: ">=2.0.0",
+          findings: [{ version: "1.0.0" }],
+        },
+      },
+      metadata: { totalDependencies: 3 },
+    };
+    await writeFile(join(dir, "pnpm-audit.json"), JSON.stringify(pnpmReport));
+    await writeFile(join(dir, "osv-scanner.json"), JSON.stringify({ results: [] }));
+    await writeFile(join(dir, "summary.json"), JSON.stringify({ pnpm: 3, osv: 3 }));
+    const logs: string[] = [];
+    const code = await auditGate(dir, (line) => {
+      logs.push(line);
+    });
+    assert.equal(code, 1);
+    assert.match(logs[0] ?? "", /^::error title=Dependency audit::50%25-off%0A::error::forged /);
+  });
+
+  test("reports it cannot read: exit 2", async () => {
+    const logs: string[] = [];
+    const code = await auditGate(await tempDir(), (line) => {
+      logs.push(line);
+    });
+    assert.equal(code, 2);
+    assert.match(logs[0] ?? "", /^::error title=Dependency audit::Could not read the audit/);
+  });
+});
+
+describe("check-ci-needs.ts", () => {
+  test("a block list or an inline list that names every job: nothing missing", () => {
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs:\n      - prek\n      - audit\n")), []);
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs: [prek, audit]\n")), []);
+  });
+
+  test("a job left out of needs is reported", () => {
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs: [prek]\n")), ["audit"]);
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs: prek\n")), ["audit"]);
+  });
+
+  test("a job that runs after the gate is not one it must need", () => {
+    const notify = "  notify:\n    needs: [ci-gate]\n    runs-on: x\n";
+    assert.deepEqual(missingNeeds(ciWorkflow("    needs: [prek, audit]\n", notify)), []);
+  });
+
+  test("a workflow without the gate job is an error", () => {
+    assert.throws(() => missingNeeds("jobs:\n  prek:\n    runs-on: x\n"), /no ci-gate job/);
+  });
+
+  test("ci.yml itself: the gate needs every job", async () => {
+    const ci = fileURLToPath(new URL("../workflows/ci.yml", import.meta.url));
+    assert.deepEqual(missingNeeds(await readFile(ci, "utf8")), []);
+  });
+});
+
+/** Runs a shell script with arguments; its exit code and stdout. */
+async function runWithArgs(
+  script: string,
+  args: readonly string[],
+  env: Env = {},
+): Promise<{ code: number; stdout: string }> {
+  try {
+    const { stdout } = await promisify(execFile)("bash", [script, ...args], {
+      env: { PATH: process.env["PATH"] ?? "", ...env },
+    });
+    return { code: 0, stdout };
+  } catch (error) {
+    const failed = error as { code?: unknown; stdout?: unknown };
+    return {
+      code: typeof failed.code === "number" ? failed.code : -1,
+      stdout: String(failed.stdout ?? ""),
+    };
+  }
+}
+
+async function sha256(path: string): Promise<string> {
+  return createHash("sha256")
+    .update(await readFile(path))
+    .digest("hex");
+}
+
+describe("install-release-binary.sh", { timeout: 20_000 }, () => {
+  const INSTALL = fileURLToPath(new URL("install-release-binary.sh", import.meta.url));
+  const BINARY = "#!/bin/sh\necho tool 1.0\n";
+
+  /** A release asset: the binary alone, or inside tool-1.0/ in a .tar.gz or .tar.xz. */
+  async function asset(kind: "raw" | "tar.gz" | "tar.xz"): Promise<string> {
+    const dir = await tempDir();
+    if (kind === "raw") {
+      await writeFile(join(dir, "tool"), BINARY);
+      return join(dir, "tool");
+    }
+    await mkdir(join(dir, "tool-1.0"));
+    await writeFile(join(dir, "tool-1.0", "tool"), BINARY);
+    const archive = join(dir, `tool.${kind}`);
+    const flag = kind === "tar.gz" ? "-czf" : "-cJf";
+    await promisify(execFile)("tar", [flag, archive, "-C", dir, "tool-1.0"]);
+    return archive;
+  }
+
+  for (const kind of ["raw", "tar.gz", "tar.xz"] as const) {
+    test(`a ${kind} asset with the pinned SHA-256: installs the binary, executable`, async () => {
+      const path = await asset(kind);
+      const binDir = join(await tempDir(), "bin");
+      const inside = kind === "raw" ? "tool" : "tool-1.0/tool";
+      const run = await runWithArgs(INSTALL, [
+        `file://${path}`,
+        await sha256(path),
+        inside,
+        binDir,
+      ]);
+      assert.equal(run.code, 0);
+      assert.equal(await readFile(join(binDir, "tool"), "utf8"), BINARY);
+      const installed = await stat(join(binDir, "tool"));
+      assert.equal(installed.mode & 0o777, 0o755);
+    });
+  }
+
+  test("a SHA-256 that does not match: exit 1, and no binary", async () => {
+    const path = await asset("tar.xz");
+    const binDir = join(await tempDir(), "bin");
+    const run = await runWithArgs(INSTALL, [
+      `file://${path}`,
+      "a".repeat(64),
+      "tool-1.0/tool",
+      binDir,
+    ]);
+    assert.equal(run.code, 1);
+    assert.match(run.stdout, /^::error title=Checksum mismatch::/m);
+    const installed = await readdir(binDir).catch(() => []);
+    assert.deepEqual(installed, []);
+  });
+
+  test("an archive without the binary: exit 1", async () => {
+    const path = await asset("tar.gz");
+    const run = await runWithArgs(INSTALL, [
+      `file://${path}`,
+      await sha256(path),
+      "tool-1.0/other",
+      join(await tempDir(), "bin"),
+    ]);
+    assert.equal(run.code, 1);
+    assert.match(run.stdout, /holds no tool-1\.0\/other/);
+  });
+
+  test("a download that fails: exit 1", async () => {
+    const missing = join(await tempDir(), "missing.tar.gz");
+    const run = await runWithArgs(INSTALL, [
+      `file://${missing}`,
+      "a".repeat(64),
+      "x",
+      await tempDir(),
+    ]);
+    assert.equal(run.code, 1);
+    assert.match(run.stdout, /Could not download/);
+  });
+
+  test("wrong arguments: exit 2", async () => {
+    const dir = await tempDir();
+    const sha = "a".repeat(64);
+    for (const args of [
+      ["file:///x", sha, "x"],
+      ["file:///x", "ABC", "x", dir],
+      ["file:///x", sha, "/abs", dir],
+      ["file:///x", sha, "a/../b", dir],
+    ]) {
+      const run = await runWithArgs(INSTALL, args);
+      assert.equal(run.code, 2, args.join(" "));
+    }
+  });
+});
+
+describe("scripts/hyperlink.sh", () => {
+  const HYPERLINK = fileURLToPath(new URL("../../scripts/hyperlink.sh", import.meta.url));
+
+  for (const [system, machine] of [
+    ["Linux", "aarch64"],
+    ["MINGW64_NT-10.0", "x86_64"],
+  ] as const) {
+    test(`${system} on ${machine}: no prebuilt binary, exit 2 before any download`, async () => {
+      const uname = await stubs({
+        uname: `case $1 in -s) echo '${system}' ;; -m) echo '${machine}' ;; esac`,
+        curl: "echo curl-called; exit 9",
+      });
+      const run = await runWithArgs(HYPERLINK, ["./build"], {
+        PATH: `${uname}:${process.env["PATH"] ?? ""}`,
+      });
+      assert.equal(run.code, 2);
+      assert.doesNotMatch(run.stdout, /curl-called/);
+    });
+  }
 });

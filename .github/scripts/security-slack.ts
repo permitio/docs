@@ -1,40 +1,49 @@
-// Posts the Slack notices of the Security workflow (.github/workflows/security.yml).
+// Posts the Slack notices of the Security workflow (.github/workflows/security.yml) and
+// the notice of a failed CI on master (the notify-gate-failure job of ci.yml).
+/* oxlint-disable max-lines -- One file, so the workflows run it with Node alone, with no
+   build or package. */
 // Node 24 runs it as is, stripping the types: `node .github/scripts/security-slack.ts`.
 // It needs no package: fetch, fs and the test runner are Node's own.
 //
 // SLACK_NOTICE picks the notice:
 // - weekly: the weekly or manual run's results. The dependency audit's findings
-//   (packages, advisory counts, versions to upgrade to), TruffleHog's result and the
-//   number of gitleaks findings, with the repository, branch, commit and run.
+//   (packages, advisory counts, versions to upgrade to), TruffleHog's result, the
+//   number of gitleaks findings and the open Dependabot pull requests, with the
+//   repository, branch, commit and run.
 // - verified-secrets: where each secret TruffleHog verified is (detector, file, line,
 //   commit, never the secret). The public log leaves that out, so Slack is the only
 //   place it goes.
+// - gate-failure: the CI check master's ruleset requires failed on a push to master
+//   (the notify-gate-failure job of ci.yml), with the commit and the run.
 //
 // Input, through the environment:
-// - SLACK_NOTICE: weekly or verified-secrets.
-// - SECURITY_SLACK_WEBHOOK_URL: the incoming webhook, https://hooks.slack.com/services/...
-//   When it is not set the notice is not posted, with a warning, and the step passes.
-//   It is never printed.
+// - SLACK_NOTICE: weekly, verified-secrets or gate-failure.
+// - SECURITY_SLACK_WEBHOOK_URL: the incoming webhook, for every notice,
+//   https://hooks.slack.com/services/... When it is not set the notice is not posted,
+//   with a warning, and the step passes. It is never printed.
 // - GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA and GITHUB_REF_NAME
 //   come from the runner.
-// - weekly: AUDIT_DIR (the audit job's artifact: summary.json, npm-audit.json and
+// - weekly: AUDIT_DIR (the audit job's artifact: summary.json, pnpm-audit.json and
 //   osv-scanner.json, which dependency-audit.sh writes), AUDIT_REPORTS (`true` when the
 //   audit job wrote them, else empty), AUDIT_RESULT, GITLEAKS_RESULT,
 //   TRUFFLEHOG_RESULT (each job's result), GITLEAKS_FINDINGS (the gitleaks job's
 //   finding count) and TRUFFLEHOG_VERIFIED (how many secrets the trufflehog job
-//   verified). A count is empty when its job stopped before it counted.
+//   verified), DEPENDABOT_OPEN and DEPENDABOT_OLDEST_DAYS (the open Dependabot pull
+//   requests and the oldest one's age in days, from dependabot-queue.sh). A count is
+//   empty when its job or step stopped before it counted.
 // - verified-secrets: LOCATIONS_FILE, which trufflehog-verified.sh writes.
+// - gate-failure: GATE_RESULT, the ci-gate job's result.
 //
 // Exit codes: 0 posted, or nothing to post, or no webhook (a warning); 1 Slack did not
-// take the notice, or SECURITY_SLACK_WEBHOOK_URL is not a Slack webhook; 2 an input is missing
-// or invalid.
+// take the notice, or SECURITY_SLACK_WEBHOOK_URL is not a Slack webhook; 2 an input is
+// missing or invalid.
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export const SLACK_TIMEOUT_MS = 10_000;
 const SLACK_ATTEMPTS = 3;
-const SLACK_RETRY_DELAY_MS = 2_000;
+const SLACK_RETRY_DELAY_MS = 2000;
 // The longest a 429's Retry-After makes the next attempt wait.
 export const SLACK_MAX_RETRY_AFTER_MS = 30_000;
 const SLACK_WEBHOOK_HOST = "hooks.slack.com";
@@ -43,7 +52,7 @@ const SLACK_WEBHOOK_PATH_PREFIX = "/services/";
 // (a proxy's error page) could echo the request URL, which is the credential.
 const SLACK_ERROR_CODE = /^[a-z_]{1,64}$/;
 // A section's text holds at most 3000 characters.
-const SECTION_MAX_CHARS = 2_900;
+const SECTION_MAX_CHARS = 2900;
 const VALUE_MAX_CHARS = 100;
 const MAX_PACKAGE_LINES = 10;
 
@@ -55,7 +64,7 @@ export type Severity = (typeof SEVERITIES)[number];
 
 export interface Advisory {
   readonly package: string;
-  /** The installed version; npm audit gives only the vulnerable range. */
+  /** The installed version, when the scanner names a single one. */
   readonly version: string | null;
   readonly range: string | null;
   readonly ids: readonly string[];
@@ -71,7 +80,7 @@ export type AuditReport =
   | { readonly state: "unreadable"; readonly reason: string }
   | {
       readonly state: "read";
-      readonly npmPackages: number;
+      readonly pnpmPackages: number;
       readonly osvPackages: number;
       readonly advisories: readonly Advisory[];
     };
@@ -90,6 +99,8 @@ export interface WeeklyRun {
   readonly gitleaks: { readonly result: JobResult; readonly findings: number | null };
   /** `verified`: how many secrets the scan verified; null when it did not count them. */
   readonly trufflehog: { readonly result: JobResult; readonly verified: number | null };
+  /** Open Dependabot pull requests, and the oldest one's age; null when not counted. */
+  readonly dependabot: { readonly open: number | null; readonly oldestDays: number | null };
 }
 
 export interface MrkdwnText {
@@ -142,14 +153,14 @@ const BROADCAST_MENTION = /@(channel|here|everyone)/gi;
  * - `@channel`, `@here` and `@everyone` get a zero-width space after the `@`.
  */
 function inertText(value: string, maxChars: number): string {
-  const visible = value.replace(WHITESPACE_CONTROLS, " ").replace(INVISIBLE_CHARS, "").trim();
-  const chars = Array.from(visible);
+  const visible = value.replaceAll(WHITESPACE_CONTROLS, " ").replaceAll(INVISIBLE_CHARS, "").trim();
+  const chars = [...visible];
   const cut = chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : visible;
   return cut
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replace(BROADCAST_MENTION, "@\u200B$1");
+    .replaceAll(BROADCAST_MENTION, "@\u200B$1");
 }
 
 /**
@@ -158,7 +169,7 @@ function inertText(value: string, maxChars: number): string {
  * cannot format itself.
  */
 export function escapeMrkdwn(value: string, maxChars = VALUE_MAX_CHARS): string {
-  return inertText(value, maxChars).replace(
+  return inertText(value, maxChars).replaceAll(
     MRKDWN_FORMATTING,
     (char) => MRKDWN_LOOKALIKES[char] ?? char,
   );
@@ -324,8 +335,8 @@ function osvAdvisories(report: unknown): Advisory[] {
       const details = records(entry["vulnerabilities"]);
       for (const group of records(entry["groups"])) {
         const ids = [...strings(group["ids"]), ...strings(group["aliases"])];
-        const matching = details.filter((detail) => ids.includes(String(detail["id"])));
-        const githubSeverity = matching
+        const groupDetails = details.filter((detail) => ids.includes(String(detail["id"])));
+        const githubSeverity = groupDetails
           .map((detail) =>
             severityOf(
               isRecord(detail["database_specific"])
@@ -334,7 +345,7 @@ function osvAdvisories(report: unknown): Advisory[] {
             ),
           )
           .find((severity) => severity !== null);
-        const fixes = matching.flatMap((detail) =>
+        const fixes = groupDetails.flatMap((detail) =>
           records(detail["affected"])
             .filter(
               (affected) => isRecord(affected["package"]) && affected["package"]["name"] === name,
@@ -359,52 +370,76 @@ function osvAdvisories(report: unknown): Advisory[] {
   return advisories;
 }
 
-/** npm audit's advisories, each on the package it names (not the packages that pull it in). */
-function npmAdvisories(report: unknown): Advisory[] {
-  if (!isRecord(report)) {
-    throw new InputError("npm-audit.json is not a JSON object");
+/** The one version pnpm audit found an advisory at; null when it found several or none. */
+function foundVersion(advisory: Record<string, unknown>): string | null {
+  const versions = new Set(
+    records(advisory["findings"]).map((finding) => text(finding["version"])),
+  );
+  const [version, ...others] = versions;
+  return others.length === 0 ? (version ?? null) : null;
+}
+
+/**
+ * The lowest version that patched_versions allows above the installed one: each `>=` bound in
+ * it, such as `>=1.2.3` or `>=1.2.3 <2.0.0 || >=2.1.0`. Null when it allows none, as in
+ * `<0.0.0` (no fix yet).
+ */
+function patchedFloor(patched: string | null, version: string | null): string | null {
+  if (patched === null) {
+    return null;
   }
-  const vulnerabilities = isRecord(report["vulnerabilities"]) ? report["vulnerabilities"] : {};
+  const floors = [...patched.matchAll(/>=\s*v?(\d+(?:\.\d+)*(?:-[\w.]+)?)/g)]
+    .map((match) => match[1])
+    .filter((floor): floor is string => floor !== undefined)
+    .filter((floor) => version === null || compareVersions(floor, version) > 0);
+  return lowest(floors);
+}
+
+/** pnpm audit's advisories, each on the package it names (not the packages that pull it in). */
+function pnpmAdvisories(report: unknown): Advisory[] {
+  if (!isRecord(report)) {
+    throw new InputError("pnpm-audit.json is not a JSON object");
+  }
+  const entries = isRecord(report["advisories"]) ? report["advisories"] : {};
   const advisories: Advisory[] = [];
-  for (const vulnerability of Object.values(vulnerabilities)) {
-    if (!isRecord(vulnerability)) {
+  for (const advisory of Object.values(entries)) {
+    if (!isRecord(advisory)) {
       continue;
     }
-    for (const via of records(vulnerability["via"])) {
-      const name = text(via["name"]);
-      const id = text(via["url"])?.split("/").pop() ?? null;
-      if (name === null || id === null) {
-        continue;
-      }
-      advisories.push({
-        package: name,
-        version: null,
-        range: text(vulnerability["range"]),
-        ids: [id],
-        severity: severityOf(text(via["severity"])) ?? "UNKNOWN",
-        fixed: null,
-      });
+    const name = text(advisory["module_name"]);
+    const id = text(advisory["github_advisory_id"]);
+    if (name === null || id === null) {
+      continue;
     }
+    const version = foundVersion(advisory);
+    advisories.push({
+      package: name,
+      version,
+      range: text(advisory["vulnerable_versions"]),
+      ids: [id],
+      severity: severityOf(text(advisory["severity"])) ?? "UNKNOWN",
+      fixed: patchedFloor(text(advisory["patched_versions"]), version),
+    });
   }
   return advisories;
 }
 
 /**
  * The advisories of both scanners. osv-scanner's come first, since it gives the installed
- * version and the fix; npm audit adds the ones osv-scanner did not report for that package.
+ * version and the fix; pnpm audit adds the ones osv-scanner did not report for that package.
  */
-export function mergeAdvisories(npmReport: unknown, osvReport: unknown): Advisory[] {
+export function mergeAdvisories(pnpmReport: unknown, osvReport: unknown): Advisory[] {
   const fromOsv = osvAdvisories(osvReport);
   const seen = new Set(
     fromOsv.flatMap((advisory) => advisory.ids.map((id) => `${advisory.package} ${id}`)),
   );
-  const fromNpm = npmAdvisories(npmReport).filter((advisory) => {
+  const fromPnpm = pnpmAdvisories(pnpmReport).filter((advisory) => {
     const key = `${advisory.package} ${advisory.ids[0] ?? ""}`;
     const isNew = !seen.has(key);
     seen.add(key);
     return isNew;
   });
-  return [...fromOsv, ...fromNpm];
+  return [...fromOsv, ...fromPnpm];
 }
 
 async function readJson(path: string): Promise<unknown> {
@@ -431,15 +466,15 @@ export async function readAuditReport(dir: string): Promise<AuditReport> {
     return { state: "unreadable", reason: "summary.json is not JSON" };
   }
   try {
-    const npmPackages = isRecord(summary) ? summary["npm"] : undefined;
+    const pnpmPackages = isRecord(summary) ? summary["pnpm"] : undefined;
     const osvPackages = isRecord(summary) ? summary["osv"] : undefined;
     // dependency-audit.sh writes the reports only when each scanner read a package.
-    if (!isPackageCount(npmPackages) || !isPackageCount(osvPackages)) {
-      throw new InputError("summary.json has no npm and osv package counts above 0");
+    if (!isPackageCount(pnpmPackages) || !isPackageCount(osvPackages)) {
+      throw new InputError("summary.json has no pnpm and osv package counts above 0");
     }
-    const counts = { npmPackages, osvPackages };
+    const counts = { pnpmPackages, osvPackages };
     const advisories = mergeAdvisories(
-      await readJson(join(dir, "npm-audit.json")),
+      await readJson(join(dir, "pnpm-audit.json")),
       await readJson(join(dir, "osv-scanner.json")),
     );
     return { state: "read", ...counts, advisories };
@@ -473,23 +508,25 @@ const isSevere = (advisory: Advisory) =>
 function auditField(audit: WeeklyRun["audit"]): string {
   const { report, result } = audit;
   switch (report.state) {
-    case "missing":
+    case "missing": {
       return (
         `:warning: Did not complete (job ${result}). It left no report, so a quiet ` +
         "run is not evidence of a clean lockfile."
       );
-    case "not-downloaded":
+    }
+    case "not-downloaded": {
       return (
         `:warning: It wrote its reports (job ${result}), but they could not be downloaded, ` +
         "so its findings are not listed here. The run's audit job has them."
       );
-    case "unreadable":
+    }
+    case "unreadable": {
       return `:warning: Its report could not be read: ${escapeMrkdwn(report.reason)}.`;
+    }
     case "read": {
       const severe = report.advisories.filter(isSevere).length;
       const total = report.advisories.length;
-      const read =
-        `npm audit read ${report.npmPackages} packages, ` + `osv-scanner ${report.osvPackages}.`;
+      const read = `pnpm audit read ${report.pnpmPackages} packages, osv-scanner ${report.osvPackages}.`;
       const advisories = plural(total, "advisory", "advisories");
       if (total === 0) {
         return `:white_check_mark: No known advisory. ${read}`;
@@ -511,14 +548,18 @@ function trufflehogField(trufflehog: WeeklyRun["trufflehog"]): string {
     );
   }
   switch (trufflehog.result) {
-    case "success":
+    case "success": {
       return ":white_check_mark: No verified secret in the history.";
-    case "failure":
+    }
+    case "failure": {
       return ":warning: Did not complete: the history was not scanned. The run's log says why.";
-    case "cancelled":
+    }
+    case "cancelled": {
       return ":warning: Cancelled: the history was not scanned.";
-    case "skipped":
+    }
+    case "skipped": {
       return ":warning: Skipped: the history was not scanned.";
+    }
   }
 }
 
@@ -526,6 +567,19 @@ function trufflehogField(trufflehog: WeeklyRun["trufflehog"]): string {
  * The scan step sets the finding count; only the upload to code scanning runs after it,
  * so a job that failed with a count is an upload that did not finish.
  */
+function dependabotField(dependabot: WeeklyRun["dependabot"]): string {
+  const { open, oldestDays } = dependabot;
+  if (open === null) {
+    return ":grey_question: Not counted: the run says why.";
+  }
+  if (open === 0) {
+    return ":white_check_mark: No open pull request.";
+  }
+  const queue = plural(open, "open pull request", "open pull requests");
+  const age = oldestDays === null ? "" : `, the oldest ${plural(oldestDays, "day", "days")} old`;
+  return `${oldestDays !== null && oldestDays > 7 ? ":warning:" : ":inbox_tray:"} ${queue}${age}.`;
+}
+
 function gitleaksField(gitleaks: WeeklyRun["gitleaks"]): string {
   const { result, findings } = gitleaks;
   if (findings === null) {
@@ -553,7 +607,7 @@ function packageLines(advisories: readonly Advisory[]): string[] {
     byPackage.set(advisory.package, [...(byPackage.get(advisory.package) ?? []), advisory]);
   }
   return [...byPackage.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
+    .toSorted(([a], [b]) => a.localeCompare(b))
     .map(([name, group]) => {
       const versions = [
         ...new Set(group.map((advisory) => advisory.version).filter((v) => v !== null)),
@@ -571,10 +625,9 @@ function packageLines(advisories: readonly Advisory[]): string[] {
       const fix =
         fixed === null
           ? "no known fix"
-          : `upgrade to ${codeSpan(fixed)}` +
-            (unfixed > 0
-              ? ` (${plural(unfixed, "advisory", "advisories")} with no known fix)`
-              : "");
+          : `upgrade to ${codeSpan(fixed)}${
+              unfixed > 0 ? ` (${plural(unfixed, "advisory", "advisories")} with no known fix)` : ""
+            }`;
       return (
         `• ${codeSpan(name)} ${installed} — ` +
         `${plural(group.length, "advisory", "advisories")} (${worst} worst) — ${fix}`
@@ -659,6 +712,7 @@ export function buildWeeklyPayload(run: WeeklyRun): SlackPayload {
           text: `*TruffleHog (verified secrets)*\n${trufflehogField(run.trufflehog)}`,
         },
         { type: "mrkdwn", text: `*gitleaks (whole history)*\n${gitleaksField(run.gitleaks)}` },
+        { type: "mrkdwn", text: `*Dependabot queue*\n${dependabotField(run.dependabot)}` },
       ],
     },
   ];
@@ -718,6 +772,30 @@ export function buildVerifiedSecretsPayload(
   };
 }
 
+/** The CI check failed on master: which commit, and the run that says why. */
+export function buildGateFailurePayload(context: RunContext, result: JobResult): SlackPayload {
+  const repo = escapeMrkdwn(context.repo);
+  const branch = escapeMrkdwn(context.branch);
+  const title = `CI ${result === "failure" ? "failed" : `ended ${result}`} on ${branch} in ${repo}.`;
+  return {
+    text: `:x: ${title}`,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text:
+            `:x: *${title}* Every pull request now merges onto a broken ${branch}; the run ` +
+            "says which job failed.",
+        },
+      },
+      contextBlock(context),
+    ],
+    unfurl_links: false,
+    unfurl_media: false,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Sending
 
@@ -751,7 +829,8 @@ export interface PostOptions {
 
 async function slackErrorCode(response: Response): Promise<string | null> {
   try {
-    const body = (await response.text()).trim();
+    const answer = await response.text();
+    const body = answer.trim();
     return SLACK_ERROR_CODE.test(body) ? body : null;
   } catch {
     return null;
@@ -907,6 +986,10 @@ function optionalCount(env: Env, name: string): number | null {
 async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
   const findings = optionalCount(env, "GITLEAKS_FINDINGS");
   const verified = optionalCount(env, "TRUFFLEHOG_VERIFIED");
+  const dependabot = {
+    open: optionalCount(env, "DEPENDABOT_OPEN"),
+    oldestDays: optionalCount(env, "DEPENDABOT_OLDEST_DAYS"),
+  };
   const audit = { result: jobResult(env, "AUDIT_RESULT"), dir: required(env, "AUDIT_DIR") };
   const reportsWritten = env["AUDIT_REPORTS"] ?? "";
   if (reportsWritten !== "" && reportsWritten !== "true") {
@@ -926,12 +1009,14 @@ async function weeklyRun(env: Env, context: RunContext): Promise<WeeklyRun> {
     },
     gitleaks: { result: gitleaks, findings },
     trufflehog: { result: trufflehog, verified },
+    dependabot,
   };
 }
 
 async function readLocations(path: string): Promise<string[]> {
   try {
-    return (await readFile(path, "utf8")).split("\n").filter((line) => line.trim() !== "");
+    const content = await readFile(path, "utf8");
+    return content.split("\n").filter((line) => line.trim() !== "");
   } catch (error) {
     if (isMissing(error)) {
       return [];
@@ -940,27 +1025,35 @@ async function readLocations(path: string): Promise<string[]> {
   }
 }
 
-const NOT_CONFIGURED = {
+const NOTICES = ["weekly", "verified-secrets", "gate-failure"] as const;
+type Notice = (typeof NOTICES)[number];
+
+const NOT_CONFIGURED: Readonly<Record<Notice, string>> = {
   weekly:
     "SECURITY_SLACK_WEBHOOK_URL is not set on this repository, so the weekly audit result " +
     "was not posted. Add the secret to enable notifications.",
   "verified-secrets":
     "SECURITY_SLACK_WEBHOOK_URL is not set, so where each verified secret is was not posted. Run " +
     "LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh in a clone to see it.",
-} as const;
+  "gate-failure":
+    "SECURITY_SLACK_WEBHOOK_URL is not set on this repository, so the failed CI run on " +
+    "master was not posted. Add the secret to enable notifications.",
+};
 
 /** Builds the notice SLACK_NOTICE names and posts it. Returns the exit code. */
 export async function main(io: Io): Promise<number> {
   const { env, log } = io;
   try {
-    const notice = env["SLACK_NOTICE"];
-    if (notice !== "weekly" && notice !== "verified-secrets") {
-      throw new InputError("SLACK_NOTICE is not weekly or verified-secrets.");
+    const notice = NOTICES.find((known) => known === env["SLACK_NOTICE"]);
+    if (notice === undefined) {
+      throw new InputError(`SLACK_NOTICE is not one of ${NOTICES.join(", ")}.`);
     }
     const context = runContext(env);
     let payload: SlackPayload;
     if (notice === "weekly") {
       payload = buildWeeklyPayload(await weeklyRun(env, context));
+    } else if (notice === "gate-failure") {
+      payload = buildGateFailurePayload(context, jobResult(env, "GATE_RESULT"));
     } else {
       const locations = await readLocations(required(env, "LOCATIONS_FILE"));
       if (locations.length === 0) {
@@ -1007,7 +1100,10 @@ if (import.meta.main) {
   process.exitCode = await main({
     env: process.env,
     fetch: (url, init) => fetch(url, init),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    sleep: (ms) =>
+      new Promise((resolve) => {
+        setTimeout(resolve, ms);
+      }),
     log: (line) => console.log(line),
   });
 }

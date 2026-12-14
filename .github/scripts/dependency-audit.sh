@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Audits package-lock.json with two scanners: `npm audit` (the GitHub Advisory
+# Audits pnpm-lock.yaml with two scanners: `pnpm audit` (the GitHub Advisory
 # Database, what Dependabot reads) and osv-scanner (OSV.dev, which also carries
 # advisories from other sources). Run it from the repository root. It reads the
-# lockfile only, so it needs no `npm ci`. Both must be on PATH.
+# lockfile only, so it needs no `pnpm install`. Both must be on PATH.
 #
-# Every finding is printed as an error annotation and listed in the job summary
-# when GITHUB_STEP_SUMMARY is set. A clean result needs both scanners to have read
+# Every finding is printed as an annotation, an error unless AUDIT_ANNOTATION is
+# `warning` (dependency-gate.sh, which decides what blocks a merge), and listed in
+# the job summary when GITHUB_STEP_SUMMARY is set. A clean result needs both scanners to have read
 # at least one package, so a scan that silently read nothing fails.
 #
 # When AUDIT_REPORT_DIR is set, the scanners' reports are kept there once both
-# completed: npm-audit.json, osv-scanner.json, and summary.json with how many
+# completed: pnpm-audit.json, osv-scanner.json, and summary.json with how many
 # packages each read. security.yml's Slack message is built from them
 # (security-slack.ts). A scan that did not complete writes none. Once they are
 # written, the step output `reports` is `true` when GITHUB_OUTPUT is set, so the
@@ -19,8 +20,13 @@
 # complete, or read no package.
 set -euo pipefail
 
-LOCKFILE=package-lock.json
+LOCKFILE=pnpm-lock.yaml
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+level=${AUDIT_ANNOTATION:-error}
+if [[ ${level} != error && ${level} != warning ]]; then
+  echo "::error title=Dependency audit did not complete::AUDIT_ANNOTATION must be error or warning."
+  exit 2
+fi
 
 did_not_complete() {
   echo "::error title=Dependency audit did not complete::$1"
@@ -34,16 +40,16 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "${work}"' EXIT
 
-# npm audit exits 1 both on findings and on errors, so the JSON decides which.
-npm audit --package-lock-only --json >"${work}/npm.json" 2>"${work}/npm.err" || true
-if ! jq -e '.metadata.dependencies.total' "${work}/npm.json" >/dev/null 2>&1; then
-  did_not_complete "npm audit returned no report: $(jq -r '.error.summary // empty' \
-    "${work}/npm.json" 2>/dev/null) $(tr '\n' ' ' <"${work}/npm.err")"
+# pnpm audit exits 1 both on findings and on errors, so the JSON decides which.
+pnpm audit --json >"${work}/pnpm.json" 2>"${work}/pnpm.err" || true
+if ! jq -e '.metadata.totalDependencies' "${work}/pnpm.json" >/dev/null 2>&1; then
+  did_not_complete "pnpm audit returned no report: $(jq -r '.error.message // empty' \
+    "${work}/pnpm.json" 2>/dev/null) $(tr '\n' ' ' <"${work}/pnpm.err")"
 fi
-npm_packages=$(jq '.metadata.dependencies.total' "${work}/npm.json")
-npm_findings=$(jq '.metadata.vulnerabilities.total' "${work}/npm.json")
-if ((npm_packages == 0)); then
-  did_not_complete "npm audit read no package from ${LOCKFILE}."
+pnpm_packages=$(jq '.metadata.totalDependencies' "${work}/pnpm.json")
+pnpm_findings=$(jq '.advisories | length' "${work}/pnpm.json")
+if ((pnpm_packages == 0)); then
+  did_not_complete "pnpm audit read no package from ${LOCKFILE}."
 fi
 
 # osv-scanner exits 0 with no finding, 1 with findings, and anything else when it
@@ -62,10 +68,10 @@ osv_findings=$(jq '[.results[]?.packages[]?.groups[]?] | length' "${work}/osv.js
 
 if [[ -n ${AUDIT_REPORT_DIR:-} ]]; then
   mkdir -p "${AUDIT_REPORT_DIR}"
-  cp "${work}/npm.json" "${AUDIT_REPORT_DIR}/npm-audit.json"
+  cp "${work}/pnpm.json" "${AUDIT_REPORT_DIR}/pnpm-audit.json"
   cp "${work}/osv.json" "${AUDIT_REPORT_DIR}/osv-scanner.json"
-  jq -n --argjson npm "${npm_packages}" --argjson osv "${osv_packages}" \
-    '{npm: $npm, osv: $osv}' >"${AUDIT_REPORT_DIR}/summary.json"
+  jq -n --argjson pnpm "${pnpm_packages}" --argjson osv "${osv_packages}" \
+    '{pnpm: $pnpm, osv: $osv}' >"${AUDIT_REPORT_DIR}/summary.json"
   if [[ -n ${GITHUB_OUTPUT:-} ]]; then
     echo "reports=true" >>"${GITHUB_OUTPUT}"
   fi
@@ -76,34 +82,40 @@ fi
   echo
   echo "| Scanner | Packages read | Findings |"
   echo "|---|---|---|"
-  echo "| npm audit | ${npm_packages} | ${npm_findings} |"
+  echo "| pnpm audit | ${pnpm_packages} | ${pnpm_findings} |"
   echo "| osv-scanner | ${osv_packages} | ${osv_findings} |"
 } >>"${summary}"
-echo "npm audit: ${npm_findings} vulnerable package(s) of ${npm_packages}."
+echo "pnpm audit: ${pnpm_findings} advisory(ies) in ${pnpm_packages} package(s) read."
 echo "osv-scanner: ${osv_findings} advisory group(s) in ${osv_packages} package(s)."
 
-if ((npm_findings == 0 && osv_findings == 0)); then
+if ((pnpm_findings == 0 && osv_findings == 0)); then
   exit 0
 fi
 
-# One line per vulnerable package, with the advisories that reach it directly.
-jq -r '
-  .vulnerabilities[]
-  | (.via | map(select(type == "object") | "\(.url | split("/") | last) \(.title)") | join("; ")) as $advisories
-  | "::error title=npm audit \(.severity)::\(.name) \(.range)"
-    + (if $advisories == "" then " (through \(.via | join(", ")))" else ": \($advisories)" end)
-    + (if (.fixAvailable | type) == "object" then " Fixed by \(.fixAvailable.name) \(.fixAvailable.version)." else "" end)
-' "${work}/npm.json"
-jq -r '
+# One line per advisory, with the versions it was found at and the fixed range.
+# Scanner text is encoded for the workflow command, so a % or a line break in an
+# advisory title cannot end the annotation or start another command.
+jq -r --arg level "${level}" '
+  def data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+  def property: data | gsub(":"; "%3A") | gsub(","; "%2C");
+  .advisories[]
+  | "::\($level) title=\("pnpm audit \(.severity)" | property)::"
+    + ("\(.module_name) " + ([.findings[]?.version] | unique | join(", "))
+       + ": \(.github_advisory_id) \(.title). Fixed in \(.patched_versions)." | data)
+' "${work}/pnpm.json"
+jq -r --arg level "${level}" '
+  def data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
   .results[]?.packages[]?
   | . as $p
   | .groups[]
-  | "::error title=osv-scanner::\($p.package.name) \($p.package.version): \(.ids | join(", "))"
-    + (if .max_severity != "" then " (CVSS \(.max_severity))" else "" end)
+  | "::\($level) title=osv-scanner::"
+    + ("\($p.package.name) \($p.package.version): \(.ids | join(", "))"
+       + (if .max_severity != "" then " (CVSS \(.max_severity))" else "" end) | data)
 ' "${work}/osv.json"
 {
   echo
-  echo "Findings are listed as annotations on this run. Upgrade the package that pulls each one in;"
-  echo "use \`overrides\` in package.json only for a transitive dependency with no other route."
+  echo "Findings are listed as annotations on this run. Upgrade the package that pulls each one"
+  echo "in; use \`overrides\` in pnpm-workspace.yaml only for a transitive dependency with no other"
+  echo "route."
 } >>"${summary}"
 exit 1
