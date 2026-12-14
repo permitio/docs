@@ -30,13 +30,16 @@ such as `<YOUR_API_KEY>`, never a real key.
 
 - pnpm only, with `pnpm-lock.yaml` committed. Install with `pnpm install --frozen-lockfile`.
 - `pnpm-workspace.yaml` holds the pnpm settings (`.npmrc` gives pnpm only registry, TLS and
-  authentication settings). It holds new versions back for 7 days (`minimumReleaseAge: 10080`);
-  a security fix may skip the wait with `--minimum-release-age=0`. Dependencies run no install or
-  build scripts unless `allowBuilds` sets them to `true`; allow one only when the site needs it,
-  and say why in the PR.
+  authentication settings). It holds new versions back for 7 days (`minimumReleaseAge: 10080`).
+  A vulnerability fix does not wait: add its exact version to `minimumReleaseAgeExclude`
+  (`pnpm audit --fix=update` does it), name the advisory in the PR, and pnpm prunes the entry
+  once the lockfile no longer uses that version. Dependencies run no install or build scripts
+  unless `allowBuilds` sets them to `true`; allow one only when the site needs it, and say why in
+  the PR.
 - Dependency versions in `package.json` are exact.
 - Fix a vulnerable transitive dependency by upgrading what pulls it in. Use `overrides` in
-  `pnpm-workspace.yaml` only when there is no other route, and say why in the PR.
+  `pnpm-workspace.yaml` only when there is no other route, and say why in the PR. An override is a
+  caret range (`^x.y.z`), so `pnpm update <package>` takes the next patched release within it.
 - All `@docusaurus/*` packages stay on one version.
 
 ## Workflows

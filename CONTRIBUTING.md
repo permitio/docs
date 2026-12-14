@@ -43,7 +43,7 @@ pnpm install --frozen-lockfile
 
 The build needs macOS or x86_64 Linux with glibc 2.35 or newer (on Windows, use WSL). `scripts/hyperlink.sh` downloads the [hyperlink](https://github.com/untitaker/hyperlink) link checker the first time it runs and checks it against a pinned SHA-256; on other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, there is no prebuilt binary and `pnpm run build` stops at the link check.
 
-`pnpm-workspace.yaml` sets `minimumReleaseAge: 10080`, so `pnpm install` and `pnpm update` skip versions published less than 7 days ago. A security fix may be newer: install it with `--minimum-release-age=0`. Dependencies run no install or build scripts unless `allowBuilds` in `pnpm-workspace.yaml` allows them.
+`pnpm-workspace.yaml` sets `minimumReleaseAge: 10080`, so `pnpm install` and `pnpm update` skip versions published less than 7 days ago. A vulnerability fix does not wait: `pnpm audit --fix=update` updates the package and adds its exact version to `minimumReleaseAgeExclude` in `pnpm-workspace.yaml`, which pnpm prunes once the lockfile no longer uses it. Dependencies run no install or build scripts unless `allowBuilds` in `pnpm-workspace.yaml` allows them.
 
 1. Start the Local Server
 

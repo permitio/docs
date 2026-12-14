@@ -45,6 +45,12 @@ export async function auditGate(dir: string, log: (line: string) => void): Promi
     `${blocking.length} fixable HIGH or CRITICAL advisory(ies) block the merge; ` +
       `${others} other advisory(ies) are reported by the weekly run and do not.`,
   );
+  if (blocking.length > 0) {
+    log(
+      "To fix: pnpm audit --fix=update. It updates each package within its range and lets " +
+        "a fix younger than 7 days through minimumReleaseAgeExclude (pnpm-workspace.yaml).",
+    );
+  }
   return blocking.length > 0 ? 1 : 0;
 }
 

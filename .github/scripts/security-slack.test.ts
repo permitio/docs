@@ -1624,6 +1624,7 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
       assert.doesNotMatch(run.stdout, /^::error title=(pnpm audit|osv-scanner)/m);
       assert.match(run.stdout, /^::error title=Dependency audit::\S+ .*\((HIGH|CRITICAL)\)/m);
       assert.match(run.stdout, /fixable HIGH or CRITICAL advisory\(ies\) block the merge/);
+      assert.match(run.stdout, /^To fix: pnpm audit --fix=update\./m);
     });
 
     test("no finding: it passes without running the gate", async () => {
@@ -1640,7 +1641,7 @@ describe("the workflow scripts' outputs", { timeout: 10_000 }, () => {
         LOCKFILE,
       );
       assert.equal(run.code, 0);
-      assert.doesNotMatch(run.stdout, /block the merge/);
+      assert.doesNotMatch(run.stdout, /block the merge|To fix:/);
     });
 
     test("an audit that did not complete stays a failure, exit 2", async () => {
