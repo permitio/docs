@@ -1,4 +1,4 @@
-await permit.api.relationship_tuples.create({
+await permit.api.relationshipTuples.create({
   subject: "organization:permitio",
   relation: "owner",
   object: "repo:test",

@@ -6,7 +6,7 @@ async function assignRole() {
   };
 
   try {
-    const result = await permit.roles.assign(userId, roleData.role, roleData.tenant);
+    const result = await permit.api.users.assignRole({ user: userId, ...roleData });
     console.log("Role assigned successfully:", result);
   } catch (error) {
     console.error("Error assigning role:", error.message);

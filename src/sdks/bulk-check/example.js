@@ -1,4 +1,4 @@
-const { Permit } = require("permitio");
+import { Permit } from "permitio";
 
 const permit = new Permit({
   token: "<YOUR_API_KEY>",
