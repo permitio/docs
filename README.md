@@ -1,35 +1,33 @@
 # Permit.io Docs Website
-This repository contains the source code to our docs site at [docs.permit.io](https://docs.permit.io).
 
-### Writing docs
-* Docs are located in the `docs/` folder
-* All docs must be in the `md` format (markdown) or the `mdx` format (Markdown with react)
-* Check out [this tutorial](https://docusaurus.io/docs/create-doc) on how to write docs
-* You can configure the sidebar by editing `sidebars.js` (as shown in [this tutorial](https://docusaurus.io/docs/sidebar))
+This repository holds the source of the Permit.io docs site, [docs.permit.io](https://docs.permit.io),
+built with [Docusaurus 3](https://docusaurus.io/).
 
-### Local Development
-This website is built using [Docusaurus 2](https://docusaurus.io/), a modern static website generator.
+## Quick start
 
-To install the required NPM packages run:
+You need Node.js 24 (the version in `.nvmrc`) and pnpm, at the version `packageManager` in
+`package.json` pins (`corepack enable` installs it).
+
 ```sh
-yarn
+pnpm install --frozen-lockfile  # install the locked dependencies
+pnpm start                      # dev server on http://localhost:3000, with hot reload
+pnpm run build                  # production build into build/, with the link, route and sidebar checks
+pnpm run serve                  # serve build/ locally
+prek run --all-files            # every check: oxlint, oxfmt, tsc, tests, workflows, secrets, typos
 ```
 
-To Start the docs website on port 3000 run:
-```sh
-yarn start
-```
+## Writing docs
 
-This command starts a local development server and opens up a browser window. Most changes are reflected live without having to restart the server.
+- Docs live in `docs/`, as `.mdx` (Markdown with React) or `.md` files.
+- The sidebars are configured in `sidebars.ts`.
+- [CONTRIBUTING.md](CONTRIBUTING.md) covers the local setup, the checks before a commit and the
+  review process; [STYLE_GUIDE.md](STYLE_GUIDE.md) covers voice, page structure and components.
 
-### Build
+## Deploy
 
-This command generates static content into the `build` directory and can be served using any static contents hosting service:
+Netlify builds a deploy preview for every pull request, and deploys `master` to
+[docs.permit.io](https://docs.permit.io) on every merge.
 
-```
-$ yarn build
-```
+## Security
 
-### Deploy
-
-Merging new code to master will auto-deploy to [netlify](https://app.netlify.com/sites/permitio-docs/overview).
+To report a vulnerability, see [SECURITY.md](SECURITY.md).

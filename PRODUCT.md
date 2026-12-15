@@ -23,7 +23,7 @@ Aligned with www.permit.io, which owns the brand. The docs borrow its tokens (pu
 
 ## Constraints
 
-- Every published URL keeps working (`npm run build` checks routes, redirects and anchors).
-- WCAG 2.x AA contrast in both themes (`scripts/audit-a11y.mjs` stays at zero findings).
+- Every published URL keeps working (`pnpm run build` checks routes, redirects and anchors).
+- WCAG 2.x AA contrast in both themes (`scripts/audit-a11y.mts` stays at zero findings).
 - Styles target stable class names only (ThemeClassNames, Infima, `pm-*`), never hashed CSS-module classes.
 - No new runtime dependencies without a clear reason.

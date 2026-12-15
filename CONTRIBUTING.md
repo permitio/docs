@@ -1,66 +1,75 @@
 # Contributing to Permit.io Documentation
 
-Thanks for your interest in improving the Permit.io documentation! 
+Thanks for your interest in improving the Permit.io documentation!
 
-Any contribution helps us improve Permit.io’s documentation for everyone. Fixing a typo, adding a new tutorial, or proposing improvements to developer UX - everything matters. 
+Any contribution helps us improve Permit.io’s documentation for everyone. Fixing a typo, adding a new tutorial, or proposing improvements to developer UX - everything matters.
 
 This guide will walk you through how to contribute effectively, from setting up your local environment to writing and formatting great documentation.
 
 ## About This Repository
 
-This repository contains the source code for [docs.permit.io](https://docs.permit.io/). 
+This repository contains the source code for [docs.permit.io](https://docs.permit.io/).
 
 Important things to know:
 
-- The docs are built using [Docusaurus 3.7](https://docusaurus.io/), a modern static site generator.
-- A detailed guide to using Docosaurus 3.7 [is available here](https://docusaurus.io/docs/create-doc).
+- The docs are built using [Docusaurus 3](https://docusaurus.io/), a modern static site generator.
+- A detailed guide to writing Docusaurus docs [is available here](https://docusaurus.io/docs/create-doc).
 - Docs live in the `docs/` folder.
 - We use `.mdx` for all docs.
 - Deployment is handled by **Netlify** and happens automatically on merge to `master`.
-- Sidebar structure is configured in `sidebars.js`
+- Sidebar structure is configured in `sidebars.ts`
 
 ## File Structure
 
 ```bash
 /docs           # All docs and tutorials
-/sidebars.js    # Controls sidebar nav structure
+/sidebars.ts    # Controls sidebar nav structure
 /static         # Public assets (images, videos, etc.)
 ```
+
 ---
 
 ## Quickstart: Local Development
+
+You need Node.js 24 (the version in `.nvmrc`; `nvm use` picks it up) and pnpm, at the version `packageManager` in `package.json` pins. `corepack enable` once makes `pnpm` run that version.
 
 1. Clone & Install Dependencies
 
 ```bash
 git clone https://github.com/permitio/docs.git
-cd permit-docs
-yarn
+cd docs
+pnpm install --frozen-lockfile
 ```
 
-Installing needs macOS, Windows, or x86_64 Linux with glibc 2.35 or newer. On other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, the install script of the `@untitaker/hyperlink` link checker finds no prebuilt binary and the install fails.
+The build needs macOS or x86_64 Linux with glibc 2.35 or newer (on Windows, use WSL). `scripts/hyperlink.sh` downloads the [hyperlink](https://github.com/untitaker/hyperlink) link checker the first time it runs and checks it against a pinned SHA-256; on other systems, such as Linux on arm64 (including arm64 Docker containers) or Alpine, there is no prebuilt binary and `pnpm run build` stops at the link check.
+
+`pnpm-workspace.yaml` sets `minimumReleaseAge: 10080`, so `pnpm install` and `pnpm update` skip versions published less than 7 days ago. A vulnerability fix does not wait: `pnpm audit --fix=update` updates the package and adds its exact version to `minimumReleaseAgeExclude` in `pnpm-workspace.yaml`, which pnpm prunes once the lockfile no longer uses it. Dependencies run no install or build scripts unless `allowBuilds` in `pnpm-workspace.yaml` allows them.
 
 1. Start the Local Server
 
 ```bash
-yarn start
+pnpm start
 ```
 
 This will launch a local dev server at `http://localhost:3000`. Most changes are hot-reloaded automatically.
 
-1. Build (Optional)
+1. Build
 
 ```bash
-yarn build
+pnpm run build
 ```
 
-This creates a static build in the `build/` directory.
+This creates a static build in the `build/` directory, the same build Netlify runs for every pull request. It also:
 
-This will:
+- checks redirects, relative links and private paths;
+- checks every link and anchor in the built site (`hyperlink`);
+- checks that every known route still resolves and that every doc is in a sidebar.
 
-- Check for broken external links
-- Format `.mdx` using Prettier
-- Lint quickstart and component usage
+### Checks before you commit
+
+The hooks in `.pre-commit-config.yaml` run with [prek](https://github.com/j178/prek) (0.6.0 or newer): the pnpm lockfile check, oxlint, the oxfmt check, tsc, the tests of the workflow scripts, a check that the CI gate needs every CI job, gitleaks on the staged changes, actionlint and zizmor on the workflows, shellcheck and shfmt on the shell scripts in `.github/scripts/` and `scripts/`, and typos (a word it should accept goes in `_typos.toml`). `pnpm run fix` applies oxlint's fixes and formats with oxfmt; oxfmt leaves `.mdx` pages and the code samples in `src/sdks/` alone. Run `prek install` once to run them on every commit, or `prek run --all-files` to run them on everything. The `prek` job of the CI workflow runs the same hooks on every pull request; the `CI` check passes only when every CI job does, and a pull request merges once it and Netlify's deploy preview pass.
+
+Never put a real API key or token in a page or a code sample. Use a placeholder such as `<YOUR_API_KEY>`. gitleaks fails the commit and the pull request when it finds a secret; if it flags a placeholder, add it to the allowlist in `.gitleaks.toml`. The pull request also fails when TruffleHog finds a secret in its commits that still works: revoke it where it was issued, since it stays in the history.
 
 ---
 
@@ -106,11 +115,11 @@ Read the **[docs style guide](./STYLE_GUIDE.md)** first. It defines the voice, p
 
 ### Structure and Logic
 
-The [Permit.io](http://Permit.io) documentation can be roughly separated into two categories: 
+The [Permit.io](http://Permit.io) documentation can be roughly separated into two categories:
 
-**“Why” docs** focus on more conceptual explanations of how certain parts of [Permit.io](http://Permit.io) operate, and the strategy behind these concepts. Examples are pages like: [Permit's PDP (Policy Decision Point)](https://docs.permit.io/concepts/pdp/overview), [Data Filtering](https://docs.permit.io/how-to/enforce-permissions/data-filtering), or [GitOps Overview](https://docs.permit.io/integrations/gitops/overview). These pages focus more on explaining concepts rather than being step-by-step tutorials. 
+**“Why” docs** focus on more conceptual explanations of how certain parts of [Permit.io](http://Permit.io) operate, and the strategy behind these concepts. Examples are pages like: [Permit's PDP (Policy Decision Point)](https://docs.permit.io/concepts/pdp/overview), [Data Filtering](https://docs.permit.io/how-to/enforce-permissions/data-filtering), or [GitOps Overview](https://docs.permit.io/integrations/gitops/overview). These pages focus more on explaining concepts rather than being step-by-step tutorials.
 
-**“Do” docs** focus on a more practical, implementation guide type angle, and are meant as instructions users are to follow along as they build their own [Permit.io](http://Permit.io) implementation. 
+**“Do” docs** focus on a more practical, implementation guide type angle, and are meant as instructions users are to follow along as they build their own [Permit.io](http://Permit.io) implementation.
 
 Below are some writing guides for each:
 
@@ -123,118 +132,110 @@ Below are some writing guides for each:
 - Use consistent terminology (e.g., "Local PDP", not "local agent")
 - When further explanation is required, link to relevant [Permit.io Docs](https://docs.permit.io/). When relevant docs aren’t available, you can also provide a link to a [relevant blog post](https://www.permit.io/blog).
 - Code blocks
-    - Max 25 lines
-    - For longer examples, split them into sections, explaining each.
-    - Language-tag (e.g., `ts`, `bash`)
+  - Max 25 lines
+  - For longer examples, split them into sections, explaining each.
+  - Language-tag (e.g., `ts`, `bash`)
 - Local PDP
-    - Even if you're using the Cloud PDP, mention the Local PDP and its advantages:
-        - Policy decisions next to your services, without a network round trip to Permit
-        - Local testing without the need for a cloud service
+  - Even if you're using the Cloud PDP, mention the Local PDP and its advantages:
+    - Policy decisions next to your services, without a network round trip to Permit
+    - Local testing without the need for a cloud service
 
 ### “Why” Blog Structure
 
 - **Meta Description:**
-    - A short subtitle should appear under the page title. This subtitle should be a very short explanation of what this page explains.
+  - A short subtitle should appear under the page title. This subtitle should be a very short explanation of what this page explains.
 - **Introduction:**
-    - Explains what concepts this page will cover and what it aims to teach.
-    - Never title the intro section as "Introduction".
-    - If this is a [Permit.io](http://Permit.io) unique feature, make sure to regard it as a feature, but don’t turn it into an ad.
-    - The intro should not be longer than 200 words.
+  - Explains what concepts this page will cover and what it aims to teach.
+  - Never title the intro section as "Introduction".
+  - If this is a [Permit.io](http://Permit.io) unique feature, make sure to regard it as a feature, but don’t turn it into an ad.
+  - The intro should not be longer than 200 words.
 - **Article Body:**
-    - Title each section with a relevant, clear title.
-    - Avoid “clickbait” language, especially in the title. Keep the text short, clear, and to the point.
-    - Give clear usage examples in simple language.
-    - Provide clear screenshots/diagrams where applicable.
-    - For concepts that have their own implementation guides, make sure to link to the relevant guide.
+  - Title each section with a relevant, clear title.
+  - Avoid “clickbait” language, especially in the title. Keep the text short, clear, and to the point.
+  - Give clear usage examples in simple language.
+  - Provide clear screenshots/diagrams where applicable.
+  - For concepts that have their own implementation guides, make sure to link to the relevant guide.
 - Conclusion:
-    - Always include a short conclusion paragraph that briefly explains what was explained on the page.
-    - Suggest other relevant reading materials where applicable (Either from the docs, blog, or outside sources).
+  - Always include a short conclusion paragraph that briefly explains what was explained on the page.
+  - Suggest other relevant reading materials where applicable (Either from the docs, blog, or outside sources).
 
 ### “Do” Blog Structure
 
 - **Meta Description:**
-    - A short subtitle that will appear under the title of the page. This should be a very short explanation about what this page is about.
+  - A short subtitle that will appear under the title of the page. This should be a very short explanation about what this page is about.
 - **Intro / Use Case**
-    - Always start by explaining what the user will be building (use case) and why.
-    - Never title the intro section as "Introduction".
-    - Explain the use case, not the tech buzzwords.
-    - Mention Permit.io concisely as a tool, not as an ad.
-    - The intro should not be longer than 200 words.
+  - Always start by explaining what the user will be building (use case) and why.
+  - Never title the intro section as "Introduction".
+  - Explain the use case, not the tech buzzwords.
+  - Mention Permit.io concisely as a tool, not as an ad.
+  - The intro should not be longer than 200 words.
 - **Prerequisites and Tech Stack**
-    - Describe, in short points, what tools the user can expect to use during the implementation process.
+  - Describe, in short points, what tools the user can expect to use during the implementation process.
 - **Planning**
-    - Always use plain English to describe access policies first. Never start policy setup without explaining the policy itself.
-    - Example:
-        
-        > Only doctors with valid relationships to a medical center can see its visits.
-        > 
-        
-        > Patients can view and edit their own visits.
-        > 
-        
-        > Changes in relationships (e.g., doctor reassignment) immediately affect access rights.
-        > 
-    - Map out all the `resources`, `roles`, `attributes`, and `relationships` you will use to create your policies.
+  - Always use plain English to describe access policies first. Never start policy setup without explaining the policy itself.
+  - Example:
+
+    > Only doctors with valid relationships to a medical center can see its visits.
+
+    > Patients can view and edit their own visits.
+
+    > Changes in relationships (e.g., doctor reassignment) immediately affect access rights.
+
+  - Map out all the `resources`, `roles`, `attributes`, and `relationships` you will use to create your policies.
 - **Implementation: Schema/Data/Enforcement**
-    - The technical flow should be in the following order: **Schema, Data, and Enforcement**. Each topic needs to be separate.
-        - **Schema**: everything in the Permit `policy` screen
-            - Roles, resources, role derivations, resource relation, user/resource attributes (schema, not attribute values), users/resource sets, policy rules (checkboxes in policy screen)
-        - **Data**: everything in the Permit `Directory` screen
-            - Users, user attributes, user role (role assignment)
-            - Resource instances, resource instance attributes
-        - **Enforcement**: The `permit.check()` function (single and bulk), data filtering, partial evaluation.
-    - Never describe steps as paragraphs. Always use bullet points or numbering.
-        - How **NOT** to describe steps:
-            
-            > Go to X and create an account if you don't have one. Set up your organization, click on "Create New Project" to create a new project and provide the project name, click on next to pick the deployment region, we'll use the default region, and click on "Create" to create the project.
-            > 
-        - How to describe steps:
-            
-            > Setting up X:
-            - Go to the X website and create an account
-            - Next, to set up a new project, click on "Create New Project” in the top right corner. 
-            - Pick the deployment region (We'll use the default region). 
-            - Finish the setup by clicking on "Create".
-            > 
-    - Include screenshots or diagrams to add clarity. Ensure they are relevant and labeled appropriately.
-    - Do not include any personal information in the screenshots (i.e., your personal email address).
+  - The technical flow should be in the following order: **Schema, Data, and Enforcement**. Each topic needs to be separate.
+    - **Schema**: everything in the Permit `policy` screen
+      - Roles, resources, role derivations, resource relation, user/resource attributes (schema, not attribute values), users/resource sets, policy rules (checkboxes in policy screen)
+    - **Data**: everything in the Permit `Directory` screen
+      - Users, user attributes, user role (role assignment)
+      - Resource instances, resource instance attributes
+    - **Enforcement**: The `permit.check()` function (single and bulk), data filtering, partial evaluation.
+  - Never describe steps as paragraphs. Always use bullet points or numbering.
+    - How **NOT** to describe steps:
+
+      > Go to X and create an account if you don't have one. Set up your organization, click on "Create New Project" to create a new project and provide the project name, click on next to pick the deployment region, we'll use the default region, and click on "Create" to create the project.
+
+    - How to describe steps:
+
+      > Setting up X:
+      - Go to the X website and create an account
+      - Next, to set up a new project, click on "Create New Project” in the top right corner.
+      - Pick the deployment region (We'll use the default region).
+      - Finish the setup by clicking on "Create".
+
+      >
+  - Include screenshots or diagrams to add clarity. Ensure they are relevant and labeled appropriately.
+  - Do not include any personal information in the screenshots (i.e., your personal email address).
 - **The <TimelineStep /> Component**: A step by step visual representation for structured guides
-    - When a tutorial includes a structured step by step guide, we have a special component for better visual rendering
-    - To use the component, first import it to the `.mdx` file using:
-      ```js
-      import TimelineStep from "../../src/components/timeline/TimelineStep";
-      import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
-      ```
-    - Each step collection should be wrapped with the <TimelineWrapper> component (at the beginning and the end of the collection)
-    - Each step should be wrapped with the `<TimelineStep>` component
-    - Example usage
-      ```jsx
-      <TimelineWrapper>
-      <TimelineStep>
-      ## Install the SDK
-      ...
-      </TimelineStep>
-      <TimelineStep>
-      ## Init the SDK instance
-      ...
-      </TimelineStep>
-      </TimelineWrapper>
-      ```
+  - When a tutorial includes a structured step by step guide, we have a special component for better visual rendering
+  - To use the component, first import it to the `.mdx` file using:
+    ```js
+    import TimelineStep from "../../src/components/timeline/TimelineStep";
+    import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
+    ```
+  - Each step collection should be wrapped with the <TimelineWrapper> component (at the beginning and the end of the collection)
+  - Each step should be wrapped with the `<TimelineStep>` component
+  - Example usage
+    ```jsx
+    <TimelineWrapper>
+      <TimelineStep>## Install the SDK ...</TimelineStep>
+      <TimelineStep>## Init the SDK instance ...</TimelineStep>
+    </TimelineWrapper>
+    ```
 - **Result** / **Conclusion**
-    - Show the thing you built in action
-    - Explain what was achieved in following the tutorial
-    - Add a link to the repo with the full code
+  - Show the thing you built in action
+  - Explain what was achieved in following the tutorial
+  - Add a link to the repo with the full code
 
 Additional useful info about our writing style preferences is available in the [Permit.io Article Writing Guidelines](https://www.notion.so/How-to-Write-an-Article-for-Permit-io-1b81af21850580d491bdfc8da6f0f1c0?pvs=21).
 
 ---
 
-
 ## The Sidebar
 
-The [Permit.io](http://Permit.io) documentation is divided into categories represented in the documentation sidebar. 
+The [Permit.io](http://Permit.io) documentation is divided into categories represented in the documentation sidebar.
 
-You can find detailed documentation about how the Docosaurus sidebar works [here](https://docusaurus.io/docs/sidebar). 
+You can find detailed documentation about how the Docosaurus sidebar works [here](https://docusaurus.io/docs/sidebar).
 
 Here is a short overview of the various categories in the [Permit.io](http://Permit.io) documentation sidebar, and what they should be used for:
 
@@ -250,7 +251,7 @@ Here is a short overview of the various categories in the [Permit.io](http://Per
 - **Advanced Learning**: Provides an in-depth dive into how [Permit.io](http://Permit.io) operates, how it's built, and why, as well as API references and migration guides.
 - **Updates and Feedback** include a changelog of the latest features added to Permit, a roadmap of upcoming features, and a feature request section.
 
-This list should give you a better idea of where your newly created page belongs. 
+This list should give you a better idea of where your newly created page belongs.
 
 ---
 
