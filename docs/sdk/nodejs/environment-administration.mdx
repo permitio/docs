@@ -1,0 +1,256 @@
+---
+title: Administer an environment with the Node.js SDK
+sidebar_label: Environment administration
+description: "Manage API keys, read audit logs, manage proxy configurations, write roles in bulk, and copy an environment in the background with the Node.js SDK."
+---
+
+The `permit.api` clients on this page manage a Permit.io environment rather than its users: API keys, audit logs, proxy configurations, many roles in one call, and background copies of an environment. This reference is for developers who automate the administration of Permit from scripts or CI/CD pipelines.
+
+## Prerequisites
+
+- `permitio` 3.0 or later, and a `permit` client. See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- An API key with the level that the methods need. See [API key levels](/manage-your-account/workspace-settings#organization-vs-project-vs-environment-keys).
+
+| Methods | API key |
+|---|---|
+| `permit.api.auditLogs`, `permit.api.proxyConfigs`, and `permit.api.roles.bulkCreateOrReplace()` | Environment API key. A project or organization API key works after you [select the environment](#select-an-environment). |
+| `permit.api.environments.copyAsync()` | Project or organization API key. |
+| `permit.api.environments.getCopyResult()` | Any API key with access to the source environment. |
+| `permit.api.apiKeys` | The Permit API decides which keys your API key can read and change. |
+
+No method on this page needs a PDP. The requests go to the Permit API, also when the client has `proxyFactsViaPdp: true`.
+
+Each example calls `await` with the `permit` client from the prerequisites.
+
+## Select an environment for a project or organization API key \{#select-an-environment}
+
+With an environment API key, the SDK selects the environment of the key. With a project or organization API key, select the environment before you call a method that needs one. `permit.api.ensureContext()` makes the SDK read the scope of the API key, which the selection is checked against:
+
+```js
+import { ApiContextLevel } from "permitio";
+
+await permit.api.ensureContext(ApiContextLevel.ORGANIZATION);
+
+const { apiContext } = permit.config;
+apiContext.setEnvironmentLevelContext(apiContext.organization, "<PROJECT_ID>", "<ENVIRONMENT_ID>");
+```
+
+Replace `<PROJECT_ID>` and `<ENVIRONMENT_ID>` with the IDs from [Get the project ID and environment ID](/api/examples/get-project-and-env). The selection applies to every later `permit.api` call of the client. A project outside the scope of the API key throws a `PermitContextChangeError`.
+
+## API keys \{#api-keys}
+
+`permit.api.apiKeys` manages the API keys of your Permit workspace.
+
+| Method | Signature |
+|---|---|
+| `permit.api.apiKeys.getScope` | `getScope(): Promise<APIKeyScopeRead>` |
+| `permit.api.apiKeys.list` | `list(params?: IListApiKeys): Promise<PaginatedResultAPIKeyRead>` |
+| `permit.api.apiKeys.get` | `get(apiKeyId: string): Promise<APIKeyRead>` |
+| `permit.api.apiKeys.create` | `create(apiKey: APIKeyCreate): Promise<APIKeyRead>` |
+| `permit.api.apiKeys.rotate` | `rotate(apiKeyId: string): Promise<APIKeyRead>` |
+| `permit.api.apiKeys.delete` | `delete(apiKeyId: string): Promise<void>` |
+
+`apiKeyId` is the `id` of the API key, not its name or its secret. `list()` takes the optional fields `objectType` (`org`, `project`, or `env`), `projId`, `page`, and `perPage`, which defaults to `100`, the maximum.
+
+`create()` takes an `APIKeyCreate` object. The SDK doesn't fill in the IDs from the client:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `organization_id` | `string` | Yes | ID of the organization. `getScope()` returns it. |
+| `project_id` | `string` | No | ID of the project. Set it for a project or environment API key. |
+| `environment_id` | `string` | No | ID of the environment. Set it for an environment API key. |
+| `object_type` | `MemberAccessObj` | No | Level of the API key: `org`, `project`, or `env`. Defaults to `env`. |
+| `access_level` | `MemberAccessLevel` | No | `admin`, `write`, `read`, or `no_access`. Defaults to `admin`. |
+| `owner_type` | `APIKeyOwnerType` | No | Defaults to `member`. |
+| `name` | `string` | No | Name of the API key. |
+
+This example creates a read-only API key for one environment. Replace `<PROJECT_ID>` and `<ENVIRONMENT_ID>` with the IDs of your project and environment.
+
+```js
+import { MemberAccessLevel, MemberAccessObj } from "permitio";
+
+const scope = await permit.api.apiKeys.getScope();
+const apiKey = await permit.api.apiKeys.create({
+  organization_id: scope.organization_id,
+  project_id: "<PROJECT_ID>",
+  environment_id: "<ENVIRONMENT_ID>",
+  object_type: MemberAccessObj.Env,
+  access_level: MemberAccessLevel.Read,
+  name: "Reporting job",
+});
+console.log(apiKey.id);
+```
+
+`create()`, `get()`, and `rotate()` resolve to an `APIKeyRead` object with the fields that you sent, plus `id`, `created_at`, `last_used_at`, and `secret`. `secret` can be `null` or absent. `list()` resolves to a page with `data`, `total_count`, and `page_count`.
+
+:::warning Rotating an API key revokes the old secret
+After `rotate()`, every application and PDP that uses the old secret fails to call Permit until you configure the new one. The `permit` client also keeps its own `token`. If you rotate the API key that the client uses, create a new client with the new `secret`.
+:::
+
+## Audit logs \{#audit-logs}
+
+`permit.api.auditLogs` reads the permission decisions that PDPs sent to Permit.
+
+| Method | Signature |
+|---|---|
+| `permit.api.auditLogs.list` | `list(params?: IListAuditLogs): Promise<LimitedPaginatedResultAuditLogModel>` |
+| `permit.api.auditLogs.get` | `get(logId: string): Promise<DetailedAuditLogModel>` |
+
+`list()` takes one object, and every field is optional:
+
+| Field | Type | Description |
+|---|---|---|
+| `users` | `string[]` | Keys or emails of users. |
+| `resources` | `string[]` | Resources to filter by. |
+| `action` | `string` | Key of the action. |
+| `tenant` | `string` | Key of the tenant. |
+| `decision` | `boolean` | `true` for allowed requests, `false` for denied requests. |
+| `query` | `AuditLogQueryType` | `check` (the API default), `get_user_permissions`, `get_authorized_users`, or `none` for all of them. |
+| `pdpId` | `string` | ID of the PDP configuration. |
+| `timestampFrom`, `timestampTo` | `number` | Timestamp range of the logs. |
+| `sortBy` | `AuditLogSortKey` | `timestamp` (the API default) or `None`. |
+| `page`, `perPage` | `number` | Page number, and results per page up to 100. Default to `1` and `100`. |
+
+```js
+const denied = await permit.api.auditLogs.list({
+  users: ["john@permit.io"],
+  tenant: "default",
+  decision: false,
+});
+for (const log of denied.data) {
+  console.log(log.timestamp, log.action, log.resource_type);
+}
+
+if (denied.data[0]) {
+  const detail = await permit.api.auditLogs.get(denied.data[0].id);
+  console.log(detail.raw_data);
+}
+```
+
+`list()` resolves to a page with `data`, `total_count`, `pagination_count`, and `page_count`. You can fetch only the first 10,000 matching logs, so `pagination_count` stops at 10,000 and `page_count` is the number of pages that you can fetch. To read the others, narrow the filters.
+
+`get()` resolves to the same fields as an item of `data`, plus `raw_data`, the decision log of the policy engine. For what the fields mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
+
+## Proxy configurations \{#proxy-configurations}
+
+A proxy configuration holds URL mapping rules, which [`permit.checkUrl()`](/sdk/nodejs/container-pdp-queries#check-url) evaluates, and the secret that the Permit Proxy adds to the requests that it forwards.
+
+| Method | Signature |
+|---|---|
+| `permit.api.proxyConfigs.list` | `list(params?: IPagination): Promise<ProxyConfigRead[]>` |
+| `permit.api.proxyConfigs.get` | `get(proxyConfigKeyOrId: string): Promise<ProxyConfigRead>` |
+| `permit.api.proxyConfigs.create` | `create(proxyConfig: ProxyConfigCreate): Promise<ProxyConfigRead>` |
+| `permit.api.proxyConfigs.update` | `update(proxyConfigKeyOrId: string, proxyConfig: ProxyConfigUpdate): Promise<ProxyConfigRead>` |
+| `permit.api.proxyConfigs.delete` | `delete(proxyConfigKeyOrId: string): Promise<void>` |
+
+`create()` takes a `ProxyConfigCreate` object:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `string` | Yes | Unique key in the environment. Letters, digits, `-`, and `_` only. |
+| `name` | `string` | Yes | Name of the proxy configuration. |
+| `secret` | `string`, `object`, or `null` | Yes | A token for `Bearer`, a `username:password` string for `Basic`, or an object of headers for `Headers`. `permit.checkUrl()` doesn't use the secret. |
+| `auth_mechanism` | `AuthMechanism` | No | `Bearer`, `Basic`, or `Headers`. Defaults to `Bearer`. |
+| `mapping_rules` | `MappingRule[]` | No | Each rule has `url`, `http_method`, and `resource`, and optionally `action`, `priority`, `headers`, and `url_type`. Set `url_type` to `regex` for a regular expression. |
+
+```js
+import { AuthMechanism, MappingRuleHttpMethod } from "permitio";
+
+const proxyConfig = await permit.api.proxyConfigs.create({
+  key: "documents-api",
+  name: "Documents API",
+  secret: "<API_TOKEN>",
+  auth_mechanism: AuthMechanism.Bearer,
+  mapping_rules: [
+    {
+      url: "https://api.example.com/documents/{document_id}",
+      http_method: MappingRuleHttpMethod.Get,
+      resource: "document",
+      action: "read",
+    },
+  ],
+});
+console.log(proxyConfig.id);
+```
+
+Replace `<API_TOKEN>` with the token that the API at `https://api.example.com` expects. `create()`, `get()`, and `update()` resolve to a `ProxyConfigRead` object: the fields that you sent, plus `id` and the creation and update times. The `secret` in the result is `********` when your API key can't update the proxy configuration. `list()` resolves to an array, with up to 100 items per page.
+
+`update()` changes only the fields that you pass, and can't change `key`. To remove a mapping rule, pass the rule with `should_delete: true`. If the key already exists, `create()` throws a `PermitApiError` with the status `409`. In an environment that a [Policy Guard](/how-to/policy-guard/policy_guard#how-permit-applies-a-policy-guard) protects, `create()`, `update()`, and `delete()` throw one with the status `403`.
+
+## Write roles in bulk \{#bulk-roles}
+
+`permit.api.roles.bulkCreateOrReplace()` creates many roles in one request, and replaces the roles that exist.
+
+| Method | Signature |
+|---|---|
+| `permit.api.roles.bulkCreateOrReplace` | `bulkCreateOrReplace(roles: RoleCreateBulk[]): Promise<RoleCreateBulkOperationResult>` |
+
+Each `RoleCreateBulk` object has these fields. One call accepts up to 2,000 roles.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `string` | Yes | Key of the role. |
+| `name` | `string` | Yes | Name of the role. |
+| `resource` | `string` | No | Key of the resource, for a resource role. Omit it for a tenant role. |
+| `permissions` | `string[]` | No | `resource:action` strings for a tenant role, or action keys for a resource role. Action group keys aren't accepted. |
+| `extends` | `string[]` | No | Keys of roles whose permissions this role inherits. |
+| `description`, `attributes`, `granted_to` | | No | Description, metadata, and role derivation of the role. |
+
+```js
+const result = await permit.api.roles.bulkCreateOrReplace([
+  { key: "viewer", name: "Viewer", permissions: ["document:read"] },
+  { key: "editor", name: "Editor", resource: "document", permissions: ["read", "update"] },
+]);
+console.log(result.created, result.updated);
+```
+
+The method resolves to an object with two string arrays: `created` for the roles that the request created, and `updated` for the roles that it replaced. Don't rely on the order of the strings. For the HTTP request, see [Bulk role operations](/how-to/bulk-operations#bulk-role-operations).
+
+## Copy an environment in the background \{#copy-an-environment}
+
+`permit.api.environments.copyAsync()` starts a background task that copies an environment into a new or existing environment of the same project. `permit.api.environments.getCopyResult()` reads the state of the task. For a copy that finishes within one request, call `permit.api.environments.copy()`, which takes the first three arguments of `copyAsync()` and resolves to the target environment.
+
+| Method | Signature |
+|---|---|
+| `permit.api.environments.copyAsync` | `copyAsync(projectKey: string, environmentKey: string, copyParams: EnvironmentCopy, wait?: number): Promise<TaskResultEnvironmentRead>` |
+| `permit.api.environments.getCopyResult` | `getCopyResult(projectKey: string, environmentKey: string, taskId: string, wait?: number): Promise<TaskResultEnvironmentRead>` |
+
+| Argument | Description |
+|---|---|
+| `projectKey`, `environmentKey` | Keys or IDs of the project and of the source environment. Pass the same values to both methods. |
+| `copyParams` | `target_env` is required: `{ new: { key, name } }` or `{ existing: "<environment key>" }`. Optional: `conflict_strategy`, `scope`, and `delete_target_only_condition_sets`. See [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments). |
+| `taskId` | The `task_id` that `copyAsync()` returned. |
+| `wait` | Seconds that the Permit API waits for the task before it answers, from `0` to `60`. Any other value throws a `RangeError`. |
+
+```js
+let task = await permit.api.environments.copyAsync("default", "staging", {
+  target_env: { new: { key: "prod", name: "Production" } },
+});
+while (task.status === "processing") {
+  task = await permit.api.environments.getCopyResult("default", "staging", task.task_id, 30);
+}
+
+if (task.status === "success") {
+  console.log("Created", task.result?.key);
+} else {
+  console.error(task.status, task.error?.error_code, task.error?.message);
+}
+```
+
+Both methods resolve to a `TaskResultEnvironmentRead` object with `task_id`, `status`, `result`, and `error`. `status` is `processing`, `success`, `failure`, or `cancelled`. A failed copy doesn't throw, so check `status`. The end of `wait` doesn't stop the task. For the HTTP requests, see [Background APIs](/api/background-tasks).
+
+## Errors
+
+| Error | Cause |
+|---|---|
+| `PermitApiError` | The Permit API returned an error status code, or the request failed. Read `status` and `code`. |
+| `PermitContextError` | The level of the API key is too low for the method, no environment is selected, or the SDK can't read the scope of the API key. The `permit.api.apiKeys` methods don't throw this error. |
+
+The `throwOnError` option doesn't apply to `permit.api` methods. The SDK doesn't retry `create()`, `rotate()`, `copyAsync()`, or the `update()` of a proxy configuration, also when the client has the `retry` option.
+
+## Related pages
+
+- [Configure the Node.js SDK](/sdk/nodejs/configuration)
+- [Workspace management API](/manage-your-account/workspace-api)
+- [Create a role with the Node.js SDK](/sdk/nodejs/role/create-role)
+- [Query a container PDP with the Node.js SDK](/sdk/nodejs/container-pdp-queries)
