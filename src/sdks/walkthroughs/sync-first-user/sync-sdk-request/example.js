@@ -7,7 +7,7 @@ async function syncUser() {
   };
 
   try {
-    const result = await permit.users.sync(userData);
+    const result = await permit.api.users.sync(userData);
     console.log("User synced successfully:", result);
   } catch (error) {
     console.error("Error syncing user:", error.message);

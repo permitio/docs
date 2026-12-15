@@ -1,5 +1,5 @@
 const { key, tier } = getUser(token);
-const permissions = await permit.bulk([
+const permissions = await permit.bulkCheck([
   // Checking for relationship to the particular document
   { user: key, action: "edit", resource: `document:${document.id}` },
   // Checking for the user's tier by user attributes

@@ -1,4 +1,4 @@
-await permit.api.resource_instances.create({
+await permit.api.resourceInstances.create({
   key: "react",
   resource: "repository",
   tenant: "default",
