@@ -18,13 +18,13 @@ The reader of these docs has already decided to build with Permit. Our job is to
 - **No invented facts.** No performance numbers, customer names, statistics, "fun facts", or compliance claims unless they come from a verified source. When in doubt, leave the claim out.
 - **Don't open with a greeting.** No "Welcome to...", "Let's get started!", or "In this tutorial, we will...". The first sentence says what the reader does on the page.
 
-| Instead of | Write |
-|---|---|
-| Welcome to Permit! In this quick tutorial, we will go over the basic steps... | Create a Permit.io account, set up your workspace, and build your first RBAC policy. |
-| Simply pass the tenant ID. | Pass the tenant ID. |
-| Zero-latency decisions. | Decisions run on the PDP next to your service, without a network round trip to Permit. |
-| SOC 2 certified. | SOC 2 Type II attested. |
-| Congratulations! You should now have a PDP container running. | Your PDP container is running. |
+| Instead of                                                                    | Write                                                                                  |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Welcome to Permit! In this quick tutorial, we will go over the basic steps... | Create a Permit.io account, set up your workspace, and build your first RBAC policy.   |
+| Simply pass the tenant ID.                                                    | Pass the tenant ID.                                                                    |
+| Zero-latency decisions.                                                       | Decisions run on the PDP next to your service, without a network round trip to Permit. |
+| SOC 2 certified.                                                              | SOC 2 Type II attested.                                                                |
+| Congratulations! You should now have a PDP container running.                 | Your PDP container is running.                                                         |
 
 ## Page anatomy
 
@@ -62,7 +62,7 @@ Call `permit.check()` from your Node.js backend to decide whether a user can per
   ## Create a workspace and name your organization {#2-creating-a-workspace--naming-your-organization}
   ```
 
-  `npm run build` runs `hyperlink --check-anchors` and fails on a broken anchor.
+  `pnpm run build` runs `hyperlink --check-anchors` and fails on a broken anchor.
 
 ## Code samples
 
@@ -76,12 +76,12 @@ Call `permit.check()` from your Node.js backend to decide whether a user can per
 
 These components are registered globally, so you don't import them:
 
-| Component | Use |
-|---|---|
+| Component                                  | Use                                                                                                                                                             |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `<NextStepCallout variant="production" />` | Bottom of pages where the reader is heading to production. Variants: `production`, `agents`, `enterprise` (Enterprise-only features). One per page, at the end. |
-| `<DecisionFlowDiagram />` | How a permission decision is made (identity, request, PDP, decision, audit). `showExample={false}` hides the example decision log entry. |
-| `<HybridDeploymentDiagram />` | Control plane in Permit's cloud, PDPs in your network, OPAL between them. |
-| `<McpGatewayPathDiagram />` | The path of one MCP tool call through Permit MCP Gateway. |
+| `<DecisionFlowDiagram />`                  | How a permission decision is made (identity, request, PDP, decision, audit). `showExample={false}` hides the example decision log entry.                        |
+| `<HybridDeploymentDiagram />`              | Control plane in Permit's cloud, PDPs in your network, OPAL between them.                                                                                       |
+| `<McpGatewayPathDiagram />`                | The path of one MCP tool call through Permit MCP Gateway.                                                                                                       |
 
 Import these per file:
 
@@ -104,29 +104,29 @@ Admonitions: `:::note` for context, `:::tip` for a shortcut or example, `:::info
 
 Use these terms, spelled this way.
 
-| Term | Rule |
-|---|---|
-| **Permit.io** | On first mention on each page, and in titles where the company or product is meant. |
-| **Permit** | In running text after the first mention. |
-| **Permit Elements** | The product name. Describe it as "embeddable UI components". Individual components are "elements" (lowercase) or by name: "the User Management element". |
-| **Permit MCP Gateway** | The product name. Not "Agent Security MCP Gateway". "The gateway" is fine after first mention. |
-| **AI agents** | The section and the thing being secured. Not "AI security agents". |
-| **PDP** | Expand on first use on each page: "policy decision point (PDP)". The managed one is the **Cloud PDP**; self-hosted ones are **Edge PDPs** or container PDPs. |
-| **Nexus PDP** | The product name. "Permit Nexus PDP" on first mention, "Nexus PDP" after. A self-hosted PDP with an embedded on-disk database; a new deployment option, not a replacement for the Edge/container PDP. |
-| **PEP** | "policy enforcement point (PEP)" on first use. |
-| **OPAL** | "Open Policy Administration Layer (OPAL)" on first use. Open source. |
-| **OPA**, **Cedar** | "Open Policy Agent (OPA)"; "AWS Cedar" or "Cedar". |
-| **RBAC**, **ABAC**, **ReBAC** | Expand on first use: role-based, attribute-based, relationship-based access control. Note the capital B and lowercase e in ReBAC. |
-| **control plane**, **data plane** | Lowercase in running text. The control plane runs in Permit's cloud; the data plane (PDPs) runs in your network. |
-| **Policy Editor** | The UI screen, capitalized. |
-| **tenant**, **environment**, **project**, **workspace** | Lowercase in running text. |
-| **user** / **member** | Users are identities you check permissions for. Members are your team in the Permit dashboard. |
-| **API key** | Not "API Key", "secret key", or "SDK key". "environment API key" when the scope matters. |
-| **permit.check()** | In code formatting, with parentheses. |
-| **X** | The social network. Not Twitter. |
-| **SOC 2 Type II** | Always "attested" or "attestation". Never "certified" or "certification". |
-| **HIPAA** | Permit.io is HIPAA compliant; "HIPAA compliant" is the wording to use. Don't claim ISO 27001, PCI, or FedRAMP for Permit. |
-| **sign in** / **sign-in** | Verb / noun. Not "log into" in new copy. |
+| Term                                                    | Rule                                                                                                                                                                                                  |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Permit.io**                                           | On first mention on each page, and in titles where the company or product is meant.                                                                                                                   |
+| **Permit**                                              | In running text after the first mention.                                                                                                                                                              |
+| **Permit Elements**                                     | The product name. Describe it as "embeddable UI components". Individual components are "elements" (lowercase) or by name: "the User Management element".                                              |
+| **Permit MCP Gateway**                                  | The product name. Not "Agent Security MCP Gateway". "The gateway" is fine after first mention.                                                                                                        |
+| **AI agents**                                           | The section and the thing being secured. Not "AI security agents".                                                                                                                                    |
+| **PDP**                                                 | Expand on first use on each page: "policy decision point (PDP)". The managed one is the **Cloud PDP**; self-hosted ones are **Edge PDPs** or container PDPs.                                          |
+| **Nexus PDP**                                           | The product name. "Permit Nexus PDP" on first mention, "Nexus PDP" after. A self-hosted PDP with an embedded on-disk database; a new deployment option, not a replacement for the Edge/container PDP. |
+| **PEP**                                                 | "policy enforcement point (PEP)" on first use.                                                                                                                                                        |
+| **OPAL**                                                | "Open Policy Administration Layer (OPAL)" on first use. Open source.                                                                                                                                  |
+| **OPA**, **Cedar**                                      | "Open Policy Agent (OPA)"; "AWS Cedar" or "Cedar".                                                                                                                                                    |
+| **RBAC**, **ABAC**, **ReBAC**                           | Expand on first use: role-based, attribute-based, relationship-based access control. Note the capital B and lowercase e in ReBAC.                                                                     |
+| **control plane**, **data plane**                       | Lowercase in running text. The control plane runs in Permit's cloud; the data plane (PDPs) runs in your network.                                                                                      |
+| **Policy Editor**                                       | The UI screen, capitalized.                                                                                                                                                                           |
+| **tenant**, **environment**, **project**, **workspace** | Lowercase in running text.                                                                                                                                                                            |
+| **user** / **member**                                   | Users are identities you check permissions for. Members are your team in the Permit dashboard.                                                                                                        |
+| **API key**                                             | Not "API Key", "secret key", or "SDK key". "environment API key" when the scope matters.                                                                                                              |
+| **permit.check()**                                      | In code formatting, with parentheses.                                                                                                                                                                 |
+| **X**                                                   | The social network. Not Twitter.                                                                                                                                                                      |
+| **SOC 2 Type II**                                       | Always "attested" or "attestation". Never "certified" or "certification".                                                                                                                             |
+| **HIPAA**                                               | Permit.io is HIPAA compliant; "HIPAA compliant" is the wording to use. Don't claim ISO 27001, PCI, or FedRAMP for Permit.                                                                             |
+| **sign in** / **sign-in**                               | Verb / noun. Not "log into" in new copy.                                                                                                                                                              |
 
 ## Content quality rules (technical-docs-writing)
 
@@ -162,15 +162,15 @@ These add to the filler list in [Voice](#voice).
 
 A warning states the condition and the consequence.
 
-| Instead of | Write |
-|---|---|
-| Be careful with your API key. | Anyone with your environment API key can change that environment's policy through the Permit API. Load the key from an environment variable, and don't commit it. |
-| Be careful when renaming headings. | Renaming a heading changes its anchor. Links from other pages to the old anchor break, and `npm run build` fails. |
+| Instead of                         | Write                                                                                                                                                             |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Be careful with your API key.      | Anyone with your environment API key can change that environment's policy through the Permit API. Load the key from an environment variable, and don't commit it. |
+| Be careful when renaming headings. | Renaming a heading changes its anchor. Links from other pages to the old anchor break, and `pnpm run build` fails.                                                |
 
 ### Links
 
 - **Link text names the destination.** "See [Sync users](/how-to/sync-users)", never "click [here]" or "this [guide]".
-- **Never link to a sibling page without a file extension.** Netlify serves every page with a trailing slash, so `[Feature parity](./nexus-pdp-feature-parity)` on `/concepts/pdp/nexus-pdp/` resolves to `/concepts/pdp/nexus-pdp/nexus-pdp-feature-parity` and 404s. Use the root-relative route (`/concepts/pdp/nexus-pdp-feature-parity`) or the file (`./nexus-pdp-feature-parity.mdx`), which Docusaurus turns into an absolute URL. `npm run build` runs `links:relative` and fails on the extensionless form.
+- **Never link to a sibling page without a file extension.** Netlify serves every page with a trailing slash, so `[Feature parity](./nexus-pdp-feature-parity)` on `/concepts/pdp/nexus-pdp/` resolves to `/concepts/pdp/nexus-pdp/nexus-pdp-feature-parity` and 404s. Use the root-relative route (`/concepts/pdp/nexus-pdp-feature-parity`) or the file (`./nexus-pdp-feature-parity.mdx`), which Docusaurus turns into an absolute URL. `pnpm run build` runs `links:relative` and fails on the extensionless form.
 - **Link to the page that owns a topic** instead of repeating its steps. Copies drift: two pages with the same steps end up with two different sets of steps.
 
 ### Examples
@@ -198,18 +198,18 @@ These override the generic rules above.
 
 Score a page 0 to 2 on each dimension. A page is publishable with no zeroes and at least 16 of 20. A page is world-class at 18 or higher.
 
-| Dimension | 0 | 1 | 2 |
-|---|---|---|---|
-| Audience fit | Audience is unclear or mixed | Audience can be inferred | Primary reader and goal are explicit |
-| Task success | Reader cannot complete the task | Task works with outside context | Task is complete, ordered, and success is recognizable |
-| Content type discipline | Tutorial, how-to, reference, and explanation are muddled | Mostly one type with digressions | Structure matches the reader's goal |
-| Accuracy | Claims are unverified or stale | Mostly accurate with gaps | Claims are grounded in source truth |
-| Structure | Dense or hard to scan | Usable but uneven | Headings, lists, tables, and links form a clear map |
-| Examples | Missing, partial, or non-runnable | Useful but incomplete | Complete, realistic, and easy to adapt |
-| Terminology | Inconsistent or undefined terms | Minor inconsistency | Terms are defined and used consistently |
-| AI retrievability | Sections depend on hidden context | Some sections stand alone | Sections are self-contained and explicit |
-| Maintenance | Likely to rot or over-specifies volatile details | Some maintenance risk | Evergreen where possible and clear about volatile facts |
-| Style | Wordy, passive, product-centric | Clear with rough spots | Concise, active, reader-centered |
+| Dimension               | 0                                                        | 1                                | 2                                                       |
+| ----------------------- | -------------------------------------------------------- | -------------------------------- | ------------------------------------------------------- |
+| Audience fit            | Audience is unclear or mixed                             | Audience can be inferred         | Primary reader and goal are explicit                    |
+| Task success            | Reader cannot complete the task                          | Task works with outside context  | Task is complete, ordered, and success is recognizable  |
+| Content type discipline | Tutorial, how-to, reference, and explanation are muddled | Mostly one type with digressions | Structure matches the reader's goal                     |
+| Accuracy                | Claims are unverified or stale                           | Mostly accurate with gaps        | Claims are grounded in source truth                     |
+| Structure               | Dense or hard to scan                                    | Usable but uneven                | Headings, lists, tables, and links form a clear map     |
+| Examples                | Missing, partial, or non-runnable                        | Useful but incomplete            | Complete, realistic, and easy to adapt                  |
+| Terminology             | Inconsistent or undefined terms                          | Minor inconsistency              | Terms are defined and used consistently                 |
+| AI retrievability       | Sections depend on hidden context                        | Some sections stand alone        | Sections are self-contained and explicit                |
+| Maintenance             | Likely to rot or over-specifies volatile details         | Some maintenance risk            | Evergreen where possible and clear about volatile facts |
+| Style                   | Wordy, passive, product-centric                          | Clear with rough spots           | Concise, active, reader-centered                        |
 
 ## Before you open a pull request
 
@@ -221,4 +221,4 @@ Score a page 0 to 2 on each dimension. A page is publishable with no zeroes and 
 - [ ] The page has one primary reader and one content type, and a how-to or tutorial ends with a success check.
 - [ ] Every section makes sense when quoted alone: no "it", "this", or "above" without a noun.
 - [ ] Warnings state the condition and the consequence. Link text names the destination.
-- [ ] `npm run build` passes.
+- [ ] `pnpm run build` passes.
