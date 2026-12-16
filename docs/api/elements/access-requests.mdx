@@ -1,14 +1,14 @@
 ---
 sidebar_position: 9
 title: Access Request API
-description: "Create, list, review, approve, deny, and cancel access requests through the Permit Elements API as a user signed in to an element, over HTTP or with the Python SDK."
+description: "Create, list, review, approve, deny, and cancel access requests through the Permit Elements API as a user signed in to an element, over HTTP or with the Python or Node.js SDK."
 ---
 import CodeDropdown from "@site/src/components/elements/CodeDropdown";
 import code from "@site/src/components/elements/codeBlock.json";
 
 Manage access requests through the Permit Elements API from your own interface. This page is for developers who build a custom access request flow on top of Permit Elements, the embeddable UI components. A user asks for a role on a tenant, resource, or resource instance, and a reviewer approves or denies the request.
 
-The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. To call the same operations from a backend with your API key and no element user session, see [Access Request API with an API key](/api/elements/access-request-api). To send these requests from Python as the signed-in user, see [Call the access request endpoints with the Python SDK](#python-sdk).
+The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. To call the same operations from a backend with your API key and no element user session, see [Access Request API with an API key](/api/elements/access-request-api). To send these requests from Python or Node.js as the signed-in user, see [Call the access request endpoints with the Python SDK](#python-sdk) or [Call the access request endpoints with the Node.js SDK](#nodejs-sdk).
 
 ## Prerequisites
 
@@ -477,6 +477,75 @@ for request in pending.data:
 - **API key variant.** `permit.api.access_requests` calls the [API key variant](/api/elements/access-request-api) of these endpoints, with no login. Its `user_key` and `tenant_key` arguments name the user and the tenant that each call acts as.
 
 The blocking client, `permit.sync.Permit`, has the same methods. Call them without `await`.
+
+## Call the access request endpoints with the Node.js SDK \{#nodejs-sdk}
+
+In the Node.js SDK, `permit.elements.accessRequests` sends the requests on this page as the user of an Elements login. The methods need `permitio` 3.1.0 or later. The endpoints are early access: the methods and their types can change in a minor release.
+
+The first argument of each method names the element and the login. `elementsConfig` is the key or ID of the element. `elementsToken` is the user's Elements token: the `element_bearer_token` that `permit.elements.loginAs()` returns. The SDK sends the token in place of the session cookie and the API key. The API then applies the roles that the user has in the tenant of the login, and the permission levels that the element gives those roles.
+
+This example files a request as `alice` for the `auditor` role in the `acme` tenant, then approves the request as `bob`, a reviewer in the element. Replace `<YOUR_API_KEY>` with your environment API key, and `<ELEMENT_KEY>` with the key or ID of the element:
+
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit({ token: "<YOUR_API_KEY>" });
+
+async function signIn(userId: string) {
+  const login = await permit.elements.loginAs({ userId, tenantId: "acme" });
+  if (!login.element_bearer_token) {
+    throw new Error(`Login refused: ${login.error}`);
+  }
+  return { elementsConfig: "<ELEMENT_KEY>", elementsToken: login.element_bearer_token };
+}
+
+const alice = await signIn("alice");
+const filed = await permit.elements.accessRequests.create(alice, {
+  access_request_details: { tenant: "acme", role: "auditor" },
+  reason: "Audit",
+});
+
+const bob = await signIn("bob");
+await permit.elements.accessRequests.approve(bob, filed.id, { reviewer_comment: "Welcome" });
+```
+
+After the approval, `alice` has the `auditor` role in the `acme` tenant.
+
+To list the pending requests in the tenant, pass filters as the second argument:
+
+```ts
+const pending = await permit.elements.accessRequests.list(bob, {
+  status: "pending",
+  tenant: "acme",
+});
+for (const request of pending.data) {
+  console.log(request.id, request.requesting_user_email, request.access_request_details.role);
+}
+```
+
+### Node.js access request methods \{#nodejs-access-request-methods}
+
+In this table, `scope` is the object with `elementsConfig` and `elementsToken`. The last argument of `list()`, `approve()`, and `deny()` is optional.
+
+| Method | Endpoint | Returns |
+| --- | --- | --- |
+| `create(scope, { access_request_details, reason })` | `POST /access_requests` | `AccessRequestRead` |
+| `get(scope, accessRequestId)` | `GET /access_requests/{access_request_id}` | `AccessRequestRead` |
+| `list(scope, { status, tenant, role, resource, resourceInstance, page, perPage })` | `GET /access_requests` | `PaginatedResultAccessRequestList` |
+| `updateReviewer(scope, accessRequestId, { role, reviewer_comment })` | `PATCH /access_requests/{access_request_id}/reviewer` | `AccessRequestRead` |
+| `approve(scope, accessRequestId, { reviewer_comment })` | `PUT /access_requests/{access_request_id}/approve` | `AccessRequestApproved` |
+| `deny(scope, accessRequestId, { reviewer_comment })` | `PUT /access_requests/{access_request_id}/deny` | `AccessRequestDenied` |
+| `cancel(scope, accessRequestId)` | `PUT /access_requests/{access_request_id}/cancel` | `AccessRequestCanceled` |
+
+- **Keys.** Pass keys as they are, not percent-encoded. An empty key, or a key with a character that a URL path can't hold as it is, throws a `TypeError` before a request is sent.
+- **Token.** A missing or empty `elementsToken` throws a `TypeError` before a request is sent. The SDK doesn't keep the token, and shows `[REDACTED]` in its place in logs and errors. Keep the token, and the answer of `loginAs()`, out of your own logs.
+- **Request IDs.** `accessRequestId` is the `id` that `create()` and `list()` return.
+- **List filters.** Every field of the second `list()` argument is optional. `page` defaults to 1 and `perPage` to 100, the maximum. `resourceInstance` takes the instance's ID, or its key alone, such as `"readme"`, not `"document:readme"`. The API requires `resourceInstance` for an element of resource instances (ReBAC).
+- **Another role.** `approve()` grants the role that the request asks for, and takes no `role`. To grant another role, call `updateReviewer()` with the `role` first. The request stays pending. An earlier comment is removed when you leave out `reviewer_comment`.
+- **Environment.** The API key of the client must reach the environment of the login: use an environment API key, or a project or organization API key with the SDK's API context set to the environment. The requests go to the Permit API, even with `proxyFactsViaPdp` on.
+- **Errors.** For an error status, the SDK throws a [`PermitApiError`](/sdk/nodejs/configuration#errors), such as 401 when the token isn't a valid login, 403 when the user's permission level in the element doesn't allow the call, and 404 when there is no such element or request. When the API context isn't an environment, the SDK throws a `PermitContextError`.
+- **Retries.** With the [`retry` option](/sdk/nodejs/configuration#retries) on, the SDK can send `approve()`, `deny()`, and `cancel()` again. When the answer to the first request is lost, the repeated request throws a `PermitApiError` with status 403, although the change was made.
+- **API key variant.** `permit.api.accessRequests` calls the [API key variant](/api/elements/access-request-api#nodejs-sdk) of these endpoints, with no login.
 
 ## Related pages
 
