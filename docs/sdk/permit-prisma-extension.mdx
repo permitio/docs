@@ -173,7 +173,7 @@ Define an action such as `count` on the resource in Permit if your application r
 |---|---|
 | Resource type | The model name in snake case, for example `medical_record` for `MedicalRecord`, or the type that `resourceTypeMapping` sets. |
 | Resource key | The `id` in `where`, if it is a value. A query without one, such as `where: { postId: 5 }` or `where: { id: { in: [1, 2] } }`, is checked on the resource type. |
-| Resource attributes | For a `create`, the fields of `data`. For any other query, the values in `where`, such as `department: "cardiology"`. Filters, such as `{ gte: 5 }`, `OR`, and `NOT`, aren't sent. |
+| Resource attributes | For a `create`, the values in `data`. For any other query, the values in `where`, such as `department: "cardiology"` or `department: { equals: "cardiology" }`. Other filters, such as `{ gte: 5 }`, `OR`, and `NOT`, aren't sent, and neither are relations. |
 | Tenant | The tenant that `defaultTenant` sets. |
 
 To check a permission in another tenant, call [`$permit.check()`](#manual-permission-checks) with a `tenant` in the resource.
@@ -194,27 +194,39 @@ await db.medicalRecord.update({
 });
 ```
 
-Without `department` in `where`, the PDP denies this update, unless the resource instance `medical_record:rec-1` has the attribute in Permit.
+### How updates are checked
+
+An `update`, `updateMany`, `updateManyAndReturn`, or `upsert` must be allowed on the record before the write and on the record after it:
+
+1. The first check sends the values in `where`.
+2. If `data` writes other values, a second check sends the values in `where` with the values in `data` in their place. For an `upsert`, these are the values in `update`.
+3. For an `upsert`, a third check asks for the `create` action with the values in `create`.
+
+The query runs only if the PDP allows every check. If your policy lets authors update drafts only, an author can't publish a draft with an `update`, because the published record isn't a draft. To allow it, let authors update published records too.
+
+The second check leaves out a field whose value after the write isn't in the query, such as `views: { increment: 1 }`. If your policy uses the field, write its value: `views: 5` or `views: { set: 5 }`. If `data` writes a relation, the second check sends only the `id` and the values in `data`.
 
 ### How values reach the PDP
 
 | Prisma type | What the PDP gets |
 |---|---|
-| `BigInt`, `Decimal` | A number with all its digits. A check with a `Decimal` that is NaN or infinite throws a `PermitError`. |
-| `Float` | A number. NaN and infinite values are left out. |
+| `BigInt`, `Decimal` | A number with all its digits, also if you pass it as a string. |
+| `Float` | A number. |
 | `DateTime` | An ISO 8601 string. |
 | `Bytes` | A base64 string. |
 
-- **Pass numbers as numbers.** If you pass a `BigInt` or `Decimal` field as a string, it stays a string. The PDP orders every string above every number, so a condition such as `price >= 1000` is true for any string.
+- **NaN and infinite numbers can't be sent.** A check with one throws a `PermitError`.
 - **The PDP rounds decimals of more than 15 digits** before it compares them.
 
-### What automatic checks don't cover
+### What automatic checks cover
 
-- **Related records.** The extension checks the model that you query. It doesn't check the models that the query loads with `include` or `select`, or writes with a nested write.
-- **Raw queries.** `$queryRaw` and `$executeRaw` run without a check.
-- **The values that an `update` writes.** The check decides which records the user can update, not what the user can change them to.
-- **The records in a `createMany` list.** The check of a `createMany` with a list has no attributes.
-- **The tenant of the records.** The check runs in `defaultTenant`, but the query isn't limited to that tenant. Filter on your tenant field in `where`.
+Automatic checks cover the top-level model of a query. Use [`$permit.check()`](#manual-permission-checks) for the rest:
+
+- **Related records.** Check the records that a query loads with `include` or `select`, or writes with a nested write.
+- **Raw queries.** Check the user's permission before you call `$queryRaw` or `$executeRaw`.
+- **The records in a `createMany` list.** The automatic check covers the `create` action on the resource type. If your policy uses the attributes of each record, check each record.
+
+Checks run in `defaultTenant`. To limit a query to the records of one tenant, add your tenant field to `where`.
 
 A model whose ID field isn't named `id` is checked on its resource type only. Data filtering and resource sync don't work for it.
 
@@ -333,7 +345,7 @@ Each model in `fieldMasking` takes these keys:
 
 ### Limits of field masking
 
-- **Filters and sorting can reveal a hidden value.** `where`, `orderBy`, and `cursor` still work on a masked field. Don't let users filter or sort by masked fields in your API.
+- **Masking covers the result of a query, not its filters.** `where`, `orderBy`, and `cursor` use the stored value. Don't let users filter or sort by masked fields in your API.
 - **Permissions on a record need its `id`.** If you use `select`, include `id`, or only roles in the tenant count.
 - **ABAC conditions on a record don't count.** A field whose action is granted only through a condition on the record's attributes is hidden.
 - **Raw queries aren't masked.**
@@ -381,22 +393,23 @@ The extension sends one request to the Permit API when you create it, to test th
 
 ## Migrate from 0.0.x to 0.1.0 \{#migrate-from-0-0-x}
 
-In 0.0.x, `setUser()` stored one user for the whole Prisma client. Requests that ran at the same time could be checked as each other's user. Version 0.1.0 removes `setUser()`, and each request has its own user.
+Version 0.1.0 removes `setUser()`. Each request sets its own user with `$forUser()` or `withUser()`. Change your application in these places:
 
 1. Replace `prisma.$permit.setUser(user)` with `prisma.$forUser(user)`, and run the queries on the client that it returns. In a middleware, use [`withUser()`](#with-user).
-2. Find the queries that run without a user, such as background jobs. Version 0.0.x ran them without a check, and 0.1.0 throws a `PermitError`. Give each one a user, or exclude the model or operation.
+2. Find the queries that run without a user, such as background jobs. With automatic checks on, each of them throws a `PermitError`. Give each one a user, or exclude the model or operation.
 3. Replace `enableAutoSync` with `enableResourceSync`. JavaScript projects get no error for the old name, and nothing is synced until you change it.
-4. Delete `accessControlModel` and imports of `AccessControlModel`. In 0.0.x, `enableDataFiltering` had no effect unless `accessControlModel` was ReBAC. In 0.1.0, it always filters, so turn it off if your users have roles in the tenant only. See [Return only the records a user can read](#data-filtering).
-5. Put the attributes that your policy uses in `where`. Version 0.0.x checked an `update` with the values in `data`, and sent filters as attributes. See [What each check sends to the PDP](#what-each-check-sends-to-the-pdp).
-6. Find the queries on records that have no `id` in `where`. They are checked on the resource type, so the user needs a permission on the type, not on one record.
-7. Give the users who run an `upsert` the `create` permission as well as `update`.
-8. If you set `defaultTenant`, give your users their roles in that tenant. Version 0.0.x ran automatic checks and `filterQueryResults()` in the tenant `default`.
-9. Review the conditions on `Decimal` fields. Version 0.0.x sent a `Decimal` as text, so `price >= 1000` allowed any price, and `price <= 1000` refused every price.
-10. Update code that reads the result of `filterQueryResults()`. It returns the records that you pass, not `{ type, id, attributes }` objects.
-11. Import from `@permitio/permit-prisma` only. Paths inside `dist/` don't resolve.
-12. If your code uses the Node.js SDK directly, follow the [`permitio` 3 migration guide](https://github.com/permitio/permit-node/blob/main/MIGRATION.md).
+4. Delete `accessControlModel` and imports of `AccessControlModel`. `enableDataFiltering` filters with every policy model, so turn it off if your users have roles in the tenant only. See [Return only the records a user can read](#data-filtering).
+5. Put the attributes that your policy uses in `where`, as values. See [What each check sends to the PDP](#what-each-check-sends-to-the-pdp).
+6. Find the updates that write an attribute that your policy uses. The PDP must allow the record before and after the write. See [How updates are checked](#how-updates-are-checked).
+7. Find the queries on records that have no `id` in `where`. They are checked on the resource type, so the user needs a permission on the type, not on one record.
+8. Give the users who run an `upsert` the `create` permission as well as `update`.
+9. If you set `defaultTenant`, give your users their roles in that tenant. Automatic checks and `filterQueryResults()` run in it.
+10. A `Decimal` is sent as a number. Change a policy that compares it with text.
+11. Update code that reads the result of `filterQueryResults()`. It returns the records that you pass, not `{ type, id, attributes }` objects.
+12. Import from `@permitio/permit-prisma` only. Paths inside `dist/` don't resolve.
+13. If your code uses the Node.js SDK directly, follow the [`permitio` 3 migration guide](https://github.com/permitio/permit-node/blob/main/MIGRATION.md).
 
-With resource sync on, 0.1.0 checks a write once, before it runs. Version 0.0.x checked again after the write, and could report a denial for a change that the database already had.
+With resource sync on, the extension checks a write before it runs, and syncs it after it runs.
 
 ## Verify that the extension enforces permissions
 
