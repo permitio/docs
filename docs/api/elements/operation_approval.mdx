@@ -1,14 +1,14 @@
 ---
 sidebar_position: 2
 title: Operation Approval API
-description: "Create, list, review, approve, deny, and cancel operation approvals through the Permit Elements API as a user signed in to an element, over HTTP or with the Python or Node.js SDK."
+description: "Create, list, review, approve, deny, and cancel operation approvals through the Permit Elements API as a user signed in to an element, over HTTP or with the Python, Node.js, or Go SDK."
 ---
 import CodeDropdown from "@site/src/components/elements/CodeDropdown";
 import code from "@site/src/components/elements/codeBlock.json";
 
 Require approval before a user performs a sensitive operation, and manage those approvals through the Permit Elements API. This page is for developers who build a custom approval flow on top of Permit Elements, the embeddable UI components. A user requests approval for an operation on a resource, and a reviewer approves or denies the request.
 
-The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. If you already added a login route for the [Access Request API](/api/elements/access-requests#server-side-login-route), skip to [Operation approval endpoints](#api-requests). To send these requests from Python or Node.js as the signed-in user, see [Call the operation approval endpoints with the Python SDK](#python-sdk) or [Call the operation approval endpoints with the Node.js SDK](#nodejs-sdk).
+The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. If you already added a login route for the [Access Request API](/api/elements/access-requests#server-side-login-route), skip to [Operation approval endpoints](#api-requests). To send these requests from Python, Node.js, or Go as the signed-in user, see [Call the operation approval endpoints with the Python SDK](#python-sdk), [Call the operation approval endpoints with the Node.js SDK](#nodejs-sdk), or [Call the operation approval endpoints with the Go SDK](#go-sdk).
 
 :::note Related resources
 - For every endpoint and schema, see [Operation Approval](https://api.permit.io/v2/redoc#tag/Operation-Approval-(EAP)) in the API reference.
@@ -531,6 +531,118 @@ In this table, `scope` is the object with `elementsConfig` and `elementsToken`. 
 - **Creating.** `access_request_details` names the `tenant`, which must be the tenant of the login, the `resource`, and optionally the `resource_instance`, each by key or ID. The API creates the resource instance when no instance has that key, and creates an instance with a key of its own when you name none.
 - **Listing.** `list()` returns the operation approvals that the user may review. `page` defaults to 1 and `perPage` to 100, the maximum. Use `total_count` to find the last page, because a page can hold fewer approvals than `perPage`, or none.
 - **Reviewer comment.** `updateReviewer()` sets the `reviewer_comment`, and the approval stays pending. An earlier comment is removed when you leave out `reviewer_comment`.
+
+## Call the operation approval endpoints with the Go SDK \{#go-sdk}
+
+In the Go SDK, version 2.0.0 or later, `client.Elements` sends the requests on this page as the user of an Elements login. The endpoints are early access, so the API may change.
+
+Each method takes a `permit.ElementsSession`, which names the Operation Approval element, as `ElementsConfigKey`, and the user's Elements token, as `Token`. The token is the `ElementBearerToken` that `client.Elements.LoginAs()` returns.
+
+This example asks for approval as `alice` to run the `transfer-1` transfer in the `acme` tenant. Replace `<YOUR_API_KEY>` with your environment API key, and `<ELEMENT_KEY>` with the key or ID of the Operation Approval element:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/permitio/permit-golang/v2"
+	"github.com/permitio/permit-golang/v2/models"
+)
+
+func signIn(
+	ctx context.Context, client *permit.Client, user string,
+) (permit.ElementsSession, error) {
+	login, err := client.Elements.LoginAs(ctx,
+		models.UserLoginRequestInput{UserID: user, TenantID: "acme"})
+	if err != nil {
+		return permit.ElementsSession{}, err
+	}
+	if login.Error != "" {
+		return permit.ElementsSession{}, fmt.Errorf("login refused: %s", login.Error)
+	}
+	return permit.ElementsSession{
+		ElementsConfigKey: "<ELEMENT_KEY>",
+		Token:             login.ElementBearerToken,
+	}, nil
+}
+
+func main() {
+	client, err := permit.New(permit.WithAPIKey("<YOUR_API_KEY>"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+	ctx := context.Background()
+
+	alice, err := signIn(ctx, client, "alice")
+	if err != nil {
+		log.Fatal(err)
+	}
+	approval, err := client.Elements.CreateOperationApproval(ctx, alice,
+		models.OperationApprovalUserCreate{
+			Details: models.OperationApprovalCreateDetails{
+				Tenant:           "acme",
+				Resource:         "transfer",
+				ResourceInstance: "transfer-1",
+			},
+			Reason: "Pay the advertising supplier",
+		})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(approval.ID, approval.Status)
+}
+```
+
+The approval is pending. Assign a reviewer the `_Reviewer_` role on `transfer:transfer-1`, as [Assign a reviewer to each request](/embeddable-uis/element/operation-approval#new-operation-approval) shows. This function then approves the pending approvals on that transfer. `reviewer` is the session that `signIn()` returns for the reviewer, here `bob`:
+
+```go
+func approvePending(
+	ctx context.Context, client *permit.Client, reviewer permit.ElementsSession,
+) error {
+	page, err := client.Elements.ListOperationApprovals(ctx, reviewer,
+		&permit.OperationApprovalsListOptions{
+			Status:           models.RequestStatusPending,
+			Resource:         "transfer",
+			ResourceInstance: "transfer-1",
+		})
+	if err != nil {
+		return err
+	}
+	for _, approval := range page.Data {
+		if _, err := client.Elements.ApproveOperationApproval(ctx, reviewer, approval.ID,
+			models.OperationApprovalReview{ReviewerComment: "Go ahead"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+```
+
+After the approval, `alice` has the `_Approved_` role on `transfer:transfer-1`.
+
+### Go operation approval methods \{#go-operation-approval-methods}
+
+Every method takes a `context.Context` and a `permit.ElementsSession` as its first two arguments, which the table leaves out.
+
+| Method                                                                                   | Endpoint                                                     | Returns                                         |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------- |
+| `CreateOperationApproval(models.OperationApprovalUserCreate{})`                          | `POST /operation_approval`                                   | `*models.OperationApprovalRead`                 |
+| `GetOperationApproval(operationApprovalID)`                                              | `GET /operation_approval/{operation_approval_id}`            | `*models.OperationApprovalRead`                 |
+| `ListOperationApprovals(opts)`                                                           | `GET /operation_approval`                                    | `*permit.Page[models.OperationApprovalList]`    |
+| `AllOperationApprovals(opts)`                                                            | `GET /operation_approval`                                    | An iterator over `models.OperationApprovalList` |
+| `UpdateOperationApprovalReviewer(operationApprovalID, models.OperationApprovalReview{})` | `PATCH /operation_approval/{operation_approval_id}/reviewer` | `*models.OperationApprovalRead`                 |
+| `ApproveOperationApproval(operationApprovalID, models.OperationApprovalReview{})`        | `PUT /operation_approval/{operation_approval_id}/approve`    | `*models.OperationApprovalApproved`             |
+| `DenyOperationApproval(operationApprovalID, models.OperationApprovalReview{})`           | `PUT /operation_approval/{operation_approval_id}/deny`       | `*models.OperationApprovalDenied`               |
+| `CancelOperationApproval(operationApprovalID)`                                           | `PUT /operation_approval/{operation_approval_id}/cancel`     | `*models.OperationApprovalCanceled`             |
+
+- **Shared rules.** The keys, the token, the environment, the retries, and the errors work as for the access request methods. See [Call the access request endpoints with the Go SDK](/api/elements/access-requests#go-sdk).
+- **Creating.** `Details` names the `Tenant`, which must be the tenant of the login, the `Resource`, and optionally the `ResourceInstance`, each by key or ID. The API creates the resource instance when no instance has that key, and creates an instance with a key of its own when you name none.
+- **Listing.** The list methods take a `*permit.OperationApprovalsListOptions`, or `nil` for no filters, and return the operation approvals that the user may review. A page of `ListOperationApprovals()` can hold fewer approvals than you ask for, or none, while a later page holds more. To read every approval, use `AllOperationApprovals()`.
+- **Reviewer comment.** `UpdateOperationApprovalReviewer()` sets the `ReviewerComment`, and the approval stays pending.
 
 ## Related pages
 
