@@ -1,0 +1,266 @@
+---
+sidebar_position: 4.5
+title: Manage user groups with the Go SDK
+sidebar_label: Groups
+description: "Create groups with the Go SDK, add users, give a group a role on a resource instance, nest groups, and list groups and their members."
+---
+
+`client.Groups` gives a set of users the same access in Permit.io: assign a role to a group, and every member of the group gets that role, including users you add later. This page is for Go developers who manage relationship-based access control (ReBAC) groups from backend code.
+
+A group is a resource instance of a group resource type, in one tenant. Members get the group's roles through role derivation. [How groups work](/api/rebac/groups#key-features) describes the objects that Permit creates for a group.
+
+## Prerequisites
+
+- Version 2 of the Go SDK, and an environment API key. See [Configure the Go SDK](/sdk/golang/configuration).
+- A tenant for the group. The samples use the tenant `default`.
+- The users to add to the group. See [Sync a user with the Go SDK](/sdk/golang/user/SyncUser).
+- A resource with a resource role, and an instance of the resource in the group's tenant. The samples use the resource `document` with the actions `read` and `update`, its role `editor`, which grants both, and the instance `doc-1`. See [Create a resource with the Go SDK](/sdk/golang/resource/Create) and [Manage resource instances with the Go SDK](/sdk/golang/resource-instance/resource-instances).
+
+## Create a group, give it a role, and add a user \{#create-group}
+
+The example creates the group `engineering`, gives it the role `editor` on the document `doc-1`, and adds the user `john@permit.io`. Replace `<YOUR_API_KEY>` with your environment API key:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/permitio/permit-golang/v2"
+	"github.com/permitio/permit-golang/v2/models"
+)
+
+func main() {
+	client, err := permit.New(permit.WithAPIKey("<YOUR_API_KEY>"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := createEngineering(context.Background(), client); err != nil {
+		log.Print(err)
+	}
+}
+
+func createEngineering(ctx context.Context, client *permit.Client) error {
+	_, err := client.Groups.Create(ctx, models.GroupCreate{
+		GroupInstanceKey: "engineering",
+		GroupTenant:      "default",
+	})
+	if err != nil {
+		return err
+	}
+	_, err = client.Groups.AssignRole(ctx, "engineering", models.GroupAddRole{
+		Role:             "editor",
+		Resource:         "document",
+		ResourceInstance: "doc-1",
+		Tenant:           "default",
+	})
+	if err != nil {
+		return err
+	}
+	group, err := client.Groups.AssignUser(ctx, "engineering", "john@permit.io",
+		models.GroupAssignUser{Tenant: "default"})
+	if err != nil {
+		return err
+	}
+	fmt.Println(group.GroupInstanceKey, "has", len(group.Users), "user")
+	return nil
+}
+```
+
+The program prints `engineering has 1 user`.
+
+### Check a permission that a group grants \{#check-group-permission}
+
+After the policy decision point (PDP) has the change, a check for the user `john@permit.io`, the action `update`, and the document `doc-1` returns `true`:
+
+```go
+allowed, err := client.Check(ctx, permit.User{Key: "john@permit.io"}, "update",
+	permit.Resource{Type: "document", Key: "doc-1", Tenant: "default"})
+if err != nil {
+	return err
+}
+fmt.Println("allowed:", allowed)
+```
+
+The check must name the resource instance in `Key`, because the group has the role on that instance only. A check that names only the resource type doesn't use the group's role.
+
+## Name a group in a call \{#group-identifiers}
+
+`Groups.Create` takes the instance key alone, such as `marketing`, and the resource type in `GroupResourceTypeKey`. When you leave the type out, it is `group`. The `groupInstanceKey` parameter of every other method takes one of these values:
+
+| Value | Example | Finds |
+|---|---|---|
+| Instance key | `engineering` | A group of the default resource type `group` |
+| Resource type and instance key | `teams:marketing` | A group of any resource type |
+| Group ID | The `ID` field from `Groups.Get` or `Groups.List` | A group of any resource type |
+
+This example creates the group `marketing` with the resource type `teams` and then gets it:
+
+```go
+_, err := client.Groups.Create(ctx, models.GroupCreate{
+	GroupInstanceKey:     "marketing",
+	GroupResourceTypeKey: "teams",
+	GroupTenant:          "default",
+})
+if err != nil {
+	return err
+}
+group, err := client.Groups.Get(ctx, "teams:marketing")
+if err != nil {
+	return err
+}
+fmt.Println(group.ID, group.GroupTenant)
+```
+
+## Add and remove users \{#group-users}
+
+`Groups.AssignUser` adds a user to a group, and `Groups.RemoveUser` removes the user. Both take the user key or the user ID. A user who leaves the group loses the roles that come from the group:
+
+```go
+err := client.Groups.RemoveUser(ctx, "engineering", "john@permit.io",
+	models.GroupAssignUser{Tenant: "default"})
+if err != nil {
+	return err
+}
+```
+
+Set `Tenant` to the group's tenant. The Permit API needs the field but doesn't use it: the membership always applies in the group's own tenant, and Permit adds the user to that tenant if the user isn't in it.
+
+:::danger Check the group's tenant and the user's tenant in your app
+Permit doesn't check which tenants the user already belongs to. If your app lets the admins of a tenant add users to groups, an admin can add a user from another tenant, or add a user to another tenant's group. The user then gets every role that the group has. Before you call `Groups.AssignUser`, check in your app that the group and the user both belong to the admin's tenant.
+:::
+
+## Give a group a role and remove it \{#group-roles}
+
+`Groups.AssignRole` gives a group a role on one resource instance, and `Groups.RemoveRole` removes it. Both take a `models.GroupAddRole`, in which every field is required:
+
+| Field | Type | Description |
+|---|---|---|
+| `Role` | `string` | The key of the role. It must be a role of the resource type in `Resource`. |
+| `Resource` | `string` | The key of the resource type, such as `document`. |
+| `ResourceInstance` | `string` | The key of the resource instance alone, such as `doc-1`. The instance must be in the group's tenant. |
+| `Tenant` | `string` | The key of the group's tenant. |
+
+```go
+err := client.Groups.RemoveRole(ctx, "engineering", models.GroupAddRole{
+	Role:             "editor",
+	Resource:         "document",
+	ResourceInstance: "doc-1",
+	Tenant:           "default",
+})
+if err != nil {
+	return err
+}
+```
+
+## Nest groups \{#nest-groups}
+
+`Groups.AssignGroup` makes the members of one group members of another group. The first group is the one whose members join, and the `models.GroupAssignment` names the group they join. In this example, the members of `backend` become members of `engineering` and get the roles of `engineering`:
+
+```go
+_, err := client.Groups.Create(ctx, models.GroupCreate{
+	GroupInstanceKey: "backend",
+	GroupTenant:      "default",
+})
+if err != nil {
+	return err
+}
+_, err = client.Groups.AssignGroup(ctx, "backend",
+	models.GroupAssignment{GroupInstanceKey: "engineering"})
+if err != nil {
+	return err
+}
+```
+
+The assignment works in that direction only: the members of `engineering` get nothing from `backend`. If you swap the two groups, the members of `engineering` get the roles of `backend` instead.
+
+- **Resource type.** Both groups must have the same resource type.
+- **Group names.** `models.GroupAssignment` takes the instance key alone or the group ID. With a value such as `group:engineering`, the call returns `permit.ErrNotFound`.
+- **Children and parents.** The Permit API lists `engineering` as a child of `backend`, and `backend` as a parent of `engineering`.
+
+To undo the assignment, call `Groups.RemoveGroup` with the same arguments:
+
+```go
+err := client.Groups.RemoveGroup(ctx, "backend",
+	models.GroupAssignment{GroupInstanceKey: "engineering"})
+if err != nil {
+	return err
+}
+```
+
+## List groups, members, and roles \{#list-groups}
+
+Each list has a method that returns one page and a method that iterates over every page:
+
+| Returns | One page | Every page | Type of each item |
+|---|---|---|---|
+| The groups of the environment | `Groups.List` | `Groups.All` | `models.GroupReadSchema` |
+| The users of a group | `Groups.ListUsers` | `Groups.AllUsers` | `models.GroupUserReadSchema` |
+| The roles of a group | `Groups.ListRoles` | `Groups.AllRoles` | `models.GroupRoleReadSchema` |
+| The children of a group | `Groups.ListChildren` | `Groups.AllChildren` | `models.GroupReadSchema` |
+| The parents of a group | `Groups.ListParents` | `Groups.AllParents` | `models.GroupReadSchema` |
+
+The [Groups API](/api/rebac/groups#groups-api-endpoints) marks the endpoints for the users, roles, children, and parents of a group as early access, so the Permit API may change them.
+
+This example prints the groups of the tenant `default`, and then the users and the roles of the group `engineering`:
+
+```go
+for group, err := range client.Groups.All(ctx, &permit.GroupsListOptions{Tenant: "default"}) {
+	if err != nil {
+		return err
+	}
+	fmt.Println("group:", group.GroupResourceTypeKey, group.GroupInstanceKey)
+}
+for user, err := range client.Groups.AllUsers(ctx, "engineering", nil) {
+	if err != nil {
+		return err
+	}
+	fmt.Println("user:", user.Key)
+}
+for role, err := range client.Groups.AllRoles(ctx, "engineering", nil) {
+	if err != nil {
+		return err
+	}
+	fmt.Println("role:", role.Key, "on", role.Resource.Key, role.ResourceInstance.Key)
+}
+```
+
+`permit.GroupsListOptions` filters the groups by `Tenant`, `Resource`, and `Search`. [Lists and pagination](/sdk/golang/lists-and-pagination) describes pages, counts, and iterators for every list of the SDK.
+
+## Delete a group \{#delete-group}
+
+`Groups.Delete` deletes a group. The method returns `nil` when the environment has no such group, so a mistyped key also returns `nil` and deletes nothing:
+
+```go
+if err := client.Groups.Delete(ctx, "backend"); err != nil {
+	return err
+}
+```
+
+## Return values and errors of the group methods
+
+`Groups.Create`, `Groups.AssignUser`, `Groups.AssignRole`, and `Groups.AssignGroup` return a `*models.GroupRead` with the group's `GroupInstanceKey`, `GroupResourceTypeKey`, `GroupTenant`, `AssignedRoles`, and `Users`. `Users` has the IDs of the users, not their keys. `Groups.Get` returns a `*models.GroupReadSchema`, which has the group's `ID` and no users or roles. The remove and delete methods return only an `error`.
+
+If a call fails, the error is a `*permit.Error` with the HTTP status and the details of the reply. Check for a cause with `errors.Is`:
+
+| Sentinel error | Cause |
+|---|---|
+| `permit.ErrNotFound` | HTTP 404: the environment doesn't have an object that the call names. `Groups.Delete` returns `nil` instead. |
+| `permit.ErrConflict` | HTTP 409: for example, the group exists already. |
+| `permit.ErrValidation` | HTTP 422: a field failed validation. The `Validation` field of the `*permit.Error` lists the fields. |
+| `permit.ErrInvalidConfig` | The group or user argument is empty or holds a character that a URL path can't hold, such as `/`. The SDK sends no request. |
+| `permit.ErrUnauthorized`, `permit.ErrForbidden` | HTTP 401 or 403: the API key is invalid or has no access to the environment. |
+
+[Errors and retries](/sdk/golang/errors-and-retries) describes the error type and the retry rules.
+
+## Related pages
+
+- [Groups API](/api/rebac/groups)
+- [Assign a resource role to a user with the Go SDK](/sdk/golang/user/AssignResourceRole)
+- [Manage resource instances with the Go SDK](/sdk/golang/resource-instance/resource-instances)
+- [Role derivation in ReBAC](/how-to/build-policies/rebac/overview#role-derivation)
+- [GroupsService in the Go package reference](https://pkg.go.dev/github.com/permitio/permit-golang/v2#GroupsService)
