@@ -1,14 +1,14 @@
 ---
 sidebar_position: 9
 title: Access Request API
-description: "Create, list, review, approve, deny, and cancel access requests through the Permit Elements API as a user signed in to an element, over HTTP or with the Python or Node.js SDK."
+description: "Create, list, review, approve, deny, and cancel access requests through the Permit Elements API as a user signed in to an element, over HTTP or with the Python, Node.js, or Go SDK."
 ---
 import CodeDropdown from "@site/src/components/elements/CodeDropdown";
 import code from "@site/src/components/elements/codeBlock.json";
 
 Manage access requests through the Permit Elements API from your own interface. This page is for developers who build a custom access request flow on top of Permit Elements, the embeddable UI components. A user asks for a role on a tenant, resource, or resource instance, and a reviewer approves or denies the request.
 
-The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. To call the same operations from a backend with your API key and no element user session, see [Access Request API with an API key](/api/elements/access-request-api). To send these requests from Python or Node.js as the signed-in user, see [Call the access request endpoints with the Python SDK](#python-sdk) or [Call the access request endpoints with the Node.js SDK](#nodejs-sdk).
+The requests on this page run as a user signed in to an element, with the session that your server-side login route creates. To call the same operations from a backend with your API key and no element user session, see [Access Request API with an API key](/api/elements/access-request-api). To send these requests from Python, Node.js, or Go as the signed-in user, see [Call the access request endpoints with the Python SDK](#python-sdk), [Call the access request endpoints with the Node.js SDK](#nodejs-sdk), or [Call the access request endpoints with the Go SDK](#go-sdk).
 
 ## Prerequisites
 
@@ -546,6 +546,123 @@ In this table, `scope` is the object with `elementsConfig` and `elementsToken`. 
 - **Errors.** For an error status, the SDK throws a [`PermitApiError`](/sdk/nodejs/configuration#errors), such as 401 when the token isn't a valid login, 403 when the user's permission level in the element doesn't allow the call, and 404 when there is no such element or request. When the API context isn't an environment, the SDK throws a `PermitContextError`.
 - **Retries.** With the [`retry` option](/sdk/nodejs/configuration#retries) on, the SDK can send `approve()`, `deny()`, and `cancel()` again. When the answer to the first request is lost, the repeated request throws a `PermitApiError` with status 403, although the change was made.
 - **API key variant.** `permit.api.accessRequests` calls the [API key variant](/api/elements/access-request-api#nodejs-sdk) of these endpoints, with no login.
+
+## Call the access request endpoints with the Go SDK \{#go-sdk}
+
+In the Go SDK, version 2.0.0 or later, `client.Elements` sends the requests on this page as the user of an Elements login. The endpoints are early access, so the API may change.
+
+Each method takes a `permit.ElementsSession`, which names the element and the login. `ElementsConfigKey` is the key or ID of the element. `Token` is the user's Elements token: the `ElementBearerToken` that `client.Elements.LoginAs()` returns. The SDK sends the token in place of the session cookie and the API key. The API then applies the roles that the user has in the tenant of the login, and the permission levels that the element gives those roles.
+
+This example files a request as `alice` for the `auditor` role in the `acme` tenant, then approves the request as `bob`, a reviewer in the element. Replace `<YOUR_API_KEY>` with your environment API key, and `<ELEMENT_KEY>` with the key or ID of the element:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/permitio/permit-golang/v2"
+	"github.com/permitio/permit-golang/v2/models"
+)
+
+func signIn(
+	ctx context.Context, client *permit.Client, user string,
+) (permit.ElementsSession, error) {
+	login, err := client.Elements.LoginAs(ctx,
+		models.UserLoginRequestInput{UserID: user, TenantID: "acme"})
+	if err != nil {
+		return permit.ElementsSession{}, err
+	}
+	if login.Error != "" {
+		return permit.ElementsSession{}, fmt.Errorf("login refused: %s", login.Error)
+	}
+	return permit.ElementsSession{
+		ElementsConfigKey: "<ELEMENT_KEY>",
+		Token:             login.ElementBearerToken,
+	}, nil
+}
+
+func main() {
+	client, err := permit.New(permit.WithAPIKey("<YOUR_API_KEY>"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+	ctx := context.Background()
+
+	alice, err := signIn(ctx, client, "alice")
+	if err != nil {
+		log.Fatal(err)
+	}
+	filed, err := client.Elements.CreateAccessRequest(ctx, alice, models.AccessRequestUserCreate{
+		Details: models.AccessRequestCreateDetails{Tenant: "acme", Role: "auditor"},
+		Reason:  "Audit",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	bob, err := signIn(ctx, client, "bob")
+	if err != nil {
+		log.Fatal(err)
+	}
+	approved, err := client.Elements.ApproveAccessRequest(ctx, bob, filed.ID,
+		models.AccessRequestReview{ReviewerComment: "Welcome"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(approved.Status) // approved
+}
+```
+
+After the approval, `alice` has the `auditor` role in the `acme` tenant.
+
+To read the pending requests in the tenant, pass filters to `AllAccessRequests()`, which returns an iterator over every page. `reviewer` is the session that `signIn()` returns for `bob`:
+
+```go
+func printPending(
+	ctx context.Context, client *permit.Client, reviewer permit.ElementsSession,
+) error {
+	pending := &permit.ElementsAccessRequestsListOptions{
+		Status: models.RequestStatusPending,
+		Tenant: "acme",
+	}
+	for request, err := range client.Elements.AllAccessRequests(ctx, reviewer, pending) {
+		if err != nil {
+			return err
+		}
+		fmt.Println(request.ID, request.RequestingUserEmail, request.Details.Role)
+	}
+	return nil
+}
+```
+
+### Go access request methods \{#go-access-request-methods}
+
+Every method takes a `context.Context` and a `permit.ElementsSession` as its first two arguments, which the table leaves out.
+
+| Method                                                                       | Endpoint                                              | Returns                                     |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------- |
+| `CreateAccessRequest(models.AccessRequestUserCreate{})`                      | `POST /access_requests`                               | `*models.AccessRequestRead`                 |
+| `GetAccessRequest(accessRequestID)`                                          | `GET /access_requests/{access_request_id}`            | `*models.AccessRequestRead`                 |
+| `ListAccessRequests(opts)`                                                   | `GET /access_requests`                                | `*permit.Page[models.AccessRequestList]`    |
+| `AllAccessRequests(opts)`                                                    | `GET /access_requests`                                | An iterator over `models.AccessRequestList` |
+| `UpdateAccessRequestReviewer(accessRequestID, models.AccessRequestReview{})` | `PATCH /access_requests/{access_request_id}/reviewer` | `*models.AccessRequestRead`                 |
+| `ApproveAccessRequest(accessRequestID, models.AccessRequestReview{})`        | `PUT /access_requests/{access_request_id}/approve`    | `*models.AccessRequestApproved`             |
+| `DenyAccessRequest(accessRequestID, models.AccessRequestReviewDeny{})`       | `PUT /access_requests/{access_request_id}/deny`       | `*models.AccessRequestDenied`               |
+| `CancelAccessRequest(accessRequestID)`                                       | `PUT /access_requests/{access_request_id}/cancel`     | `*models.AccessRequestCanceled`             |
+
+- **Keys and IDs.** `ElementsConfigKey` takes the element's key or ID: a UUID, or a string of ASCII letters, digits, and the characters `|@+-._`, other than `.` and `..`. `accessRequestID` is the `ID` of a request that the methods return. Any other value returns an error that matches `permit.ErrInvalidConfig`, and the SDK sends nothing.
+- **Token.** A token that is empty or shorter than 12 characters, or one with a space, a control character, or a non-ASCII character, returns an error that matches `permit.ErrInvalidConfig`, and the SDK sends nothing. `Token` is a `models.Secret`, which prints `[REDACTED]`. The SDK doesn't keep the token, and shows `[REDACTED]` in its place in logs and errors.
+- **Refused logins.** Check `login.Error` before you use the token: the API answers a refused login, such as one made with a read-only API key, with status 200, and `LoginAs()` then returns no error.
+- **List filters.** `ListAccessRequests()` and `AllAccessRequests()` take a `*permit.ElementsAccessRequestsListOptions`, or `nil` for no filters. Set `Tenant` to the tenant of the login in every call. `ResourceInstance` takes the instance's ID, or its key alone, such as `"readme"`, not `"document:readme"`. The API requires `ResourceInstance` for an element of resource instances (ReBAC) and ignores it for an element of tenants. `ListAccessRequests()` returns 30 requests a page by default, and at most 100.
+- **Another role.** `ApproveAccessRequest()` grants the role that the request asks for, and returns an error for a review that sets `Role`. To grant another role, call `UpdateAccessRequestReviewer()` with the `Role` first. The request stays pending.
+- **Environment.** The API key of the client must reach the environment of the login: use an environment API key with write or admin access, which `LoginAs()` needs. The requests go to the Permit API, even with `permit.WithFactsViaPDP()`.
+- **Errors.** For an error status, the SDK returns a `*permit.Error`, which matches `permit.ErrUnauthorized` when the token isn't a valid login, `permit.ErrForbidden` when the user's permission level in the element doesn't allow the call, and `permit.ErrNotFound` when there is no such element or request. See [Errors and retries in the Go SDK](/sdk/golang/errors-and-retries).
+- **Retries.** The SDK sends `ApproveAccessRequest()`, `DenyAccessRequest()`, and `CancelAccessRequest()` again after a failed connection or a status of 500, 502, 503, or 504. When the answer to the first request is lost, the repeated request returns an error that matches `permit.ErrForbidden`, although the change was made.
+- **API key variant.** `client.AccessRequests` calls the [API key variant](/api/elements/access-request-api#go-sdk) of these endpoints, with no login.
 
 ## Related pages
 
