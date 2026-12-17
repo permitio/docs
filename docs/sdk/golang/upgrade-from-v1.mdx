@@ -1,0 +1,404 @@
+---
+sidebar_position: 1.1
+title: Upgrade the Go SDK from v1 to v2
+sidebar_label: Upgrade from v1
+description: "Move a Go application from permit-golang v1 to v2: the module path, the changes the compiler doesn't report, and a v1-to-v2 table of the common calls."
+---
+
+Version 2 of the Permit.io Go SDK is a separate Go module with one client package in place of the v1 packages. This page is for Go developers whose application imports `github.com/permitio/permit-golang/pkg/...`. It covers the steps of the upgrade, the changes that the compiler doesn't report, and the v2 replacement of the common v1 calls. The [migration guide](https://github.com/permitio/permit-golang/blob/master/MIGRATION.md) in the SDK repository lists every change.
+
+| | Version 1 | Version 2 |
+|---|---|---|
+| Module | `github.com/permitio/permit-golang` | `github.com/permitio/permit-golang/v2` |
+| Go version | 1.19 or later | 1.26.0 or later |
+| Packages | `pkg/permit`, `pkg/config`, `pkg/enforcement`, `pkg/api`, `pkg/errors`, `pkg/models` | `github.com/permitio/permit-golang/v2` (package `permit`) and `github.com/permitio/permit-golang/v2/models` |
+| Logging | zap | `log/slog` from the Go standard library |
+
+## Upgrade an application \{#upgrade}
+
+1. Run `go version`. Version 2 needs Go 1.26.0 or later. With an older version of Go, `go get` fails, or downloads a newer Go toolchain when your `GOTOOLCHAIN` setting allows it.
+2. Make sure that your application builds and passes its tests with version 1, and commit that state.
+3. Add version 2 to your module:
+
+   ```bash
+   go get github.com/permitio/permit-golang/v2
+   ```
+
+4. Change the imports. The packages under `github.com/permitio/permit-golang/pkg/` become `github.com/permitio/permit-golang/v2`, and `pkg/models` becomes `github.com/permitio/permit-golang/v2/models`.
+5. Run `go build ./...`, and fix each error with [v1 calls and their v2 replacements](#calls).
+6. Go through [Changes that the compiler doesn't report](#silent-changes).
+7. Remove version 1, and check the result:
+
+   ```bash
+   go mod tidy
+   go vet ./...
+   go test ./...
+   go list -m all | grep permit-golang
+   ```
+
+   When no package imports version 1, the last command prints only the line of `github.com/permitio/permit-golang/v2`.
+
+To let a coding agent do the upgrade, give it the [permit-golang-v2-migration skill](https://github.com/permitio/permit-golang/tree/master/skills/permit-golang-v2-migration) from the SDK repository. The skill has a scanner that lists each use of version 1 in your code, with the entry of the migration guide that replaces it.
+
+## Stay on version 1 until you upgrade \{#stay-on-v1}
+
+A build that requires version 1 keeps working, because the Go module proxy keeps every published version. Until you upgrade, use the latest v1.3.x release:
+
+```bash
+go get github.com/permitio/permit-golang@v1.3
+```
+
+Fixes, including security fixes, are released for version 2. See the [security policy of the SDK](https://github.com/permitio/permit-golang/blob/master/SECURITY.md) for the supported versions.
+
+## Use both versions side by side \{#side-by-side}
+
+Version 1 and version 2 are separate modules, so one application can require both and move one package at a time. Both packages are named `permit`. In a file that needs both, give the v1 import another name:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/permitio/permit-golang/pkg/config"
+	"github.com/permitio/permit-golang/pkg/enforcement"
+	permitv1 "github.com/permitio/permit-golang/pkg/permit"
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	apiKey := os.Getenv("PERMIT_API_KEY")
+
+	oldClient := permitv1.NewPermit(config.NewConfigBuilder(apiKey).Build())
+	before, err := oldClient.Check(enforcement.UserBuilder("john@permit.io").Build(), "read",
+		enforcement.ResourceBuilder("document").Build())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	client, err := permit.New(permit.WithAPIKey(apiKey))
+	if err != nil {
+		log.Fatal(err)
+	}
+	after, err := client.Check(context.Background(), permit.User{Key: "john@permit.io"}, "read",
+		permit.Resource{Type: "document"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("v1:", before, "v2:", after)
+}
+```
+
+Both clients ask the same PDP with the same API key, so the program prints the same decision twice, such as `v1: true v2: true`.
+
+## Changes that the compiler doesn't report \{#silent-changes}
+
+Code that compiles with version 2 can still behave differently. Check each of these changes:
+
+| Subject | Version 1 | Version 2 |
+|---|---|---|
+| Retries | Each request is sent once. | A failed request is sent again, up to 3 times, when a second request is safe. To send each request once, use `permit.WithRetry(permit.RetryPolicy{})`. See [Retries](/sdk/golang/errors-and-retries#retries). |
+| Timeout | 5 seconds for each request. | 30 seconds for the whole call, including its retries. Change the limit with `permit.WithTimeout()`. |
+| Environment variables | The SDK reads none. | `permit.New()` reads `PERMIT_API_KEY`, `PERMIT_API_URL`, and `PERMIT_PDP_URL` when no option gives the setting. |
+| Deleting an object that doesn't exist | `Delete` returns an error. | `Delete` returns `nil`. Call `Get` first when a mistyped key must fail. |
+| Numbers in attributes | `float64` | `json.Number`. A type assertion such as `value.(float64)` fails. See [Numbers in attributes](#json-number). |
+| Logs | A zap production logger writes to standard error. | No logs without `permit.WithLogger()`. |
+| A PDP reply without a decision | `Check` returns `false` and no error for a reply such as `{}`. | `Check` returns an error that matches `permit.ErrMalformedDecision`. |
+| Keys in a path | A key that holds `/`, `?`, `#`, `%`, or a backslash is sent escaped. | The call returns an error that matches `permit.ErrInvalidConfig` and sends no request. |
+| Request headers | The `User-Agent` is `OpenAPI-Generator/1.0.0/go` for the Permit API. | The `User-Agent` is `permit-golang/<version> (<Go version>)`. Change a proxy or a firewall rule that matches the old value. |
+
+Some v1 calls never did what their documentation said. For example, `Roles.AddParentRole` always failed, and `WithProxyFactsViaPDP(true)` didn't send the writes through the PDP from v1.2.8 on. The migration guide lists them in [Calls that could never work in v1](https://github.com/permitio/permit-golang/blob/master/MIGRATION.md#calls-that-could-never-work-in-v1).
+
+## v1 calls and their v2 replacements \{#calls}
+
+In these tables, `permitClient` is the v1 client and `client` is the v2 client. Every v2 call takes a `context.Context` first.
+
+### Client and configuration \{#calls-client}
+
+| Version 1 | Version 2 |
+|---|---|
+| `permit.NewPermit(config.NewConfigBuilder(key).Build())` | `permit.New(permit.WithAPIKey(key))`, which also returns an error |
+| `WithPdpUrl(url)` | `permit.WithPDPURL(url)` |
+| `WithApiUrl(url)` | `permit.WithAPIURL(url)` |
+| `WithTimeout(duration)` | `permit.WithTimeout(duration)`, for the whole call |
+| `WithHTTPClient(httpClient)` | `permit.WithHTTPClient(httpClient)` |
+| `WithLogger(zapLogger)`, `WithDebug(true)` | `permit.WithLogger(logger)` with a `*slog.Logger` at the debug level |
+| `WithProxyFactsViaPDP(true)` | `permit.WithFactsViaPDP()` |
+| `WithFactsSyncTimeout(duration)` | `permit.WithWaitForSync(duration)` |
+| `permitClient.Api.SetContext(ctx, project, environment)` | `permit.WithScope(project, environment)`, or `client.WithScope(project, environment)` for another client |
+| `WithOpaUrl(url)` | None. Send the checks to a container PDP with `permit.WithPDPURL(url)`. |
+
+### Permission checks \{#calls-checks}
+
+| Version 1 | Version 2 |
+|---|---|
+| `permitClient.Check(user, action, resource)` | `client.Check(ctx, user, action, resource)` |
+| `enforcement.UserBuilder(key).WithAttributes(attributes).Build()` | `permit.User{Key: key, Attributes: attributes}` |
+| `enforcement.ResourceBuilder(type).WithKey(key).WithTenant(tenant).Build()` | `permit.Resource{Type: type, Key: key, Tenant: tenant}` |
+| `WithID(id)` of the resource | The `Key` field of `permit.Resource` |
+| `permitClient.BulkCheck(requests...)` | `client.BulkCheck(ctx, requests)` with a `[]permit.CheckRequest` |
+| `permitClient.FilterObjects(user, action, context, resources...)` | `permit.FilterObjects(ctx, client, items, check)`, where `check` returns the `permit.CheckRequest` of one item |
+| `permitClient.GetUserPermissions(user, tenants...)` | `client.UserPermissions(ctx, user, permit.WithTenants(tenants...))` |
+| `permitClient.AllTenantsCheck(user, action, resource)` | `client.AllTenantsCheck(ctx, user, action, resource)` |
+
+### Users, tenants, and roles \{#calls-api}
+
+The v1 services under `permitClient.Api` are fields of the v2 client: `permitClient.Api.Tenants` becomes `client.Tenants`. `Create`, `Update`, and `Delete` keep their names.
+
+| Version 1 | Version 2 |
+|---|---|
+| `permitClient.SyncUser(ctx, user)`, `Api.Users.SyncUser(ctx, user)` | `client.Users.Sync(ctx, user)`. The result has the user in `User`, and `Created`. |
+| `Api.Users.GetByKey(ctx, key)`, `Api.Users.GetById(ctx, id)` | `client.Users.Get(ctx, key)`, with a key or an ID. The same applies to the other services. |
+| `Api.Users.List(ctx, page, perPage)` | `client.Users.List(ctx, options)` for one page, or `client.Users.All(ctx, options)` for every page |
+| `Api.Users.AssignRole(ctx, user, role, tenant)` | `client.Users.AssignRole(ctx, user, models.UserRoleCreate{Role: role, Tenant: tenant})` |
+| `Api.Users.AssignResourceRole(ctx, user, role, tenant, instance)` | `client.Users.AssignRole` with `ResourceInstance: instance` in the `models.UserRoleCreate` |
+| `Api.Users.UnassignRole(ctx, user, role, tenant)` | `client.Users.UnassignRole(ctx, user, models.UserRoleRemove{Role: role, Tenant: tenant})`, which returns only an error |
+| `Api.Users.GetAssignedRoles(ctx, user, tenant, page, perPage)` | `client.RoleAssignments.List(ctx, &permit.RoleAssignmentsListOptions{Users: []string{user}, Tenants: []string{tenant}})` |
+| `Api.Tenants.ListTenantUsers(ctx, tenant, page, perPage)` | `client.Tenants.ListUsers(ctx, tenant, options)`, or `client.Tenants.AllUsers(ctx, tenant, options)` |
+| `Api.Roles.BulkAssignRole(ctx, assignments)`, `Api.Roles.BulkUnAssignRole(ctx, unassignments)` | `client.RoleAssignments.BulkAssign(ctx, assignments, options)`, `client.RoleAssignments.BulkUnassign(ctx, unassignments)` |
+| `Api.Roles.AddParentRole(ctx, role, parent)` | `client.Roles.Update` with the parents in `Extends` |
+
+### Models \{#calls-models}
+
+| Version 1 | Version 2 |
+|---|---|
+| A constructor and setters, such as `models.NewUserCreate(key)` and `SetEmail(email)` | A struct literal, such as `models.UserCreate{Key: key, Email: email}` |
+| A getter, such as `user.GetEmail()` | The field, such as `user.Email` |
+| A pointer to an optional value, such as a `*string` | A plain value, which is empty when the reply has none |
+| `Id`, `TenantId`, `EnvironmentId` | `ID`, `TenantID`, `EnvironmentID` |
+| A field of an update, which can't be cleared | `models.Some(value)` sends the value, `models.Null[string]()` clears the field, and an unset field stays as it is |
+
+### Errors \{#calls-errors}
+
+| Version 1 | Version 2 |
+|---|---|
+| `errors.PermitError` | `*permit.Error` |
+| `ErrorCode == errors.NotFound` | `errors.Is(err, permit.ErrNotFound)` |
+| `ErrorCode == errors.Conflict` or `errors.DuplicateEntity` | `errors.Is(err, permit.ErrConflict)` |
+| `ErrorCode == errors.Unauthorized` | `errors.Is(err, permit.ErrUnauthorized)` |
+| `ErrorCode == errors.ForbiddenAccess` | `errors.Is(err, permit.ErrForbidden)` |
+| `ErrorCode == errors.UnprocessableEntityError` | `errors.Is(err, permit.ErrValidation)`, with the fields in `Validation` |
+| `ResponseBody`, a string | `Body`, a `[]byte` |
+
+In the version 1 column, `errors` is the package `github.com/permitio/permit-golang/pkg/errors`. In the version 2 column, `errors` is the package of the Go standard library.
+
+## Before and after \{#before-and-after}
+
+Each pair of samples does the same task. The v2 samples are the body of a function that returns an `error` and has a `ctx` of type `context.Context`.
+
+### Create a client and check a permission \{#example-check}
+
+Version 1:
+
+```go go-v1
+permitClient := permit.NewPermit(
+	config.NewConfigBuilder("<YOUR_API_KEY>").
+		WithPdpUrl("http://localhost:7766").
+		Build(),
+)
+user := enforcement.UserBuilder("john@permit.io").Build()
+resource := enforcement.ResourceBuilder("document").WithTenant("acme-corp").Build()
+allowed, err := permitClient.Check(user, "read", resource)
+if err != nil {
+	return err
+}
+fmt.Println("allowed:", allowed)
+```
+
+Version 2:
+
+```go
+client, err := permit.New(
+	permit.WithAPIKey("<YOUR_API_KEY>"),
+	permit.WithPDPURL("http://localhost:7766"),
+)
+if err != nil {
+	return err
+}
+defer client.Close()
+
+allowed, err := client.Check(ctx,
+	permit.User{Key: "john@permit.io"},
+	"read",
+	permit.Resource{Type: "document", Tenant: "acme-corp"},
+)
+if err != nil {
+	return err
+}
+fmt.Println("allowed:", allowed)
+```
+
+### Sync a user and assign a role \{#example-sync}
+
+Version 1 needs two calls:
+
+```go go-v1
+user := models.NewUserCreate("john@permit.io")
+user.SetEmail("john@permit.io")
+user.SetFirstName("John")
+if _, err := permitClient.SyncUser(ctx, *user); err != nil {
+	return err
+}
+_, err := permitClient.Api.Users.AssignRole(ctx, "john@permit.io", "viewer", "acme-corp")
+return err
+```
+
+Version 2 can send the role with the user. The role is added to the roles that the user has:
+
+```go
+_, err := client.Users.Sync(ctx, models.UserCreate{
+	Key:             "john@permit.io",
+	Email:           "john@permit.io",
+	FirstName:       "John",
+	RoleAssignments: []models.UserRoleCreate{{Role: "viewer", Tenant: "acme-corp"}},
+})
+return err
+```
+
+### Update a user \{#example-update}
+
+Version 1:
+
+```go go-v1
+update := models.NewUserUpdate()
+update.SetFirstName("Johnny")
+_, err := permitClient.Api.Users.Update(ctx, "john@permit.io", *update)
+return err
+```
+
+Version 2 can also clear a field. This update sets the first name, removes the last name, and keeps the other fields:
+
+```go
+_, err := client.Users.Update(ctx, "john@permit.io", models.UserUpdate{
+	FirstName: models.Some("Johnny"),
+	LastName:  models.Null[string](),
+})
+return err
+```
+
+### Read every page of a list \{#example-list}
+
+Version 1:
+
+```go go-v1
+for page := 1; ; page++ {
+	users, err := permitClient.Api.Users.List(ctx, page, 100)
+	if err != nil {
+		return err
+	}
+	for _, user := range users {
+		fmt.Println(user.Key)
+	}
+	if len(users) < 100 {
+		return nil
+	}
+}
+```
+
+Version 2 reads the pages in a `range` loop:
+
+```go
+for user, err := range client.Users.All(ctx, nil) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(user.Key)
+}
+```
+
+See [Lists and pagination in the Go SDK](/sdk/golang/lists-and-pagination).
+
+### Handle a missing object \{#example-errors}
+
+Version 1, where `permiterrors` is the package `github.com/permitio/permit-golang/pkg/errors`:
+
+```go go-v1
+user, err := permitClient.Api.Users.Get(ctx, "john@permit.io")
+var permitErr permiterrors.PermitError
+if errors.As(err, &permitErr) && permitErr.ErrorCode == permiterrors.NotFound {
+	fmt.Println("no such user")
+	return nil
+}
+if err != nil {
+	return err
+}
+fmt.Println(user.GetEmail())
+```
+
+Version 2:
+
+```go
+user, err := client.Users.Get(ctx, "john@permit.io")
+if errors.Is(err, permit.ErrNotFound) {
+	fmt.Println("no such user")
+	return nil
+}
+if err != nil {
+	return err
+}
+fmt.Println(user.Email)
+```
+
+See [Handle errors and retries in the Go SDK](/sdk/golang/errors-and-retries).
+
+### Numbers in attributes \{#json-number}
+
+Version 1 decodes a number in an attribute as a `float64`. Version 2 keeps the number as a `json.Number`, from the package `encoding/json`, so a large integer keeps every digit:
+
+```go
+user, err := client.Users.Get(ctx, "john@permit.io")
+if err != nil {
+	return err
+}
+if number, ok := user.Attributes["age"].(json.Number); ok {
+	age, err := number.Int64()
+	if err != nil {
+		return err
+	}
+	fmt.Println("age:", age)
+}
+```
+
+### Keep logging with zap \{#zap}
+
+Version 2 logs to a `*slog.Logger`. An application that logs with zap can pass its logger through `zapslog`, a package of the experimental module `go.uber.org/zap/exp`:
+
+```go
+package main
+
+import (
+	"log"
+	"log/slog"
+
+	"github.com/permitio/permit-golang/v2"
+	"go.uber.org/zap"
+	"go.uber.org/zap/exp/zapslog"
+)
+
+func main() {
+	zapLogger, err := zap.NewProduction()
+	if err != nil {
+		log.Fatal(err)
+	}
+	client, err := permit.New(
+		permit.WithLogger(slog.New(zapslog.NewHandler(zapLogger.Core()))),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+}
+```
+
+The client logs each request at the debug level, which a zap production logger drops. Use a zap logger at the debug level to see the requests.
+
+## Next steps
+
+- [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+- [Configure the Go SDK](/sdk/golang/configuration).
+- [Handle errors and retries in the Go SDK](/sdk/golang/errors-and-retries).
+- [Migration guide](https://github.com/permitio/permit-golang/blob/master/MIGRATION.md): every v1 identifier and its replacement.
+- [Changelog of the Go SDK](https://github.com/permitio/permit-golang/blob/master/CHANGELOG.md).

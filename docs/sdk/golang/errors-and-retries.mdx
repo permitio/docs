@@ -1,0 +1,234 @@
+---
+sidebar_position: 1.3
+title: Handle errors and retries in the Go SDK
+sidebar_label: Errors and retries
+description: "Tell a failed check from a denial in the Go SDK, match errors with errors.Is, read permit.Error, set deadlines, and control retries."
+---
+
+Every call of the Permit.io Go SDK returns an `error`. This page is for Go developers who decide what their application does when a permission check or a write fails. It describes version 2 of the SDK, `github.com/permitio/permit-golang/v2`.
+
+The examples use a `client` from `permit.New()` and a `ctx` of type `context.Context`. See [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+
+## A failed check is not a denial \{#check-errors}
+
+`client.Check()` returns a `bool` and an `error`:
+
+| Result | Meaning | What to do |
+|---|---|---|
+| `true`, `nil` | The PDP allows the action. | Continue. |
+| `false`, `nil` | The PDP denies the action. | Deny the action, for example with HTTP status 403. |
+| `false` and an error | There is no decision, because the check failed. | Don't allow the action. Log the error, and answer with a server error, for example HTTP status 500. |
+
+Check the error first, and use the `bool` only when the error is `nil`. This HTTP middleware gives each result its own response:
+
+```go
+func requireRead(client *permit.Client, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// In your application, take the user key from the authenticated session.
+		user := permit.User{Key: "john@permit.io"}
+		allowed, err := client.Check(r.Context(), user, "read", permit.Resource{Type: "document"})
+		if err != nil {
+			slog.Error("permission check failed", "error", err)
+			http.Error(w, "permission check failed", http.StatusInternalServerError)
+			return
+		}
+		if !allowed {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+When the PDP doesn't run, the log line holds an error such as this one:
+
+```text
+permit: is_allowed_allowed_post: POST /allowed: dial tcp 127.0.0.1:7766: connect: connection refused
+```
+
+`client.BulkCheck()`, `permit.FilterObjects()`, and the other permission queries follow the same rule: a failed request is an error, never an empty result. `client.Check()` returns an error in these cases:
+
+| Failure | Error |
+|---|---|
+| The user has no `Key`, or the resource has no `Type`. | Matches `permit.ErrInvalidConfig`. The client sends no request. |
+| The PDP can't be reached. | A `*permit.Error` with `StatusCode` `0`, whose `Err` wraps the cause. |
+| The PDP answers with an error status. | A `*permit.Error` with the status in `StatusCode`. |
+| The PDP answers, but the reply holds no decision. | Matches `permit.ErrMalformedDecision`. |
+| The timeout of the call or the deadline of the context passes. | Matches `context.DeadlineExceeded`. |
+
+## Match an error with errors.Is \{#sentinel-errors}
+
+The SDK exports one value for each kind of failure. `errors.Is()` finds the value also when your code wraps the error with `%w`:
+
+| Value | HTTP status | What failed |
+|---|---|---|
+| `permit.ErrNotFound` | 404 | The object doesn't exist. |
+| `permit.ErrConflict` | 409 | The object exists already, or the request conflicts with another object. |
+| `permit.ErrUnauthorized` | 401 | The Permit API or the PDP doesn't accept the API key. |
+| `permit.ErrForbidden` | 403 | The API key isn't allowed to do what the request asks. |
+| `permit.ErrRateLimited` | 429 | Too many requests, after the retries. |
+| `permit.ErrValidation` | 422 | A field of the request isn't valid. See [Validation errors](#validation-errors). |
+| `permit.ErrContainerPDPOnly` | 404 with an empty body | Only a container PDP serves the call, and the client uses another PDP, such as the Cloud PDP. |
+| `permit.ErrMalformedDecision` | 200-299 | The PDP answered with a reply that isn't a valid decision. |
+| `permit.ErrInvalidConfig` | No request | The SDK can't use an option of the client or an argument of the call. |
+| `permit.ErrClosed` | No request | The call started after `client.Close()`. |
+
+Any other status, such as 400 or 500, matches none of these values. Read `StatusCode` of the `*permit.Error` instead.
+
+This function treats a missing user as a normal result, and adds the status and the request ID to every other error that has them:
+
+```go
+func userEmail(ctx context.Context, client *permit.Client, key string) (string, error) {
+	user, err := client.Users.Get(ctx, key)
+	if errors.Is(err, permit.ErrNotFound) {
+		return "", nil
+	}
+	if permitErr, ok := errors.AsType[*permit.Error](err); ok {
+		return "", fmt.Errorf("get user: status %d, request %s: %w",
+			permitErr.StatusCode, permitErr.RequestID, err)
+	}
+	if err != nil {
+		return "", err
+	}
+	return user.Email, nil
+}
+```
+
+`errors.AsType()` is part of the Go standard library since Go 1.26, the oldest version that the SDK supports. `errors.As()` with a `*permit.Error` target works too.
+
+## Fields of permit.Error \{#permit-error}
+
+A call whose request fails returns a `*permit.Error`, or an error that wraps one. An error that matches `permit.ErrInvalidConfig` or `permit.ErrClosed` comes from a call that sent no request, so don't expect a `*permit.Error` there.
+
+| Field | Content |
+|---|---|
+| `Op` | The ID of the operation, such as `get_user`. |
+| `Method`, `Route` | The HTTP method and the route template, such as `/v2/facts/{proj_id}/{env_id}/users/{user_id}`, without the keys of your objects. |
+| `StatusCode` | The HTTP status of the reply, or `0` when the request got no reply. |
+| `Code` | The error code of the Permit API, such as `NOT_FOUND`. |
+| `Title`, `Detail` | What went wrong, as the reply says. |
+| `Validation` | The fields that failed validation. |
+| `RequestID` | The ID of the request. Quote it to Permit support. |
+| `SupportLink`, `AdditionalInfo` | A link to more help, and other data that the API adds. |
+| `Hint` | What to check, for a failure whose likely cause the SDK knows. See [Hints for PDP failures](#hints). |
+| `Body` | The body of the error reply, up to 8 KiB, with credentials replaced by `[REDACTED]`. |
+| `Err` | The cause of a request that got no reply. `errors.Is()` and `errors.As()` find it. |
+
+The text of the error holds the operation, the method, the route, the status, the code, the detail, the cause, and the hint. It never holds the body. Don't compare the text in your code: use `errors.Is()`, `StatusCode`, or `Code`.
+
+### Validation errors \{#validation-errors}
+
+When the Permit API or the PDP rejects a field, the error matches `permit.ErrValidation` and lists each field in `Validation`. This function prints the fields that the Permit API rejects:
+
+```go
+func createUser(ctx context.Context, client *permit.Client, user models.UserCreate) error {
+	_, err := client.Users.Create(ctx, user)
+	if permitErr, ok := errors.AsType[*permit.Error](err); ok {
+		for _, field := range permitErr.Validation {
+			fmt.Printf("%s: %s\n", strings.Join(field.Loc, "."), field.Msg)
+		}
+	}
+	return err
+}
+```
+
+For a user whose email isn't valid, the function prints a line such as `body.email: value is not a valid email address`.
+
+### Hints for PDP failures \{#hints}
+
+For these failures of the PDP, `Hint` and the text of the error say what to check:
+
+| Failure | What to check |
+|---|---|
+| A container PDP answers with status 401 or 403. | The container might run with the API key of another environment. Compare its `PDP_API_KEY` with the API key of the client. |
+| The Cloud PDP answers with status 501. | The Cloud PDP doesn't evaluate the policy, for example an attribute-based access control (ABAC) policy. Use a container PDP. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities). |
+| A bulk check gets no decisions. | A container PDP older than 0.9.0 answers so until its policy has loaded. |
+
+## Timeouts and context deadlines \{#deadlines}
+
+Each call takes at most 30 seconds by default, including its retries. Change the default with `permit.WithTimeout()`, `permit.WithAPITimeout()`, and `permit.WithPDPTimeout()`. See [Timeouts](/sdk/golang/configuration#timeouts).
+
+A deadline in the context of a call replaces the timeout of that call, whether the deadline is sooner or later. This function gives one check 200 milliseconds:
+
+```go
+func canRead(ctx context.Context, client *permit.Client, userKey string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+
+	allowed, err := client.Check(ctx, permit.User{Key: userKey}, "read",
+		permit.Resource{Type: "document"})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false, fmt.Errorf("the PDP gave no decision in 200 ms: %w", err)
+	}
+	return allowed, err
+}
+```
+
+A call that runs out of time returns an error that matches `context.DeadlineExceeded`. A call whose context is canceled, for example because an HTTP client closed the connection, returns an error that matches `context.Canceled`.
+
+## Retries \{#retries}
+
+The client sends a failed request again, up to 3 times by default. What the client retries depends on whether a second request is safe:
+
+| Failure | Which calls are retried |
+|---|---|
+| Status 429 (too many requests) | Every call, except a call whose documentation says that it is sent once, such as rotating an API key |
+| Status 500, 502, 503, or 504, or no complete reply, such as a failed connection | Calls that have the same result when they are sent twice: permission checks and other reads, deletes, most updates, and `client.Users.Sync` |
+| Status 409 (conflict) | `client.Users.Sync` only, when another sync created the user first |
+| Any other status, such as 400, 401, 403, or 404 | None |
+
+A call that creates an object or assigns a role, such as `client.Users.Create` or `client.Users.AssignRole`, is retried only after status 429. After another failure, Permit might have done the write, so the call returns the error instead of writing twice. Read the object to find out, or use `client.Users.Sync`, which you can send again. The documentation of each method on [pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2) says when the method is retried.
+
+### How long the client waits between retries \{#retry-waits}
+
+- With a `Retry-After` header in the reply, the client waits as long as the header says.
+- Without the header, the client waits a random time: up to 200 milliseconds before the first retry, and up to twice the previous limit before each later retry, with a maximum of 5 seconds.
+- The waits count toward the timeout of the call. When a wait would pass the timeout or the deadline, or when `Retry-After` is more than 60 seconds, the call returns the error of its last attempt at once.
+
+### Change the retries \{#retry-policy}
+
+`permit.WithRetry()` takes a `permit.RetryPolicy` with the number of retries and the longest wait without a `Retry-After` header:
+
+```go
+client, err := permit.New(
+	permit.WithRetry(permit.RetryPolicy{MaxRetries: 5, MaxBackoff: 2 * time.Second}),
+)
+```
+
+To send each request once, pass an empty policy: `permit.WithRetry(permit.RetryPolicy{})`.
+
+To see each attempt, give the client a logger at the debug level. See [Logging](/sdk/golang/configuration#logging).
+
+## Delete an object that doesn't exist \{#delete-missing}
+
+A method that deletes an object by its key, such as `client.Users.Delete` or `client.Tenants.Delete`, returns `nil` when the object doesn't exist. A delete that a retry sends twice succeeds, and so does a delete with a mistyped key. To find a mistyped key, call `Get` first, which returns an error that matches `permit.ErrNotFound`.
+
+A method that removes a role from a user, such as `client.Users.UnassignRole`, returns an error that matches `permit.ErrNotFound` when the user doesn't have the role.
+
+## Test your error handling \{#test-errors}
+
+In a unit test, build the error that you need as a struct literal. An error with a status matches the value of that status:
+
+```go
+err := fmt.Errorf("load profile: %w", &permit.Error{StatusCode: http.StatusNotFound})
+fmt.Println(errors.Is(err, permit.ErrNotFound)) // true
+```
+
+The SDK has no interface for its client. To replace the client in a test, declare an interface in your code with the methods that you call. `*permit.Client` implements this one:
+
+```go
+type checker interface {
+	Check(ctx context.Context, user permit.User, action string, resource permit.Resource,
+		opts ...permit.CheckOption) (bool, error)
+}
+
+var _ checker = (*permit.Client)(nil)
+```
+
+## Next steps
+
+- [Configure the Go SDK](/sdk/golang/configuration): timeouts, certificates, and logging.
+- [Check permissions with permit.check()](/how-to/enforce-permissions/check).
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+- [permit.Error on pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2#Error).

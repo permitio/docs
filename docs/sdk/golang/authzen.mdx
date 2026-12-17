@@ -1,0 +1,267 @@
+---
+sidebar_position: 9
+title: Use the AuthZEN API with the Go SDK
+sidebar_label: AuthZEN API
+description: "Send AuthZEN evaluations, batches of evaluations, and subject, resource, and action searches to a PDP with the Go SDK, and read the limits of each search."
+---
+
+`client.AuthZEN` asks the policy decision point (PDP) for decisions in the AuthZEN API, the Authorization API 1.0 of the OpenID AuthZEN working group. It evaluates the same policy as `client.Check()`. This reference is for Go developers whose application already uses AuthZEN's subjects, resources, and actions. For other applications, [`client.Check()`](/how-to/enforce-permissions/check) needs less code.
+
+## Prerequisites
+
+- Go 1.26 or later, and the Go SDK, v2.0.0 or later: `go get github.com/permitio/permit-golang/v2`
+- A container PDP or the Cloud PDP ([Run the PDP](/overview/run-pdp)). Both serve every AuthZEN call.
+- Your environment API key ([Get your API key](/overview/get-api-key))
+
+## AuthZEN methods of the Go SDK
+
+| Method | PDP endpoint | Returns |
+|---|---|---|
+| [`Evaluation`](#evaluation) | `POST /access/v1/evaluation` | The decision of one evaluation, a `*permit.AuthZENDecision`. |
+| [`Evaluations`](#evaluations) | `POST /access/v1/evaluations` | The decisions of a batch, a `[]permit.AuthZENDecision`, in the order of the evaluations. |
+| [`SearchSubjects`, `SearchSubjectsAll`](#search-subjects) | `POST /access/v1/search/subject` | The users who can perform an action on a resource. |
+| [`SearchResources`, `SearchResourcesAll`](#search-resources) | `POST /access/v1/search/resource` | The resource instances on which a user has a role. |
+| [`SearchActions`, `SearchActionsAll`](#search-actions) | `POST /access/v1/search/action` | The permissions that a user's resource roles grant. |
+| [`Metadata`](#metadata) | `GET /.well-known/authzen-configuration` | The URLs of the PDP's AuthZEN endpoints. |
+
+Each `Search` method returns one page, a `*permit.AuthZENPage`, with the items in `Results` and the token of the following page in `NextToken`. Each `All` method returns an iterator that reads every page.
+
+## How AuthZEN fields map to Permit \{#mapping}
+
+| AuthZEN field | Meaning in Permit |
+|---|---|
+| `Subject.ID` | The user key. |
+| `Subject.Properties` | `first_name`, `last_name`, and `email` of the user. Every other property is a user attribute. |
+| `Resource.Type` | The resource type key. |
+| `Resource.ID` | The key of the resource instance. Leave it empty to ask about the resource type. |
+| `Resource.Properties` | `tenant` is the tenant key. Every other property is a resource attribute. |
+| `Action.Name` | The action key. |
+| `Context` | The context that the PDP passes to the policy. |
+
+:::warning Set the tenant in every AuthZEN evaluation
+The SDK adds no tenant to an AuthZEN request, and `permit.WithDefaultTenant()` doesn't apply to it. When the property `tenant` is missing, a container PDP ignores the user's tenant-level roles, and the Cloud PDP checks the resource in the tenant `default`.
+:::
+
+## Evaluate one request with `Evaluation` \{#evaluation}
+
+`client.AuthZEN.Evaluation()` asks whether a subject can perform an action on a resource. Replace `<YOUR_API_KEY>` with your environment API key.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	ctx := context.Background()
+	client, err := permit.New(
+		permit.WithAPIKey("<YOUR_API_KEY>"),
+		permit.WithPDPURL("http://localhost:7766"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	decision, err := client.AuthZEN.Evaluation(ctx, permit.AuthZENEvaluationRequest{
+		Subject: permit.AuthZENSubject{Type: "user", ID: "john@permit.io"},
+		Action:  permit.AuthZENAction{Name: "read"},
+		Resource: permit.AuthZENResource{
+			Type:       "document",
+			ID:         "2026-report",
+			Properties: map[string]any{"tenant": "default"},
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("John can read the report:", decision.Decision)
+}
+```
+
+When the policy lets John read the report, the program prints `John can read the report: true`. `decision.Context` holds what the PDP adds to the decision, and is `nil` when the PDP adds nothing.
+
+The other samples on this page use the `client` and the `ctx` of this program, inside a function that returns an `error`.
+
+## Evaluate a batch with `Evaluations` \{#evaluations}
+
+`client.AuthZEN.Evaluations()` sends several evaluations in one request. The `Subject`, `Resource`, `Action`, and `Context` of the batch are defaults: an evaluation that leaves one out takes it from the batch. This sample asks whether each of two users can read the same report:
+
+```go
+subjects := []permit.AuthZENSubject{
+	{Type: "user", ID: "john@permit.io"},
+	{Type: "user", ID: "jane@permit.io"},
+}
+decisions, err := client.AuthZEN.Evaluations(ctx, permit.AuthZENEvaluationsRequest{
+	Action: permit.AuthZENAction{Name: "read"},
+	Resource: permit.AuthZENResource{
+		Type: "document", ID: "2026-report", Properties: map[string]any{"tenant": "default"},
+	},
+	Evaluations: []permit.AuthZENEvaluationItem{
+		{Subject: subjects[0]},
+		{Subject: subjects[1]},
+	},
+})
+if err != nil {
+	return err
+}
+for i, decision := range decisions {
+	fmt.Println(subjects[i].ID, "can read the report:", decision.Decision)
+}
+```
+
+When only John can read the report, the sample prints:
+
+```text
+john@permit.io can read the report: true
+jane@permit.io can read the report: false
+```
+
+### Choose the semantics of a batch \{#evaluations-semantic}
+
+AuthZEN defines the option `evaluations_semantic`, which says when the PDP may stop. Pass it in `Options`, with a constant of the type `permit.AuthZENSemantic`, for example `map[string]any{"evaluations_semantic": permit.AuthZENSemanticDenyOnFirstDeny}`.
+
+| Constant | Value | The PDP evaluates |
+|---|---|---|
+| `permit.AuthZENSemanticExecuteAll` | `execute_all` | Every evaluation. This is the behavior without the option. |
+| `permit.AuthZENSemanticDenyOnFirstDeny` | `deny_on_first_deny` | Up to the first evaluation that it denies. |
+| `permit.AuthZENSemanticPermitOnFirstPermit` | `permit_on_first_permit` | Up to the first evaluation that it allows. |
+
+With the last two values, the result can have fewer decisions than the batch has evaluations, so loop over the decisions and not over the evaluations. A shorter result ends with the decision that stopped the batch. If it doesn't, the SDK returns an error that matches `permit.ErrMalformedDecision`.
+
+The container PDP and the Cloud PDP don't read `Options`. They evaluate every evaluation, and return a decision for each. See [Limits of the AuthZEN API](#limits).
+
+## Find the users who can act on a resource with `SearchSubjects` \{#search-subjects}
+
+`client.AuthZEN.SearchSubjectsAll()` iterates over the users who can perform an action on a resource:
+
+```go
+search := permit.AuthZENSubjectSearchRequest{
+	Subject: permit.AuthZENSearchSubject{Type: "user"},
+	Action:  permit.AuthZENAction{Name: "read"},
+	Resource: permit.AuthZENResource{
+		Type: "document", ID: "2026-report", Properties: map[string]any{"tenant": "default"},
+	},
+}
+for subject, err := range client.AuthZEN.SearchSubjectsAll(ctx, search) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(subject.ID)
+}
+```
+
+The sample prints the key of each user who can read the report. A container PDP finds the users whom a role allows. To also find the users whom only an attribute-based access control (ABAC) rule allows, set `Context` to `map[string]any{"enable_abac_authorized_users": true}`. ABAC evaluation takes more PDP resources, so set the flag only on the searches that need it. The Cloud PDP doesn't evaluate ABAC policies.
+
+## Find the resources of a user with `SearchResources` \{#search-resources}
+
+`client.AuthZEN.SearchResourcesAll()` iterates over the resource instances of one type on which a user has a role. The PDP doesn't read the action of the search, so a result isn't a decision. Send the results to `Evaluations` to keep the ones that the user can act on:
+
+```go
+john := permit.AuthZENSubject{Type: "user", ID: "john@permit.io"}
+read := permit.AuthZENAction{Name: "read"}
+search := permit.AuthZENResourceSearchRequest{
+	Subject: john, Action: read, Resource: permit.AuthZENResource{Type: "document"},
+}
+var items []permit.AuthZENEvaluationItem
+for found, err := range client.AuthZEN.SearchResourcesAll(ctx, search) {
+	if err != nil {
+		return err
+	}
+	items = append(items, permit.AuthZENEvaluationItem{Resource: permit.AuthZENResource{
+		Type: found.Type, ID: found.ID, Properties: map[string]any{"tenant": "default"},
+	}})
+}
+if len(items) == 0 {
+	return nil // a batch needs at least one evaluation
+}
+```
+
+With the same `john`, `read`, and `items`, ask for the decisions in one batch:
+
+```go
+decisions, err := client.AuthZEN.Evaluations(ctx, permit.AuthZENEvaluationsRequest{
+	Subject: john, Action: read, Evaluations: items,
+})
+if err != nil {
+	return err
+}
+for i, decision := range decisions {
+	if decision.Decision {
+		fmt.Println("John can read", items[i].Resource.ID)
+	}
+}
+```
+
+The sample prints one line for each document on which John has a role that grants `read`. Replace `default` with the tenant of your documents. A search of resources doesn't find the documents that only a tenant-level role lets the user read. For those, filter a list of your own records with [`permit.FilterObjects()`](/how-to/enforce-permissions/data-filtering).
+
+## Find the actions of a user with `SearchActions` \{#search-actions}
+
+`client.AuthZEN.SearchActionsAll()` iterates over the actions that a user's roles on resource instances grant. The PDP names each action as a permission, `<resource_type>:<action>`. Cut the resource type off to get the action key that an evaluation takes:
+
+```go
+search := permit.AuthZENActionSearchRequest{
+	Subject:  permit.AuthZENSubject{Type: "user", ID: "john@permit.io"},
+	Resource: permit.AuthZENResource{Type: "document"},
+}
+for action, err := range client.AuthZEN.SearchActionsAll(ctx, search) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(strings.TrimPrefix(action.Name, "document:"))
+}
+```
+
+For a user whose only resource role, on one document, grants `document:read` and `document:update`, the sample prints `read` and `update`. A search of actions doesn't find what a tenant-level role grants. To list those permissions too, call [`client.UserPermissions()`](/how-to/enforce-permissions/user-permissions).
+
+## Read the AuthZEN metadata of a PDP with `Metadata` \{#metadata}
+
+`client.AuthZEN.Metadata()` returns the URL of the PDP and of each AuthZEN endpoint, as the PDP names them:
+
+```go
+metadata, err := client.AuthZEN.Metadata(ctx)
+if err != nil {
+	return err
+}
+fmt.Println(metadata.PolicyDecisionPoint)
+fmt.Println(metadata.AccessEvaluationEndpoint)
+```
+
+The PDP builds the URLs from the request, so behind a proxy they can differ from the PDP URL of your client. The SDK doesn't use them: every call goes to the PDP URL that you configure.
+
+## Limits of the AuthZEN API \{#limits}
+
+These limits describe the container PDP and the Cloud PDP at the release of the Go SDK v2.0.0, in December 2026.
+
+| Call | Limit | What to do |
+|---|---|---|
+| `Evaluations` | Neither PDP reads `Options`, so `evaluations_semantic` has no effect. | Loop over the decisions that the PDP returns. |
+| All searches | Neither PDP splits a search into pages. `Page.NextToken` and `Page.Size` of the request have no effect, and the result has no `NextToken`. | Use the `All` methods, which also work with a PDP that returns pages. |
+| `SearchSubjects` | A container PDP leaves out the users whom only an ABAC rule allows. | Set the context flag `enable_abac_authorized_users`. |
+| `SearchResources` | The action isn't read: the result has every instance on which the user has a role. | Send the results to `Evaluations`. |
+| `SearchResources`, `SearchActions` | What a tenant-level role grants isn't found. | Call `client.UserPermissions()`, or filter your own records with `permit.FilterObjects()`. |
+| `SearchResources`, `SearchActions` | With the property `tenant` in the resource, a container PDP doesn't find what the Cloud PDP finds. The same applies to the resource `ID` in `SearchActions`. | Leave both out of these two searches. |
+
+For the searches of Permit Nexus PDP, see [AuthZen search on Nexus PDP](/concepts/pdp/nexus-pdp-feature-parity#authzen-search). The Cloud PDP limits the request rate of the AuthZEN endpoints. See [Cloud PDP rate limits](/concepts/pdp/cloud-pdp-capabilities#rate-limits).
+
+## Errors
+
+Each method returns every failure as an error, and no result with it:
+
+- **A missing value.** A subject without an `ID`, a resource without a `Type`, an action without a `Name`, or a batch without evaluations returns an error that matches `permit.ErrInvalidConfig`. The SDK sends no request.
+- **An error status.** The error is a `*permit.Error` with the `StatusCode`. The AuthZEN endpoints answer with text and not JSON, so read the message in `Body`. `Detail` is empty.
+- **A reply without a decision.** A reply with status `200` that doesn't hold the decisions or the results returns an error that matches `permit.ErrMalformedDecision`.
+
+See [Errors and retries in the Go SDK](/sdk/golang/errors-and-retries).
+
+## Related pages
+
+- [Query a container PDP with the Go SDK](/sdk/golang/container-pdp-queries)
+- [Check permissions with permit.check()](/how-to/enforce-permissions/check)
+- [AuthZEN types on pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2#AuthZENService)
+- [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/)

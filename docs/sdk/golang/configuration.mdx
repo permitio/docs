@@ -1,0 +1,312 @@
+---
+sidebar_position: 1.2
+title: Configure the Go SDK
+sidebar_label: Configuration
+description: "Reference for the Go SDK client: options, environment variables, PDP and API URLs, API key scope, timeouts, certificates, and logging."
+---
+
+`permit.New()` creates a Permit.io client from options and environment variables. This reference is for Go developers who set up the client for development and production. It describes version 2 of the SDK, `github.com/permitio/permit-golang/v2`. To install the SDK and make a first check, see [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+
+## Client options \{#options}
+
+Pass options to `permit.New()`. A setting that no option gives comes from its environment variable, when the variable is set and not empty, and otherwise from its default. When two options give the same setting, the last option wins.
+
+| Option | Environment variable | Default | Description |
+|---|---|---|---|
+| `WithAPIKey(key)` | `PERMIT_API_KEY` | None | The Permit API key. `permit.New()` returns an error without an API key. |
+| `WithPDPURL(url)` | `PERMIT_PDP_URL` | `http://localhost:7766` | The URL of the policy decision point (PDP) that evaluates checks. See [Container PDP and Cloud PDP](#pdp). |
+| `WithAPIURL(url)` | `PERMIT_API_URL` | `https://api.permit.io` | The URL of the Permit API. |
+| `WithScope(project, environment)` | None | The scope of the API key | The project and the environment that the calls act on. See [API key levels and scope](#scope). |
+| `WithDefaultTenant(tenant)` | None | The tenant `default` | The tenant of a check whose resource names no tenant. See [Default tenant](#default-tenant). |
+| `WithoutDefaultTenant()` | None | Not set | Sends such a check without a tenant. |
+| `WithTimeout(duration)` | None | 30 seconds | The longest that a call may take, including its retries. See [Timeouts](#timeouts). |
+| `WithAPITimeout(duration)` | None | The value of `WithTimeout` | The timeout of the calls to the Permit API. |
+| `WithPDPTimeout(duration)` | None | The value of `WithTimeout` | The timeout of the calls to the PDP, such as checks. |
+| `WithRetry(policy)` | None | Up to 3 retries | How often a failed request is sent again. See [Retries](/sdk/golang/errors-and-retries#retries). |
+| `WithFactsViaPDP()` | None | Not set | Sends the calls for users, tenants, role assignments, resource instances, and relationship tuples through a container PDP. See [Facts through the PDP](#facts-via-pdp). |
+| `WithWaitForSync(duration, options...)` | None | The default of the PDP, 10 seconds | How long the container PDP waits for a write to reach its policy. Needs `WithFactsViaPDP()`. |
+| `WithLogger(logger)` | None | No logs | A `*slog.Logger` for the client. See [Logging](#logging). |
+| `WithTLSConfig(config)` | None | The TLS settings of the system | The TLS configuration of the client's connections. See [Trusted certificates](#certificates). |
+| `WithHTTPClient(httpClient)` | None | An `*http.Client` that the client creates | Your own `*http.Client`. See [Use your own HTTP client](#http-client). |
+
+## Create a client \{#create-a-client}
+
+This program reads the API key from the `PERMIT_API_KEY` environment variable and gives two settings as options:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	client, err := permit.New(
+		permit.WithPDPURL("http://localhost:7766"),
+		permit.WithTimeout(10*time.Second),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	fmt.Println(client)
+}
+```
+
+The program prints the settings of the client, with `[REDACTED]` in place of the API key:
+
+```text
+permit.Client{APIKey: "[REDACTED]", APIURL: "https://api.permit.io", PDPURL: "http://localhost:7766", APITimeout: 10s, PDPTimeout: 10s}
+```
+
+A client is safe for concurrent use. Create one client when your application starts, and share it between goroutines.
+
+### Checks of the configuration \{#option-checks}
+
+`permit.New()` checks the configuration and sends no request. For a setting that the SDK can't use, `permit.New()` returns an error that matches `permit.ErrInvalidConfig`. The error names the option or the environment variable and never holds the API key. The rules are:
+
+- The API key isn't empty.
+- A URL uses `http://` or `https://`, has a host, and has no user name, password, query, or fragment. A path after the host, such as `/permit` in `https://proxy.example.com/permit`, is kept and starts every route.
+- A timeout is more than zero.
+- The numbers in the retry policy aren't negative.
+- The default tenant isn't empty.
+- `WithScope()` names a project. The environment can be empty.
+- `WithWaitForSync()` comes with `WithFactsViaPDP()`.
+- `WithTLSConfig()` doesn't come with `WithHTTPClient()`, and its `InsecureSkipVerify` is `false`.
+
+To check at startup that the Permit API accepts the API key, call [`client.Scope()`](#check-the-api-key).
+
+## Which URL each call uses \{#urls}
+
+The client sends permission queries to the PDP URL, and everything else to the API URL:
+
+| Calls | URL |
+|---|---|
+| `client.Check`, `client.BulkCheck`, `permit.FilterObjects`, `client.UserPermissions`, `client.UserTenants`, `client.AuthorizedUsers`, `client.AllTenantsCheck`, `client.CheckURL`, `client.LocalRoleAssignments`, `client.LocalRoleAssignmentsAll`, and the methods of `client.AuthZEN` | PDP URL |
+| The methods of `client.Users`, `client.Tenants`, `client.RoleAssignments`, `client.ResourceInstances`, and `client.RelationshipTuples` | API URL, or the PDP URL with `WithFactsViaPDP()` |
+| `client.Scope` and the methods of every other service, such as `client.Roles`, `client.Resources`, and `client.Environments` | API URL |
+
+The documentation of each method on [pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2) names its route.
+
+## Container PDP and Cloud PDP \{#pdp}
+
+Set the PDP URL to the PDP that evaluates your checks:
+
+| PDP | PDP URL | Use it for |
+|---|---|---|
+| Container PDP, which you run | `http://localhost:7766`, or the URL of your container | Every policy model, including attribute-based access control (ABAC), and every call of the SDK |
+| Cloud PDP, which Permit runs | `https://cloudpdp.api.permit.io` | Role-based access control (RBAC) policies, without a container to run |
+
+To start a container, see [Run the PDP](/overview/run-pdp). For the policy models and the limits of the Cloud PDP, see [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+A container PDP evaluates the policy of the environment of its own `PDP_API_KEY`. Start the container with the API key of the environment that your application uses. A container that runs with another API key answers a check with status 401 or 403, and the text of the error says what to check.
+
+Only a container PDP serves these calls:
+
+- `client.AllTenantsCheck`
+- `client.CheckURL`
+- `client.LocalRoleAssignments` and `client.LocalRoleAssignmentsAll`
+- The calls that `WithFactsViaPDP()` sends to the PDP
+
+With the Cloud PDP, each of these calls returns an error that matches `permit.ErrContainerPDPOnly`. See [Container PDP queries in the Go SDK](/sdk/golang/container-pdp-queries).
+
+## Default tenant \{#default-tenant}
+
+A check of a `permit.Resource` without a `Tenant` uses the client's default tenant. The default tenant is `default`, the key of the default tenant of every environment. The default tenant applies to `client.Check`, `client.BulkCheck`, `permit.FilterObjects`, `client.AllTenantsCheck`, `client.AuthorizedUsers`, and `client.CheckURL`. A resource with a `Tenant` keeps its own.
+
+- `permit.WithDefaultTenant("acme-corp")` uses the tenant `acme-corp` instead, for an application whose users all work in one tenant.
+- `permit.WithoutDefaultTenant()` sends the check without a tenant. With the policy that Permit generates, a container PDP then ignores the roles that the user has in tenants, and the Cloud PDP decides in the `default` tenant. `client.CheckURL` then needs a tenant in each call.
+
+This client checks in the tenant `acme-corp` when a resource names no tenant:
+
+```go
+client, err := permit.New(permit.WithDefaultTenant("acme-corp"))
+if err != nil {
+	return err
+}
+defer client.Close()
+
+allowed, err := client.Check(ctx,
+	permit.User{Key: "john@permit.io"},
+	"read",
+	permit.Resource{Type: "document"},
+)
+```
+
+The default tenant doesn't apply to `client.AuthZEN`. See [AuthZEN in the Go SDK](/sdk/golang/authzen).
+
+## API key levels and scope \{#scope}
+
+A Permit API key belongs to an environment, to a project, or to the organization. An application that checks permissions and syncs users uses an environment API key, and needs no scope setting. The documentation of each method names the level of API key that the method needs.
+
+A call such as `client.Users.List` acts on one environment. The client takes the project and the environment from `WithScope()`, or from the API key, which the client looks up once with the first call that needs the scope. What you give to `permit.New()` depends on the API key:
+
+| API key | What to give to `permit.New()` |
+|---|---|
+| Environment API key | Nothing. The scope of the key is its project and its environment. |
+| Project API key | `WithScope(project, environment)` for the calls that act on an environment |
+| Organization API key | `WithScope(project, environment)` for the calls that act on a project or an environment, or `WithScope(project, "")` for a client that acts on a project only |
+
+`project` and `environment` are keys or IDs. When the scope lacks the project or the environment that a call acts on, the call returns an error that matches `permit.ErrInvalidConfig` and names the missing scope.
+
+### Act on another environment \{#with-scope}
+
+`client.WithScope(project, environment)` returns a client for another scope with the same API key. The two clients share their connections and settings, and the first client doesn't change. This function lists the roles of the `staging` environment:
+
+```go
+func stagingRoles(ctx context.Context, client *permit.Client) error {
+	staging, err := client.WithScope("my-project", "staging")
+	if err != nil {
+		return err
+	}
+	for role, err := range staging.Roles.All(ctx, nil) {
+		if err != nil {
+			return err
+		}
+		fmt.Println(role.Key)
+	}
+	return nil
+}
+```
+
+The API key must have access to the scope, so use a project or an organization API key.
+
+:::warning The scope doesn't change which environment the PDP uses
+`WithScope()` applies to calls to the Permit API only. A check, and a write through `WithFactsViaPDP()`, act on the environment of the PDP's API key and return no error for the other scope. To check permissions in another environment, create a client with `permit.New()`, the API key of that environment, and the URL of a PDP that serves it.
+:::
+
+### Check the API key at startup \{#check-the-api-key}
+
+`client.Scope()` returns the project and the environment of the API key. Call it after `permit.New()` to find a wrong API key when your application starts, not with the first request:
+
+```go
+scope, err := client.Scope(ctx)
+if errors.Is(err, permit.ErrUnauthorized) {
+	return fmt.Errorf("the Permit API does not accept the API key: %w", err)
+}
+if err != nil {
+	return err
+}
+fmt.Println("project:", scope.Project, "environment:", scope.Environment)
+```
+
+A client with `WithScope()` returns the scope that you gave and sends no request.
+
+## Timeouts \{#timeouts}
+
+A call takes at most its timeout, from its start to its result, across every request, every retry, and every wait between them. The default is 30 seconds.
+
+| Calls | Timeout |
+|---|---|
+| Calls to the Permit API, such as `client.Users.Get` | `WithAPITimeout`, or `WithTimeout` without it |
+| Calls that `WithFactsViaPDP()` sends to the PDP, including the wait for the PDP to apply the write | `WithAPITimeout`, or `WithTimeout` without it |
+| Every other call to the PDP, such as `client.Check` | `WithPDPTimeout`, or `WithTimeout` without it |
+
+This client gives a check half a second, and any other call 10 seconds:
+
+```go
+client, err := permit.New(
+	permit.WithTimeout(10*time.Second),
+	permit.WithPDPTimeout(500*time.Millisecond),
+)
+```
+
+A deadline in the context of a call replaces the timeout of that call. See [Timeouts and context deadlines](/sdk/golang/errors-and-retries#deadlines).
+
+## Facts through the PDP \{#facts-via-pdp}
+
+By default, the client writes users, tenants, role assignments, resource instances, and relationship tuples through the Permit API, and the PDP gets each change from Permit after the write returns. A check right after the write can miss the change.
+
+`permit.WithFactsViaPDP()` sends these calls through a container PDP, which forwards each call to Permit and can wait until a write reaches its policy before it answers. `permit.WithWaitForSync()` sets how long the PDP waits. Without this option, the PDP waits up to 10 seconds, unless its `PDP_LOCAL_FACTS_WAIT_TIMEOUT` setting says otherwise.
+
+```go
+client, err := permit.New(
+	permit.WithPDPURL("http://localhost:7766"),
+	permit.WithFactsViaPDP(),
+	permit.WithWaitForSync(10*time.Second, permit.WithSyncPolicy(permit.SyncPolicyFail)),
+)
+```
+
+With `permit.SyncPolicyFail`, a write that doesn't reach the policy in time returns an error. With `permit.SyncPolicyIgnore`, the call returns the result of the write. For the writes that can wait and a full example, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+
+## Trusted certificates \{#certificates}
+
+The client checks the certificate of each `https` server against the certificate authorities (CAs) that the system trusts. To trust a private CA, such as the CA of a proxy or of a PDP that serves `https`, pass a `*tls.Config` with the CA in `RootCAs`. This function trusts the CA in the file `private-ca.pem`, and the CAs of the system:
+
+```go
+func newClient() (*permit.Client, error) {
+	pem, err := os.ReadFile("private-ca.pem")
+	if err != nil {
+		return nil, err
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, err
+	}
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, errors.New("private-ca.pem holds no certificate")
+	}
+	return permit.New(
+		permit.WithPDPURL("https://pdp.example.com"),
+		permit.WithTLSConfig(&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}),
+	)
+}
+```
+
+The TLS configuration applies to the connections to the Permit API and to the PDP. `permit.New()` returns an error for a configuration whose `InsecureSkipVerify` is `true`, because the client would then accept the certificate of any server.
+
+## Use your own HTTP client \{#http-client}
+
+Without `WithHTTPClient()`, each client creates an `*http.Client` of its own. Its transport is a copy of Go's `http.DefaultTransport`, so it uses the proxy in the `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` environment variables. It keeps up to 64 idle connections to each host.
+
+Pass `permit.WithHTTPClient(httpClient)` to send the requests through an `*http.Client` of yours, for example one whose transport adds tracing. The client changes none of its fields, so set a TLS configuration on its transport. `client.Close()` leaves its connections open.
+
+## Logging \{#logging}
+
+The client logs nothing by default. Pass a `*slog.Logger` from the Go standard library to turn on logs:
+
+```go
+logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
+	Level: slog.LevelDebug,
+}))
+client, err := permit.New(permit.WithLogger(logger.With("component", "permit")))
+```
+
+The level of the logger's handler decides which lines you get:
+
+| Level | What the client logs |
+|---|---|
+| `slog.LevelDebug` | One line for each attempt of a request, with the attributes `route`, `status`, `attempt`, `duration`, and `error`. `route` is a template, such as `/v2/facts/{proj_id}/{env_id}/users/{user_id}`, without the keys of your objects. The line never holds a header or a body. |
+| `slog.LevelWarn` | A warning from `permit.New()` when the API URL uses `http://` to another machine, or when `WithFactsViaPDP()` is set with the URL of the Cloud PDP. |
+
+To send the logs to zap, see [Keep logging with zap](/sdk/golang/upgrade-from-v1#zap).
+
+### What the client keeps out of logs and errors \{#redaction}
+
+The client replaces these values with `[REDACTED]` in its log lines and in the errors that it returns:
+
+- Your API key, when the key has at least 16 bytes, and every other Permit API key.
+- The value of an `Authorization` header.
+- The credentials that your calls send or read in proxy configs, API keys, and the webhooks of Permit Elements configs, when the credential has at least 8 bytes.
+- In the body of an error reply, the values of JSON fields that name a credential, such as `secret`, `token`, `password`, or `api_key`.
+
+The client doesn't replace other data that its calls return, such as the attributes of your users, even an attribute named `password`. The attributes that you give your logger, such as `component` in the example, stay as they are.
+
+## Close the client \{#close}
+
+Call `client.Close()` when your application stops using the client. `client.Close()` closes the idle connections and always returns `nil`. A call that starts after `client.Close()` sends no request, and returns an error that matches `permit.ErrClosed`. A request that is in flight runs to its end.
+
+`client.Close()` also ends the calls of every client that `client.WithScope()` returned from the client. Closing a client that `client.WithScope()` returned ends the calls of that client only.
+
+## Next steps
+
+- [Handle errors and retries in the Go SDK](/sdk/golang/errors-and-retries).
+- [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+- [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production).
+- [Every option on pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2#Option).

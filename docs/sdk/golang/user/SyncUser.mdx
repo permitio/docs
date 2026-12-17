@@ -1,83 +1,125 @@
 ---
 title: Sync a user with the Go SDK
-sidebar_label: SyncUser
-description: "Reference for Permit.Api.Users.SyncUser() in the Go SDK, which creates a user or updates the user if the key already exists."
+sidebar_label: Sync
+description: "Reference for client.Users.Sync() in the Go SDK, which creates a user or updates the user if the key already exists."
 ---
 
-`Permit.Api.Users.SyncUser()` saves a user's identity and attributes to Permit.io. If no user with the key exists, `SyncUser` creates the user. If the user exists, `SyncUser` updates it. This reference is for Go developers who sync users from their authentication flow, for example when a user signs up or signs in. After the sync, the policy decision point (PDP) can evaluate permission checks for that user.
+`client.Users.Sync()` saves a user's identity, attributes, and roles to Permit.io. If no user with the key exists, `Users.Sync` creates the user. If the user exists, `Users.Sync` updates it. This reference is for Go developers who sync users from their authentication flow, for example when a user signs up or signs in. After the sync, the policy decision point (PDP) can evaluate permission checks for that user.
 
-`SyncUser` doesn't assign roles. To give the synced user a role, call [`Users.AssignRole`](/sdk/golang/user/AssignRole).
+`Users.Sync` sends one request, and the `Created` field of its result says which of the two happened.
 
-## `Users.SyncUser` signature
+## `Users.Sync` signature
 
-`func (u *Users) SyncUser(ctx context.Context, user models.UserCreate) (*models.UserRead, error)`
+`func (s *UsersService) Sync(ctx context.Context, user models.UserCreate) (*UserSyncResult, error)`
 
-## `Users.SyncUser` parameters \{#parameters}
+## `Users.Sync` parameters \{#parameters}
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `ctx` | `context.Context` | Yes | The context of the request. |
-| `user` | `models.UserCreate` | Yes | The user to sync. Build it with `models.NewUserCreate(key)`. |
+| `user` | `models.UserCreate` | Yes | The user to sync. |
 
-## `UserCreate` fields for `Users.SyncUser` \{#payload}
+## `UserCreate` fields for `Users.Sync` \{#payload}
 
-`Users.SyncUser` takes the same `UserCreate` struct as [`Users.Create`](/sdk/golang/user/Create#usercreate-payload):
+`Users.Sync` takes the same `models.UserCreate` struct as [`Users.Create`](/sdk/golang/user/Create#usercreate-payload). For a user that exists, each field has this effect:
 
-| Field | Type | Required | Description |
+| Field | Type | When you set it | When you leave it out |
 |---|---|---|---|
-| `Key` | `string` | Yes | A unique ID by which Permit identifies the user. You pass the same key as the user in `Permit.Check()`. |
-| `Email` | `*string` | No | The email of the user. Set it with `SetEmail()`. |
-| `FirstName` | `*string` | No | The first name of the user. Set it with `SetFirstName()`. |
-| `LastName` | `*string` | No | The last name of the user. Set it with `SetLastName()`. |
-| `Attributes` | `map[string]interface{}` | No | User attributes that attribute-based access control (ABAC) policies evaluate. Set them with `SetAttributes()`. |
-
-## How `Users.SyncUser` decides between create and update
-
-1. `SyncUser` calls `Users.Get` with the key of the user.
-2. If the Permit API returns `NotFound`, `SyncUser` calls `Users.Create` with the struct you passed.
-3. If the user exists, `SyncUser` calls `Users.Update`. The update copies `Email`, `FirstName`, and `LastName` when they aren't empty, and copies `Attributes` when you set them.
+| `Key` | `string` | Names the user to sync. Required. | The call returns `permit.ErrInvalidConfig`. |
+| `Email`, `FirstName`, `LastName` | `string` | Replaces the stored value. | Permit keeps the stored value. An empty string counts as left out. |
+| `Attributes` | `models.Attributes` | Replaces all the stored attributes. | Permit keeps the stored attributes. Nil counts as left out. |
+| `RoleAssignments` | `[]models.UserRoleCreate` | Adds the roles to the roles that the user has. | The user keeps every role. |
 
 :::warning
-When the user exists and you set `Attributes`, the update replaces all the user's stored attributes with the map you pass. Attribute keys that aren't in the map are removed from the user, and ABAC policies no longer see them.
+When the user exists and you set `Attributes`, Permit replaces all the user's stored attributes with the map you pass. Attribute keys that aren't in the map are removed from the user, and attribute-based access control (ABAC) policies no longer see them. To change one attribute, read the user with [`Users.Get`](/sdk/golang/user/Get), change the map, and send the whole map.
 :::
 
-## Example: sync a user with `Users.SyncUser` \{#implementation}
+### What `Users.Sync` doesn't remove
 
-The example uses a client named `Permit`, created with `permit.NewPermit()` as shown in [Check permissions with the Go SDK](/sdk/golang/quickstart-golang), and a `ctx` of type `context.Context`.
+- **Roles:** `Users.Sync` never removes a role from a user, also when `RoleAssignments` lists fewer roles than the user has. To revoke a role, call [`Users.UnassignRole`](/sdk/golang/user/UnassignRole).
+- **Fields:** `Users.Sync` can't clear an email or a name, because it leaves an empty string out of the request. To clear a field, call [`Users.Update`](/sdk/golang/user/Update#set-keep-clear) with `models.Null`.
 
-Build the `UserCreate` struct with the key `user-key`, an email, a first and last name, and an `age` attribute:
+## Example: sync a user with `Users.Sync` \{#implementation}
 
-```go
-user := models.NewUserCreate("user-key")
-user.SetEmail("john@doe.com")
-user.SetFirstName("John")
-user.SetLastName("Doe")
-user.SetAttributes(map[string]interface{}{
-    "age": "26",
-})
-```
-
-Pass the struct to `Users.SyncUser`:
+The example syncs the user `john@permit.io` with an email, a name, one attribute, and the role `viewer` in the `default` tenant. The role and the tenant must exist in the environment. Replace `<YOUR_API_KEY>` with your environment API key:
 
 ```go
-newUser, err := Permit.Api.Users.SyncUser(ctx, *user)
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/permitio/permit-golang/v2"
+	"github.com/permitio/permit-golang/v2/models"
+)
+
+func main() {
+	ctx := context.Background()
+	client, err := permit.New(permit.WithAPIKey("<YOUR_API_KEY>"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	result, err := client.Users.Sync(ctx, models.UserCreate{
+		Key:             "john@permit.io",
+		Email:           "john@permit.io",
+		FirstName:       "John",
+		Attributes:      models.Attributes{"department": "sales"},
+		RoleAssignments: []models.UserRoleCreate{{Role: "viewer", Tenant: "default"}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("created:", result.Created, "user:", result.User.Key)
+}
 ```
 
-## `Users.SyncUser` return value and errors
+The first run prints `created: true user: john@permit.io`. The next run updates the same user and prints `created: false user: john@permit.io`.
 
-On success, `Users.SyncUser` returns a `*models.UserRead` for the created or updated user.
+## Wait until the PDP has the synced user
 
-If the call fails, `err` holds an `errors.PermitError` from the `github.com/permitio/permit-golang/pkg/errors` package. Its `StatusCode` field has the HTTP status, and its `ErrorCode` field has one of these codes:
+A permission check that runs right after `Users.Sync` can reach the PDP before the PDP has the user. If you run the PDP container, create the client with `permit.WithFactsViaPDP()` and call `Sync` through `WaitForSync`. The PDP then answers after its policy data has the user, or after the timeout:
 
-| `ErrorCode` | Cause |
+```go
+waiting := client.Users.WaitForSync(10 * time.Second)
+result, err := waiting.Sync(ctx, models.UserCreate{Key: "john@permit.io"})
+if err != nil {
+	return err
+}
+fmt.Println(result.User.Key)
+```
+
+`WaitForSync` needs a client with `permit.WithFactsViaPDP()`. Without it, the call returns `permit.ErrInvalidConfig` and sends no request. [Configure the Go SDK](/sdk/golang/configuration) describes both options.
+
+## `Users.Sync` return value and errors
+
+On success, `Users.Sync` returns a `*permit.UserSyncResult`:
+
+| Field | Type | Description |
+|---|---|---|
+| `User` | `models.UserRead` | The user as Permit stores it. [Get a user](/sdk/golang/user/Get#userread-fields) lists its fields. |
+| `Created` | `bool` | `true` when the request created the user, and `false` when the user existed. |
+
+`Users.Sync` is safe to repeat, so the SDK sends it again after HTTP 409, 429, 500, 502, 503, or 504 and after a failed connection. When an attempt creates the user but its reply gets lost, the next attempt finds the user and `Created` is `false`. Don't rely on `Created` alone for work that must run exactly once for each user.
+
+If the call fails, `err` holds a `*permit.Error` with the HTTP status and the details of the reply. Check for a cause with `errors.Is`:
+
+| Sentinel error | Cause |
 |---|---|
-| `UnprocessableEntityError` | HTTP 422: a field failed validation. |
-| `Unauthorized`, `ForbiddenAccess` | HTTP 401 or 403: the API key is invalid or has no access to the environment. |
-| `UnexpectedError` | A server error (HTTP 5xx) or a network error. |
+| `permit.ErrInvalidConfig` | `Key` is empty or holds a character that a URL path can't hold, such as `/`. The SDK sends no request. |
+| `permit.ErrNotFound` | HTTP 404: for example, the environment doesn't have the role or the tenant of a role assignment. |
+| `permit.ErrValidation` | HTTP 422: a field failed validation. The `Validation` field of the `*permit.Error` lists the fields. |
+| `permit.ErrUnauthorized`, `permit.ErrForbidden` | HTTP 401 or 403: the API key is invalid or has no access to the environment. |
+
+[Errors and retries](/sdk/golang/errors-and-retries) describes the error type and the retry rules.
 
 ## Related user methods
 
-- [Assign a role to a user with the Go SDK](/sdk/golang/user/AssignRole)
 - [Create a user with the Go SDK](/sdk/golang/user/Create)
-- [Get a user with the Go SDK](/sdk/golang/user/Get)
+- [Update a user with the Go SDK](/sdk/golang/user/Update)
+- [Assign a role to a user with the Go SDK](/sdk/golang/user/AssignRole)
+- [Create or replace many users in one request](/sdk/golang/bulk-operations)
 - [Sync users and assign roles](/how-to/sync-users)
