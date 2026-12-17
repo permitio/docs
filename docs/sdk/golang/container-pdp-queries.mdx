@@ -1,0 +1,247 @@
+---
+title: Query a container PDP with the Go SDK
+sidebar_label: Container PDP queries
+description: "See which Go SDK calls need a container PDP, and list a user's tenants and permissions, the users authorized on a resource, and local role assignments, or check access to a URL."
+---
+
+The Go SDK asks the policy decision point (PDP) more questions than `client.Check()` does: which tenants a user has a role in, who can act on a resource, which role assignments the PDP holds, or whether a user can call a URL. The Cloud PDP serves some of these calls, and the others need a container PDP. This reference is for backend developers who choose a PDP for a Go application, or whose call returned `permit.ErrContainerPDPOnly`.
+
+## Calls that each PDP serves \{#pdp-support}
+
+Every call in the table goes to the PDP URL of the client, and needs an environment API key.
+
+| Call | PDP endpoint | Container PDP | Cloud PDP |
+|---|---|---|---|
+| `client.Check` | `POST /allowed` | Yes | Yes |
+| `client.BulkCheck`, `permit.FilterObjects` | `POST /allowed/bulk` | Yes | Yes |
+| [`client.UserPermissions`](#user-permissions) | `POST /user-permissions` | Yes | Yes |
+| [`client.AuthorizedUsers`](#authorized-users) | `POST /authorized_users` | Yes | Yes |
+| [`client.UserTenants`](#user-tenants) | `POST /user-tenants` | Yes | Yes |
+| [`client.AuthZEN`](/sdk/golang/authzen) | `POST /access/v1/*`, `GET /.well-known/authzen-configuration` | Yes | Yes |
+| [`client.LocalRoleAssignments`, `client.LocalRoleAssignmentsAll`](#local-role-assignments) | `GET /local/role_assignments` | Yes | No |
+| [`client.CheckURL`](#check-url) | `POST /allowed_url` | Yes | No |
+| [`client.AllTenantsCheck`](#all-tenants-check) | `POST /allowed/all-tenants` | Yes | No |
+
+Two more cases need a container PDP:
+
+- **Attribute-based access control (ABAC) policies.** The Cloud PDP doesn't evaluate ABAC policies, whatever the call. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+- **Facts through the PDP.** With the option `permit.WithFactsViaPDP()`, the calls of `client.Users`, `client.Tenants`, `client.RoleAssignments`, `client.ResourceInstances`, and `client.RelationshipTuples` go to the PDP too. See [Configure the Go SDK](/sdk/golang/configuration).
+
+For the calls that Permit Nexus PDP serves, see [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
+
+## Prerequisites
+
+- Go 1.26 or later, and the Go SDK, v2.0.0 or later: `go get github.com/permitio/permit-golang/v2`
+- Your environment API key ([Get your API key](/overview/get-api-key))
+- A container PDP ([Run the PDP](/overview/run-pdp)). `client.AuthorizedUsers()` needs PDP version 0.4.0 or later, and `client.LocalRoleAssignments()` needs version 0.3.0 or later. `client.CheckURL()` needs version 0.2.19 or later, and 0.8.0 or later for regex mapping rules.
+
+## Connect the client to a container PDP \{#client}
+
+Pass the address of the container to `permit.WithPDPURL()`, or set the environment variable `PERMIT_PDP_URL`. Without either, the client uses `http://localhost:7766`. Replace `<YOUR_API_KEY>` with your environment API key.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	client, err := permit.New(
+		permit.WithAPIKey("<YOUR_API_KEY>"),
+		permit.WithPDPURL("http://localhost:7766"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := run(context.Background(), client); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context, client *permit.Client) error {
+	allowed, err := client.Check(ctx,
+		permit.User{Key: "john@permit.io"}, "read", permit.Resource{Type: "document"})
+	if err != nil {
+		return err
+	}
+	fmt.Println("John can read documents:", allowed)
+	return nil
+}
+```
+
+When John has a role in the tenant `default` that grants `read` on `document`, the program prints `John can read documents: true`. The other samples on this page are bodies of the `run` function.
+
+## List the tenants of a user with `UserTenants` \{#user-tenants}
+
+`client.UserTenants(ctx, user, opts...)` returns the tenants in which the user has a role, as a `[]permit.TenantDetails`. Each item has the tenant's `Key` and `Attributes`. The container PDP and the Cloud PDP both serve the call.
+
+```go
+tenants, err := client.UserTenants(ctx, permit.User{Key: "john@permit.io"})
+if err != nil {
+	return err
+}
+for _, tenant := range tenants {
+	fmt.Println(tenant.Key)
+}
+```
+
+For a user with a role in the tenants `default` and `acme-corp`, the sample prints both keys. The slice is empty for a user who has no role in any tenant. A user who is a member of a tenant without a role in it isn't listed for that tenant.
+
+## List the users authorized on a resource with `AuthorizedUsers` \{#authorized-users}
+
+`client.AuthorizedUsers(ctx, action, resource, opts...)` returns the users who can perform the action on the resource, each with the role assignments that grant the access. Set `Key` to ask about a resource instance, and leave it empty to ask about the resource type. The container PDP and the Cloud PDP both serve the call.
+
+```go
+result, err := client.AuthorizedUsers(ctx, "read",
+	permit.Resource{Type: "document", Key: "2026-report", Tenant: "default"})
+if err != nil {
+	return err
+}
+for user, assignments := range result.Users {
+	for _, assignment := range assignments {
+		fmt.Println(user, "as", assignment.Role, "on", assignment.Resource)
+	}
+}
+```
+
+For a user with the resource role `editor` on the report, the sample prints `john@permit.io as document#editor on document:2026-report`. For a user with the tenant-level role `viewer`, a container PDP returns the role `viewer` on `__tenant:default`, and the Cloud PDP returns `__tenant#viewer` on `__tenant:default`.
+
+A container PDP lists a user whom only an ABAC rule allows when you pass the option `permit.WithDecisionContext(map[string]any{"enable_abac_authorized_users": true})`. ABAC evaluation takes more PDP resources, so pass the flag only on the calls that need it. See [List the users authorized on a resource](/how-to/enforce-permissions/authorized-users).
+
+## Get a user's permissions with a context \{#user-permissions}
+
+`client.UserPermissions(ctx, user, opts...)` returns the roles and the permissions of a user in each tenant and on each resource instance, as a `map[string]permit.ObjectPermissions`. The container PDP and the Cloud PDP both serve the call. The context flag `enable_abac_user_permissions` adds the permissions that ABAC rules grant, which needs a container PDP and a list of resource types.
+
+```go
+permissions, err := client.UserPermissions(ctx,
+	permit.User{Key: "john@permit.io"},
+	permit.WithTenants("default"),
+	permit.WithResourceTypes("document", "__tenant"),
+	permit.WithDecisionContext(map[string]any{"enable_abac_user_permissions": true}),
+)
+if err != nil {
+	return err
+}
+for key, entry := range permissions {
+	fmt.Println(key, entry.Roles, entry.Permissions)
+}
+```
+
+The key of an entry is `__tenant:<tenant_key>` for a tenant, and `<resource_type>:<resource_key>` for a resource instance. For a user with the role `viewer` in the tenant `default`, the sample prints a line such as `__tenant:default [viewer] [document:read]`. The map is empty when the user has no permissions. For the filters, see [Get all permissions of a user](/how-to/enforce-permissions/user-permissions#filtering-out-the-results).
+
+## List role assignments from the PDP with `LocalRoleAssignments` \{#local-role-assignments}
+
+`client.LocalRoleAssignmentsAll(ctx, opts)` returns an iterator over the role assignments that a container PDP holds, and requests the pages as the loop needs them. `client.LocalRoleAssignments(ctx, opts)` returns one page, as a `*permit.Page[permit.LocalRoleAssignment]`. Only a container PDP serves these calls.
+
+```go
+opts := &permit.LocalRoleAssignmentsOptions{User: "john@permit.io", Tenant: "default"}
+for assignment, err := range client.LocalRoleAssignmentsAll(ctx, opts) {
+	if err != nil {
+		return err
+	}
+	if assignment.ResourceInstance == nil {
+		fmt.Println(assignment.Role, "in the tenant", assignment.Tenant)
+		continue
+	}
+	fmt.Println(assignment.Role, "on", *assignment.ResourceInstance)
+}
+```
+
+For a user with a tenant-level role and a resource role, the sample prints one line for each, such as `viewer in the tenant default` and `editor on document:2026-report`.
+
+Every field of `permit.LocalRoleAssignmentsOptions` is optional, and `nil` options list every role assignment:
+
+| Field | Returns role assignments |
+|---|---|
+| `User` | Of the user with this key. |
+| `Role` | Of the role with this key. |
+| `Tenant` | In the tenant with this key. Without `Tenant`, the result covers all tenants. |
+| `Resource` | On instances of the resource type with this key. |
+| `ResourceInstance` | On this resource instance, in the `type:key` format, for example `document:2026-report`. |
+| `Page`, `PerPage` | On this page, from 1, with up to 100 items on a page. `PerPage` defaults to `100`. |
+
+The PDP answers from the data that it has loaded, so a role assignment that you created a moment ago can be missing. To read the role assignments that Permit stores, call `client.RoleAssignments.List()`.
+
+## Check access to a URL with `CheckURL` \{#check-url}
+
+`client.CheckURL(ctx, user, method, url, tenant, opts...)` asks whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule. Only a container PDP serves the call. Create the rules in the Permit dashboard or with `client.ProxyConfigs`. See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+
+```go
+allowed, err := client.CheckURL(ctx,
+	permit.User{Key: "john@permit.io"},
+	"GET",
+	"https://api.example.com/documents/2026-report",
+	"default", // the tenant key
+)
+if err != nil {
+	return err
+}
+fmt.Println("request allowed:", allowed)
+```
+
+The sample prints `request allowed: true` when a rule matches and the policy allows the action. The result is `false` when the policy denies the action, or when no rule matches the URL and the method.
+
+Pass the full URL, with the scheme and the host. The SDK sends the method and the URL to the PDP as you give them, and doesn't fetch the URL. An empty tenant sends the client's default tenant, which is `default` unless you set another with `permit.WithDefaultTenant()`.
+
+## Find the tenants where a user can act with `AllTenantsCheck` \{#all-tenants-check}
+
+`client.AllTenantsCheck(ctx, user, action, resource, opts...)` returns the tenants in which the user can perform one action, as a `[]permit.TenantDetails`. Only a container PDP serves the call.
+
+```go
+tenants, err := client.AllTenantsCheck(ctx,
+	permit.User{Key: "john@permit.io"}, "read", permit.Resource{Type: "document"})
+if err != nil {
+	return err
+}
+for _, tenant := range tenants {
+	fmt.Println(tenant.Key)
+}
+```
+
+The sample prints the key of each tenant where John can read documents. The PDP checks every tenant of the environment, so the `Tenant` of the resource doesn't change the result. On the Cloud PDP, call `client.UserPermissions()` without `permit.WithTenants()` instead, and read the entries whose key starts with `__tenant:`. See [Check a permission in all tenants](/how-to/enforce-permissions/all-tenants-check).
+
+## Handle a container-only call on the Cloud PDP \{#container-pdp-only-error}
+
+The Cloud PDP answers a call that only a container PDP serves with status `404` and an empty body. The SDK returns an error that matches `permit.ErrContainerPDPOnly`, after one request and without a retry. The error doesn't match `permit.ErrNotFound`, so code that treats a missing object as "not found" doesn't hide a wrong PDP URL.
+
+```go
+_, err := client.CheckURL(ctx,
+	permit.User{Key: "john@permit.io"}, "GET", "https://api.example.com/documents", "default")
+if errors.Is(err, permit.ErrContainerPDPOnly) {
+	return fmt.Errorf("set PERMIT_PDP_URL to a container PDP: %w", err)
+}
+if err != nil {
+	return err
+}
+```
+
+With `https://cloudpdp.api.permit.io` as the PDP URL, the error names the endpoint:
+
+```text
+set PERMIT_PDP_URL to a container PDP: permit: is_allowed_url_allowed_url_post: POST /allowed_url: status 404: permit: only the PDP container serves this route
+```
+
+These errors can come from every call on this page:
+
+| `errors.Is` target | Cause |
+|---|---|
+| `permit.ErrContainerPDPOnly` | The PDP doesn't serve the endpoint. Point the client at a container PDP. |
+| `permit.ErrInvalidConfig` | An argument is missing, such as the key of the user or the type of the resource. The SDK sends no request. |
+| `permit.ErrUnauthorized` | The PDP doesn't accept the API key. Start the container with the API key of the client. |
+| `permit.ErrMalformedDecision` | The PDP answered with status `200`, and the body isn't the result of the call. |
+
+When a call fails, it returns an error and no result, so an empty result with a `nil` error is the PDP's answer. See [Errors and retries in the Go SDK](/sdk/golang/errors-and-retries).
+
+## Related pages
+
+- [Use the AuthZEN API with the Go SDK](/sdk/golang/authzen)
+- [Configure the Go SDK](/sdk/golang/configuration)
+- [Filter data by permission](/how-to/enforce-permissions/data-filtering)
+- [Go SDK reference on pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2)
