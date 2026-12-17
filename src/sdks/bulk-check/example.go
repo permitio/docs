@@ -1,52 +1,33 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log"
 
-	"github.com/permitio/permit-golang/pkg/permit"
-	"github.com/permitio/permit-golang/pkg/config"
-	"github.com/permitio/permit-golang/pkg/enforcement"
+	"github.com/permitio/permit-golang/v2"
 )
 
 func main() {
-	// Create permit client
-	permitConfig := config.NewConfigBuilder("").Build()
-	permit := p.New(permitConfig)
-
-	requestContext := map[string]string{
-		"source": "docs",
-	}
-
-	usersToCheck := []string{
-		"john@doe.com",
-		"jane@doe.com",
-	}
-
-	checkRequests := make([]enforcement.CheckRequest, len(usersToCheck))
-	// Create the requests to check
-	resource := enforcement.ResourceBuilder("document").Build()
-	for i, userKey := range usersToCheck {
-		user := enforcement.UserBuilder(userKey).Build()
-		checkRequests[i] = *enforcement.NewCheckRequest(user, "read", resource, requestContext)
-	}
-
-	var results []bool
-	// Perform the bulk check
-	results, err := permit.BulkCheck(checkRequests...)
+	ctx := context.Background()
+	client, err := permit.New(
+		permit.WithAPIKey("<YOUR_API_KEY>"),
+		permit.WithPDPURL("http://localhost:7766"),
+	)
 	if err != nil {
-		fmt.Printf("Error enforcing permissions: %s\n", err)
-	} else {
-		// The response indexes correspond to the request indexes
-		for i, request := range checkRequests {
-			if results[i] {
-				fmt.Printf("%d. User '%s' is PERMITTED to '%s' a '%s'\n",
-					i, request.User.Key, request.Action, request.Resource.Type,
-				)
-			} else {
-				fmt.Printf("%d. User '%s' is NOT PERMITTED to '%s' a '%s'\n",
-					i, request.User.Key, request.Action, request.Resource.Type,
-				)
-			}
-		}
+		log.Fatal(err)
 	}
+	defer client.Close()
+
+	decisions, err := client.BulkCheck(ctx, []permit.CheckRequest{
+		{User: permit.User{Key: "anna@smith.com"}, Action: "read", Resource: permit.Resource{Type: "contract"}},
+		{User: permit.User{Key: "anna@smith.com"}, Action: "create", Resource: permit.Resource{Type: "document"}},
+		{User: permit.User{Key: "john@walker.com"}, Action: "sign", Resource: permit.Resource{Type: "contract"}},
+		{User: permit.User{Key: "jane@jarvis.com"}, Action: "authorize", Resource: permit.Resource{Type: "invoice"}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// decisions[i] is the decision of the check at index i
+	fmt.Println(decisions)
 }
