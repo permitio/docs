@@ -1,0 +1,243 @@
+---
+title: Early access APIs in the Go SDK
+sidebar_label: Early access APIs
+description: "Use the early access APIs of Permit from Go: access requests, operation approvals, Permit Elements configurations and sessions, and Policy Guards."
+---
+
+The Go SDK has typed methods for the parts of the Permit.io API that are in early access: access requests, operation approvals, the configurations of Permit Elements, and Policy Guards. This reference is for Go developers who build approval flows, set up Permit Elements (embeddable UI components) from code, or lock permissions across projects.
+
+Each example uses a `client` from `permit.New()` and a `ctx` of type `context.Context`. See [Configure the Go SDK](/sdk/golang/configuration). No call on this page needs a policy decision point (PDP).
+
+## What early access means for the Go API \{#what-early-access-means}
+
+Permit marks some API endpoints as early access (EAP) in the [API reference](https://api.permit.io/v2/redoc). Permit can change these endpoints before they are generally available. If an endpoint changes so that it no longer accepts a call of your SDK version, the call returns the error of the Permit API as a `*permit.Error`. Before you depend on an early access method in production, test it with the SDK version that you deploy, and handle its errors.
+
+These parts of the SDK call early access endpoints:
+
+| Part | What it does | API key and identity |
+|---|---|---|
+| [`client.AccessRequests`](#access-requests) | Creates, lists, and reviews access requests. | An environment API key. Each call names the user that it acts as. |
+| [`client.Elements`](#elements-session), except `LoginAs` | Creates, lists, and reviews access requests and operation approvals as a logged-in user. | The token of the user's login replaces the API key. |
+| [`client.ElementsConfigs`](#elements-configs) | Manages the configurations of Permit Elements. | An environment API key. |
+| [`client.PolicyGuards`](#policy-guards) | Manages Policy Guards. | An organization API key. |
+
+The first three act on one environment. With a project or organization API key, [select the environment](/sdk/golang/environment-administration#select-an-environment) with `permit.WithScope`.
+
+`client.Elements.LoginAs` is generally available. The `Content` method of its result, which a login route returns for the bearer and header login methods, is in early access. The documentation of each service on [pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2) says when it is in early access.
+
+## Access requests \{#access-requests}
+
+A user who lacks a role can request it. When a reviewer approves the request, Permit assigns the role to the user. The requests belong to an Elements configuration of the type `models.ElementsTypeApprovalFlow`, which you create in the Permit dashboard or with [`client.ElementsConfigs`](#elements-configs). For the flow in an application, see [Access Request element](/embeddable-uis/element/access-request).
+
+Each method of `client.AccessRequests` takes a `permit.ElementsUser` first: the configuration, the user that the call acts as, and the tenant. The user must have a role in the tenant. The permission level of that role in the configuration decides what the user can do.
+
+In this code, the user `alice` requests the role `editor`, and the user `carol` approves the request. Replace `access-requests` with the key of your configuration:
+
+```go
+alice := permit.ElementsUser{
+	ElementsConfigKey: "access-requests", UserKey: "alice", TenantKey: "acme",
+}
+request, err := client.AccessRequests.Create(ctx, alice, models.AccessRequestUserCreate{
+	Details: models.AccessRequestCreateDetails{Tenant: "acme", Role: "editor"},
+	Reason:  "I edit the product pages",
+})
+if err != nil {
+	return err
+}
+
+carol := permit.ElementsUser{
+	ElementsConfigKey: "access-requests", UserKey: "carol", TenantKey: "acme",
+}
+approved, err := client.AccessRequests.Approve(ctx, carol, request.ID,
+	models.AccessRequestReview{ReviewerComment: "Approved for the launch"})
+if errors.Is(err, permit.ErrForbidden) {
+	fmt.Println("carol can't review the request")
+	return nil
+}
+if err != nil {
+	return err
+}
+fmt.Println(approved.ID, approved.Status)
+```
+
+The code prints the ID of the request and `approved`. `Deny` refuses a request, and `Cancel` withdraws it. `List` and `All` read the requests, with filters in `permit.AccessRequestsListOptions`. See [`AccessRequestsService` on pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2#AccessRequestsService).
+
+:::warning
+`client.AccessRequests` uses your API key and trusts the `UserKey` that you pass. Take the user from the authenticated session of your application, never from the body or the query of a request. Otherwise a user can act as a reviewer.
+:::
+
+## Get the session of an Elements user \{#elements-session}
+
+The methods of `client.Elements` act as a user who is logged in to Permit Elements. Call `client.Elements.LoginAs` with the user and the tenant, and build a `permit.ElementsSession` from the token of the login:
+
+```go
+login, err := client.Elements.LoginAs(ctx, models.UserLoginRequestInput{
+	UserID: "carol", TenantID: "acme",
+})
+if err != nil {
+	return err
+}
+if login.Error != "" {
+	return fmt.Errorf("log in to Elements: %s (code %d)", login.Error, login.ErrorCode)
+}
+session := permit.ElementsSession{
+	ElementsConfigKey: "access-requests",
+	Token:             login.ElementBearerToken,
+}
+
+opts := &permit.ElementsAccessRequestsListOptions{Tenant: "acme"}
+for request, err := range client.Elements.AllAccessRequests(ctx, session, opts) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(request.ID, request.Status, request.RequestingUserEmail)
+}
+```
+
+The code prints one line for each access request that `carol` can see.
+
+- **Check `login.Error`.** When a login fails, `LoginAs` returns a `nil` error and a reply whose `Error` and `ErrorCode` say why, such as a user without a role in the tenant.
+- **Use an environment API key with write or admin access.** For a project or organization API key, or an environment API key with read access, the reply has the `ErrorCode` 403.
+- **Pass the tenant to each list of access requests.** A session doesn't hold the tenant of the login, so set `Tenant` to the tenant that the user logged in to.
+- **Log in again when the token expires.** A call with an expired token returns an error that matches `permit.ErrUnauthorized`.
+
+The session token replaces your API key in each call, so the Permit API enforces what the user can do. `Token`, `ElementBearerToken`, and `RedirectURL` are `models.Secret` values: they print `[REDACTED]`, also in JSON. To send one to a browser, read it with its `Value` method.
+
+To log a user in to an element in the browser, see [Log users in to Permit Elements](/embeddable-uis/element-login).
+
+## Operation approvals \{#operation-approvals}
+
+An operation approval lets a user perform one sensitive operation on a resource instance after a reviewer approves it. When the reviewer approves, Permit assigns the role `_Approved_` on the instance to the user. For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+
+The methods need a [session](#elements-session) whose configuration has the type `models.ElementsTypeOperationApproval`. When you create the first configuration of that type, Permit adds the roles `_Reviewer_` and `_Approved_` to its resource. For another resource in the same environment, create the two roles yourself: `_Reviewer_` with the actions `review`, `approve`, and `deny`, and `_Approved_` with the action `operate`.
+
+This function requests an approval for the transfer `transfer-1` as one user, assigns a reviewer, and approves the request as the reviewer:
+
+```go
+func approveTransfer(
+	ctx context.Context, client *permit.Client, requester, reviewer permit.ElementsSession,
+) error {
+	approval, err := client.Elements.CreateOperationApproval(ctx, requester,
+		models.OperationApprovalUserCreate{
+			Details: models.OperationApprovalCreateDetails{
+				Tenant: "acme", Resource: "transfer", ResourceInstance: "transfer-1",
+			},
+			Reason: "Pay the supplier",
+		})
+	if err != nil {
+		return err
+	}
+
+	_, err = client.RoleAssignments.Assign(ctx, models.RoleAssignmentCreate{
+		User: "carol", Role: "_Reviewer_", Tenant: "acme",
+		ResourceInstance: "transfer:transfer-1",
+	})
+	if err != nil && !errors.Is(err, permit.ErrConflict) {
+		return err
+	}
+
+	_, err = client.Elements.ApproveOperationApproval(ctx, reviewer, approval.ID,
+		models.OperationApprovalReview{ReviewerComment: "Checked the invoice"})
+	return err
+}
+```
+
+`requester` is the session of the user who wants to make the transfer, and `reviewer` is the session of `carol`. If the resource instance doesn't exist, `CreateOperationApproval` creates it.
+
+A reviewer needs the role `_Reviewer_` on the resource instance, and a user can't approve their own request. Otherwise the call returns an error that matches `permit.ErrForbidden`. `ListOperationApprovals` returns the approvals that the user of the session can review. It can return a page with fewer approvals than `PerPage`, or none, while a later page has more. To read them all, use `AllOperationApprovals`.
+
+For every method, see [`ElementsService` on pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2#ElementsService).
+
+## Elements configurations \{#elements-configs}
+
+An Elements configuration holds the settings of one element: its type, the [permission level](/embeddable-uis/permission-levels) of each role, and its webhook. This code creates a User Management element in which the role `admin` has Level 1:
+
+```go
+config, err := client.ElementsConfigs.Create(ctx, models.ElementsConfigCreate{
+	Key:          "team-members",
+	Name:         "Team members",
+	ElementsType: models.ElementsTypeUserManagement,
+	RolesToLevels: map[models.ElementsPermissionLevel][]string{
+		models.ElementsPermissionLevel1: {"admin"},
+		models.ElementsPermissionLevel4: {"viewer"},
+	},
+})
+if errors.Is(err, permit.ErrConflict) {
+	fmt.Println("the environment has a configuration team-members already")
+	return nil
+}
+if err != nil {
+	return err
+}
+fmt.Println("created", config.Key, config.ID)
+```
+
+The roles must exist in the environment. The result of `Create` has an empty `RolesToLevels`, so read the levels with `client.ElementsConfigs.Get`.
+
+To send the events of the element to your backend, set `Webhook` to a `*models.WebhookCreateWithElements` with the HTTPS `URL` of your endpoint and a `BearerToken`, such as `models.NewSecret(os.Getenv("WEBHOOK_TOKEN"))`. See [Element webhooks](/embeddable-uis/webhooks).
+
+For every method, see [`ElementsConfigsService` on pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2#ElementsConfigsService).
+
+## Policy Guards \{#policy-guards}
+
+A Policy Guard applies the same permission rules to every environment of several projects and locks those permissions. A scope names the projects, and its rules name the permissions. An organization has at most one scope.
+
+:::warning
+While a project is in a scope, a change to a permission that a rule covers fails with HTTP 403, and you can't delete the project or its environments. For the full list of what Permit locks, see [How Permit applies a Policy Guard](/how-to/policy-guard/policy_guard#how-permit-applies-a-policy-guard).
+:::
+
+`client.PolicyGuards` needs an organization API key. This code creates a scope for the project `my-project`, and lets the role `viewer` read documents in every environment of the project:
+
+```go
+scope, err := client.PolicyGuards.CreateScope(ctx, models.PolicyGuardScopeCreate{
+	Key:     "baseline",
+	Details: []models.PolicyGuardScopeDetailCreate{{ProjectID: "my-project"}},
+})
+if errors.Is(err, permit.ErrConflict) {
+	fmt.Println("the organization has a scope already")
+	return nil
+}
+if err != nil {
+	return err
+}
+
+task, err := client.PolicyGuards.CreateRule(ctx, scope.Key, models.PolicyGuardRuleCreate{
+	ResourceKey: "document", ActionKey: "read", RoleKey: "viewer", IsAllowed: true,
+}, &permit.TaskOptions{Wait: 5 * time.Second})
+if err != nil {
+	return err
+}
+fmt.Println("the task that applies the rule is", task.Status)
+
+for rule, err := range client.PolicyGuards.AllRules(ctx, scope.Key, nil) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(rule.RoleKey, rule.ActionKey, rule.ResourceKey, rule.IsAllowed)
+}
+```
+
+Permit applies a rule in a background task. `Wait` is the longest time that the call waits for the task. If the task takes longer, `Status` is `models.TaskStatusProcessing`. The SDK has no method that reads the result of a Policy Guard task later, so check the permissions in the guarded environments.
+
+`AssociateProject` adds a project to a scope, and `DisassociateProject` removes it. With a project or environment API key, `ListScopes` returns an empty page and no error, also when the organization has a scope. For every method, see [`PolicyGuardsService` on pkg.go.dev](https://pkg.go.dev/github.com/permitio/permit-golang/v2#PolicyGuardsService).
+
+## Errors of early access calls \{#errors}
+
+Check the cause of an error with `errors.Is`:
+
+| Error | HTTP status | Cause |
+|---|---|---|
+| `permit.ErrUnauthorized` | 401 | For `client.AccessRequests`, the user or the tenant doesn't exist, or the user has no role in the tenant. For a session, the token expired or isn't a login token. |
+| `permit.ErrForbidden` | 403 | The user's permission level or role doesn't allow the action, or the API key has the wrong level. |
+| `permit.ErrNotFound` | 404 | The configuration, role, request, or scope doesn't exist. |
+| `permit.ErrConflict` | 409 | The configuration key or the rule exists, or the organization has a scope. |
+| `permit.ErrInvalidConfig` | No request | A key or ID in the call has a character that the SDK doesn't allow, such as `/` or a space, or the client has no scope with an environment. |
+
+For all the error types and the retry rules, see [Handle errors and retries with the Go SDK](/sdk/golang/errors-and-retries).
+
+## Related pages
+
+- [Permit Elements overview](/embeddable-uis/overview)
+- [Policy Guard API guide](/how-to/policy-guard/policy_guard_api)
+- [Administer an environment with the Go SDK](/sdk/golang/environment-administration)
+- [Early access section of the SDK's README](https://github.com/permitio/permit-golang/blob/master/README.md#early-access)
