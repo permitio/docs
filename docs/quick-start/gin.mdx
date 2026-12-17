@@ -1,19 +1,19 @@
 ---
 title: "Externalize authorization in a Go Gin service so policy changes don't need a redeploy"
-description: "Externalize authorization in a Go Gin service: call permitClient.Check() from middleware and change roles and permissions in Permit without rebuilding or redeploying."
+description: "Externalize authorization in a Go Gin service: call client.Check() from middleware and change roles and permissions in Permit without rebuilding or redeploying."
 sidebar_position: 7
 ---
 
 import TimelineStep from "../../src/components/timeline/TimelineStep";
 import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 
-**Short answer:** To externalize authorization in a Go service, call `permitClient.Check()` from Gin middleware and keep the rules in Permit, so a policy change needs no rebuild or redeploy. Use it when roles and permissions change more often than your releases. Don't use it when a few fixed role checks in one binary cover your needs.
+**Short answer:** To externalize authorization in a Go service, call `client.Check()` from Gin middleware and keep the rules in Permit, so a policy change needs no rebuild or redeploy. Use it when roles and permissions change more often than your releases. Don't use it when a few fixed role checks in one binary cover your needs.
 
 | Fact | Value |
 |---|---|
 | Question this page answers | How do I externalize authorization in Gin so policy changes don't need a redeploy? |
-| Where the check runs | the middleware on `POST /posts`, which calls `permitClient.Check()`. |
-| SDK | Go SDK, `github.com/permitio/permit-golang`. The SDK feature parity page lists version v1.2.8. See [Check permissions with the Go SDK](/sdk/golang/quickstart-golang). |
+| Where the check runs | the middleware on `POST /posts`, which calls `client.Check()`. |
+| SDK | Version 2 of the Go SDK, `github.com/permitio/permit-golang/v2`, which needs Go 1.26.0 or later. See [Check permissions with the Go SDK](/sdk/golang/quickstart-golang). |
 | PDP | A container PDP at `http://localhost:7766` in this tutorial, or the Cloud PDP. See [PDP overview](/concepts/pdp/overview). |
 | Models used | RBAC for the **Author** and **Reader** roles. ReBAC and ABAC are also supported. |
 | Policy changes | You change roles and permissions in the Permit dashboard. The application code and the deployment stay the same. |
@@ -30,12 +30,12 @@ When you finish, your Gin app has two endpoints:
 | Endpoint | What it does |
 |---|---|
 | `POST /register` | Syncs a user to Permit.io and assigns the user the **Reader** role in the `default` tenant |
-| `POST /posts` | Runs middleware that calls `permitClient.Check()` and returns `403` unless the user in the `X-User` header has permission to `create` a `Post` |
+| `POST /posts` | Runs middleware that calls `client.Check()` and returns `403` unless the user in the `X-User` header has permission to `create` a `Post` |
 
 ## Prerequisites
 
 - A Permit.io account. See [Create a Permit.io account](/quickstart).
-- [Go](https://go.dev/doc/install) and a Go module for your app. The app uses [Gin](https://github.com/gin-gonic/gin).
+- [Go](https://go.dev/doc/install) 1.26.0 or later, and a Go module for your app. To create a module in an empty directory, run `go mod init example.com/gin-permit`. The app uses [Gin](https://github.com/gin-gonic/gin).
 - [Node.js](https://nodejs.org/en) and npm, to install the Permit CLI.
 - [Docker](https://www.docker.com/), to run the policy decision point (PDP) container.
 
@@ -133,79 +133,46 @@ The Free Post resource set is an ABAC rule, and the Cloud PDP doesn't evaluate A
 
 ## 4. Build the Gin app \{#integration-guide}
 
-All the Go code in this section goes in one file, `main.go`, in your Go module.
+All the Go code in this section goes in one file, `main.go`, in your Go module. The code passes the Permit client to the handlers as an argument, so the file needs no global variables.
 
 <TimelineWrapper>
 <TimelineStep>
 
 ### Install the Go SDK \{#installing-the-golang-sdk}
 
-In your Go module directory, install the Permit Go SDK:
+In your Go module directory, install the Permit Go SDK and Gin:
 
 ```bash
-go get github.com/permitio/permit-golang
+go get github.com/permitio/permit-golang/v2 github.com/gin-gonic/gin
 ```
 
-The code in this tutorial also imports Gin (`github.com/gin-gonic/gin`), zap (`go.uber.org/zap`), and godotenv (`github.com/joho/godotenv`). After you add the code, run `go mod tidy` to download these modules. For all SDK options, see [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+For all SDK options, see [Configure the Go SDK](/sdk/golang/configuration).
 
 </TimelineStep>
 <TimelineStep>
 
-### Declare the imports and the Permit client variable \{#setting-up-the-gin-application}
+### Create the Permit client and the Gin app \{#setting-up-the-gin-application}
 
-Add the imports, a package-level `permitClient` variable, and the `UserIn` struct to `main.go`:
+Create `main.go` with a Permit client, a Gin router, and a health check route:
 
 ```go
 package main
 
 import (
-	"context"
 	"log"
 	"net/http"
-	"os"
 
 	"github.com/gin-gonic/gin"
-	"github.com/joho/godotenv"
-	"github.com/permitio/permit-golang/pkg/config"
-	"github.com/permitio/permit-golang/pkg/enforcement"
-	"github.com/permitio/permit-golang/pkg/models"
-	"github.com/permitio/permit-golang/pkg/permit"
-	"go.uber.org/zap"
+	"github.com/permitio/permit-golang/v2"
 )
 
-var permitClient *permit.Client
-
-// struct for user input
-type UserIn struct {
-	Email     string `json:"email" binding:"required,email"`
-	FirstName string `json:"first_name" binding:"required"`
-	LastName  string `json:"last_name" binding:"required"`
-}
-```
-
-The `UserIn` struct binds the JSON body of a `POST /register` request. Gin's `binding` tags reject a request without a valid `email`, `first_name`, or `last_name`.
-
-</TimelineStep>
-<TimelineStep>
-
-### Initialize the Permit client and define the routes \{#defining-the-routes}
-
-Add the `main` function to `main.go`:
-
-```go
-// main.go
 func main() {
-	_ = godotenv.Load()
-
-	apiKey := os.Getenv("PERMIT_API_KEY")
-	pdpURL := os.Getenv("PDP_URL")
-
-	permitClient = permit.NewPermit(
-		config.NewConfigBuilder(apiKey).
-			WithLogger(zap.NewExample()).
-			WithPdpUrl(pdpURL).
-			Build(),
-	)
+	// permit.New reads PERMIT_API_KEY and PERMIT_PDP_URL from the environment.
+	client, err := permit.New()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
 
 	router := gin.Default()
 
@@ -214,141 +181,150 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"message": "Hello, Gin with Permit!"})
 	})
 
-	// register new user
-	router.POST("/register", registerUserHandler)
-
-	// protected endpoint: only authors can create posts
-	router.POST("/posts", CreatePostMiddleware(), func(c *gin.Context) {
-		c.JSON(http.StatusCreated, gin.H{
-			"message": "Post created successfully",
-		})
-	})
+	// Add the /register and /posts routes here.
 
 	log.Println("Server running on http://localhost:8000")
-	router.Run(":8000")
+	// router.Run returns only when the server fails.
+	log.Println(router.Run(":8000"))
 }
 ```
 
-The `main` function loads a `.env` file with godotenv, if one exists, and creates the Permit client from two environment variables:
+`permit.New()` creates the Permit client from two environment variables:
 
 | Variable | Value |
 |---|---|
 | `PERMIT_API_KEY` | Your environment API key from [2. Get your API key](#2-get-your-api-key) |
-| `PDP_URL` | The PDP address from [3. Run the PDP](#setting-up-the-pdp-server): `http://localhost:7766` |
+| `PERMIT_PDP_URL` | The PDP address from [3. Run the PDP](#setting-up-the-pdp-server): `http://localhost:7766`, which is also the default |
 
-The function then registers three routes on port `8000`:
-
-| Route | Handler |
-|---|---|
-| `GET /` | Returns a health message |
-| `POST /register` | `registerUserHandler` |
-| `POST /posts` | `CreatePostMiddleware()`, then a handler that returns `201` with `"Post created successfully"` |
+`permit.New()` returns an error when `PERMIT_API_KEY` isn't set.
 
 </TimelineStep>
 <TimelineStep>
 
 ### Add the /register handler \{#registering-a-new-user}
 
-Add `registerUserHandler` to `main.go`. The handler syncs the user to Permit.io with `permitClient.Api.Users.SyncUser()`, then assigns the user the **Reader** role in the `default` tenant with `permitClient.Api.Users.AssignRole()`.
+Add the `registerInput` struct and the `registerUser` function to `main.go`, and add `"github.com/permitio/permit-golang/v2/models"` to the imports. The handler calls `client.Users.Sync()`, which creates the user in Permit.io, or updates the user when the key exists, and assigns the **Reader** role in the `default` tenant.
 
 ```go
-// handler for /register endpoint
-func registerUserHandler(c *gin.Context) {
-	var user UserIn
-	if err := c.ShouldBindJSON(&user); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+// registerInput is the JSON body of POST /register.
+type registerInput struct {
+	Email     string `json:"email" binding:"required,email"`
+	FirstName string `json:"first_name" binding:"required"`
+	LastName  string `json:"last_name" binding:"required"`
+}
+
+// registerUser returns the handler for the /register endpoint.
+func registerUser(client *permit.Client) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var input registerInput
+		if err := c.ShouldBindJSON(&input); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+
+		synced, err := client.Users.Sync(c.Request.Context(), models.UserCreate{
+			Key:       input.Email,
+			Email:     input.Email,
+			FirstName: input.FirstName,
+			LastName:  input.LastName,
+			// Assign the Reader role to the user in the 'default' tenant.
+			RoleAssignments: []models.UserRoleCreate{{Role: "Reader", Tenant: "default"}},
+		})
+		if err != nil {
+			log.Println("sync user:", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to sync user"})
+			return
+		}
+
+		// Continue with your app's registration logic here,
+		// for example create a user record in your database.
+
+		c.JSON(http.StatusCreated, gin.H{
+			"message": "User registered and role assigned",
+			"user":    synced.User,
+		})
 	}
-
-	createUser := models.NewUserCreate(user.Email)
-	createUser.SetFirstName(user.FirstName)
-	createUser.SetLastName(user.LastName)
-	createUser.SetEmail(user.Email)
-
-	newUser, err := permitClient.Api.Users.SyncUser(context.Background(), *createUser)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to sync user"})
-		return
-	}
-	if newUser == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "User not found"})
-		return
-	}
-
-	// Assign the Reader role to the user in the 'default' tenant
-	roleAssignment, err := permitClient.Api.Users.AssignRole(context.Background(), user.Email, "Reader", "default")
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to assign role"})
-		return
-	}
-
-	// ... proceed with your app's registration logic
-	// For example, create a user record in your database here
-
-	c.JSON(http.StatusCreated, gin.H{
-		"message":         "User registered and role assigned",
-		"user":            newUser,
-		"role_assignment": roleAssignment,
-	})
 }
 ```
 
-The user's email address is the user key in Permit.io. The `/posts` middleware passes the same key to `permitClient.Check()`.
+Gin's `binding` tags reject a request without a valid `email`, `first_name`, or `last_name`. The user's email address is the user key in Permit.io. The `/posts` middleware passes the same key to `client.Check()`.
 
 </TimelineStep>
 <TimelineStep>
 
 ### Protect the /posts route with middleware \{#limiting-the-access-to-the-resource-using-middleware}
 
-Add `CreatePostMiddleware` to `main.go`. The middleware reads the user key from the `X-User` header and asks the PDP whether that user can `create` a `Post`:
+Add `requirePermission` and `createPost` to `main.go`. The middleware reads the user key from the `X-User` header and asks the PDP whether that user can perform the action on the resource:
 
 ```go
-// middleware for checking if the user can create a post
-func CreatePostMiddleware() gin.HandlerFunc {
+// requirePermission returns middleware that stops a request unless the PDP allows the action.
+func requirePermission(client *permit.Client, action, resource string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		user := c.GetHeader("X-User")
-		if user == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Missing permission header: X-User"})
-			c.Abort()
+		userKey := c.GetHeader("X-User")
+		if userKey == "" {
+			c.AbortWithStatusJSON(http.StatusBadRequest,
+				gin.H{"error": "Missing permission header: X-User"})
 			return
 		}
 
-		action := "create"
-		resource := "Post"
-
-		enfUser := enforcement.UserBuilder(user).Build()
-		enfResource := enforcement.ResourceBuilder(resource).Build()
-
-		permitted, err := permitClient.Check(enfUser, enforcement.Action(action), enfResource)
+		permitted, err := client.Check(c.Request.Context(),
+			permit.User{Key: userKey}, action, permit.Resource{Type: resource})
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Permission check failed"})
-			c.Abort()
+			// The check failed, so there is no decision: don't allow the action.
+			log.Println("permission check:", err)
+			c.AbortWithStatusJSON(http.StatusInternalServerError,
+				gin.H{"error": "Permission check failed"})
 			return
 		}
 		if !permitted {
-			c.JSON(http.StatusForbidden, gin.H{"message": "You are not authorized to create a post"})
-			c.Abort()
+			c.AbortWithStatusJSON(http.StatusForbidden,
+				gin.H{"message": "You are not authorized to " + action + " a " + resource})
 			return
 		}
 		c.Next()
 	}
 }
+
+// createPost handles POST /posts after requirePermission allows the request.
+func createPost(c *gin.Context) {
+	c.JSON(http.StatusCreated, gin.H{"message": "Post created successfully"})
+}
 ```
 
-The middleware responds as follows:
+The middleware responds as follows for the `create` action on a `Post`:
 
 | Condition | Response |
 |---|---|
 | The `X-User` header is missing | `400` with `"Missing permission header: X-User"` |
 | The PDP call fails | `500` with `"Permission check failed"` |
-| The PDP denies the request | `403` with `"You are not authorized to create a post"` |
+| The PDP denies the request | `403` with `"You are not authorized to create a Post"` |
 | The PDP allows the request | Gin runs the `/posts` handler, which returns `201` |
 
-To protect other routes, such as commenting or editing, change the `action` and `resource` values.
+The check names no tenant, so `client.Check()` uses the `default` tenant, where `registerUser` assigns the **Reader** role.
 
 :::note
 In a production app, take the user key from your authenticated session. This example reads the user key from the `X-User` header so that you can test the route with `curl`.
 :::
+
+</TimelineStep>
+<TimelineStep>
+
+### Add the routes to the Gin router \{#defining-the-routes}
+
+In the `main` function, replace the comment `// Add the /register and /posts routes here.` with these two lines:
+
+1. `router.POST("/register", registerUser(client))`
+2. `router.POST("/posts", requirePermission(client, "create", "Post"), createPost)`
+
+The app has three routes on port `8000`:
+
+| Route | Handler |
+|---|---|
+| `GET /` | Returns a health message |
+| `POST /register` | `registerUser(client)` |
+| `POST /posts` | `requirePermission(client, "create", "Post")`, then `createPost`, which returns `201` with `"Post created successfully"` |
+
+To protect other routes, such as commenting or editing, pass a different action and resource to `requirePermission`.
 
 </TimelineStep>
 <TimelineStep>
@@ -359,7 +335,7 @@ Set the environment variables and start the app, replacing `<YOUR_API_KEY>` with
 
 ```bash
 export PERMIT_API_KEY=<YOUR_API_KEY>
-export PDP_URL=http://localhost:7766
+export PERMIT_PDP_URL=http://localhost:7766
 go run main.go
 ```
 
@@ -389,7 +365,7 @@ curl -X POST http://localhost:8000/register \
   -d '{"email": "emma@example.com", "first_name": "Emma", "last_name": "Den"}'
 ```
 
-Each request returns HTTP `201` with `"message": "User registered and role assigned"`, the synced user under `user`, and the role assignment under `role_assignment`, with `"role": "Reader"` and `"tenant": "default"`.
+Each request returns HTTP `201` with `"message": "User registered and role assigned"` and the synced user under `user`. To see the role, open the **Directory** screen of the Permit dashboard: both users have the **Reader** role.
 
 </TimelineStep>
 <TimelineStep>
@@ -428,7 +404,7 @@ curl -X POST http://localhost:8000/posts \
   -H "X-User: emma@example.com"
 ```
 
-The PDP denies the request because Emma has only the **Reader** role. The app returns HTTP `403` with `{"message":"You are not authorized to create a post"}`.
+The PDP denies the request because Emma has only the **Reader** role. The app returns HTTP `403` with `{"message":"You are not authorized to create a Post"}`.
 
 Each check also appears in the **Audit Log** screen of the Permit dashboard, with the user, action, resource, and decision.
 
@@ -437,7 +413,7 @@ Each check also appears in the **Audit Log** screen of the Permit dashboard, wit
 
 ## 6. Change the policy without redeploying \{#change-policy-without-redeploy}
 
-Your Gin code contains the enforcement point: the middleware on `POST /posts`, which calls `permitClient.Check()`. The rule about which role may create a post is policy in Permit, not code in your app. Change the rule and watch the app respond without rebuilding or restarting the Go binary.
+Your Gin code contains the enforcement point: the middleware on `POST /posts`, which calls `client.Check()`. The rule about which role may create a post is policy in Permit, not code in your app. Change the rule and watch the app respond without rebuilding or restarting the Go binary.
 
 1. Keep the app and the PDP running, with John's **Author** role from [5. Test the permission check](#checking-the-access).
 2. In the [Permit dashboard](https://app.permit.io), open the **Policy** screen. Clear the box for the **create** action on **Post** in the **Author** role column.
@@ -448,9 +424,9 @@ Updates reach a PDP in the background, so repeat the request if you still see th
 
 ## Go and policy as code \{#go-policy-as-code}
 
-A Go service doesn't embed a policy engine when you use Permit. The Go SDK sends each `permitClient.Check()` call to the policy decision point (PDP), a separate container that evaluates your policy. Permit generates the policy code from the Policy Editor, the API, an SDK, or Terraform, in Rego for Open Policy Agent (OPA) or in Cedar. Your Go code names the user, the action, and the resource, and doesn't contain role logic. See [Policy engines in Permit](/integrations/policy-engines/overview).
+A Go service doesn't embed a policy engine when you use Permit. The Go SDK sends each `client.Check()` call to the policy decision point (PDP), a separate container that evaluates your policy. Permit generates the policy code from the Policy Editor, the API, an SDK, or Terraform, in Rego for Open Policy Agent (OPA) or in Cedar. Your Go code names the user, the action, and the resource, and doesn't contain role logic. See [Policy engines in Permit](/integrations/policy-engines/overview).
 
-If you want to write the policy yourself, you can manage custom Rego or Cedar in Git with GitOps and keep using `permitClient.Check()` in Go. See [Write custom policy with GitOps](/integrations/gitops/custom_policy).
+If you want to write the policy yourself, you can manage custom Rego or Cedar in Git with GitOps and keep using `client.Check()` in Go. See [Write custom policy with GitOps](/integrations/gitops/custom_policy).
 
 | Use Permit when | Use a policy engine you run yourself when |
 |---|---|
@@ -480,7 +456,7 @@ When a small set of fixed roles lives in one application and changes only with a
 
 ### Which Permit SDK does this tutorial use?
 
-Go SDK, `github.com/permitio/permit-golang`. The SDK feature parity page lists version v1.2.8. See [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+Version 2 of the Go SDK, `github.com/permitio/permit-golang/v2`, which needs Go 1.26.0 or later. See [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
 
 ### What does the free tier include?
 

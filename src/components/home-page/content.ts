@@ -91,7 +91,7 @@ export const homeSdks: readonly SdkItem[] = [
   {
     name: "Go",
     registry: "Go module",
-    pkg: "github.com/permitio/permit-golang",
+    pkg: "github.com/permitio/permit-golang/v2",
     href: "/sdk/golang/quickstart-golang",
   },
   { name: "Ruby", registry: "RubyGems", pkg: "permit-sdk", href: "/sdk/ruby/quickstart-ruby" },
