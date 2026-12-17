@@ -1,0 +1,189 @@
+---
+title: Manage relationship tuples with the Go SDK
+sidebar_label: Relationship tuples
+description: "Create, list, and delete the relationships between resource instances with client.RelationshipTuples in the Go SDK."
+---
+
+A relationship tuple links two resource instances with a relation, such as `folder:finance` `parent` `document:budget`: the folder `finance` is the parent of the document `budget`. This reference is for Go developers who keep the relationships of a relationship-based access control (ReBAC) policy in Permit.io in step with their application data.
+
+`client.RelationshipTuples` has these methods:
+
+| Method | Effect |
+|---|---|
+| [`Create`](#create-a-relationship-tuple) | Creates one tuple. |
+| [`List`, `All`](#list-relationship-tuples) | Read one page of tuples, or every tuple. |
+| [`ListDetailed`, `AllDetailed`](#list-with-details) | Read tuples with the details of the subject, relation, object, and tenant. |
+| [`Delete`](#delete-a-relationship-tuple) | Deletes one tuple. |
+| [`BulkCreate`, `BulkDelete`](/sdk/golang/bulk-operations#bulk-relationship-tuples) | Create or delete up to 1,000 tuples in one request. |
+| [`WaitForSync`](#wait-for-the-pdp) | Returns a copy of the service that waits until a created tuple reaches the policy decision point (PDP). |
+
+## Prerequisites
+
+- A `client` from `permit.New()` with an [environment API key](/overview/get-api-key), and a `ctx` of type `context.Context`. See [Configure the Go SDK](/sdk/golang/configuration).
+- Two resources and a relation between them, such as a `parent` relation from `document` to `folder`. See [Create a resource with roles and relations](/sdk/golang/resource/Create#roles-and-relations).
+
+## Parts of a relationship tuple \{#parts-of-a-tuple}
+
+| Field | Description |
+|---|---|
+| `Subject` | The resource instance that gets the relation, as `<resource>:<key>`, such as `folder:finance`, or its ID. |
+| `Relation` | The key of a relation of the object's resource, such as `parent`. |
+| `Object` | The resource instance that the subject gets the relation to, as `<resource>:<key>`, such as `document:budget`, or its ID. |
+
+## Create a relationship tuple \{#create-a-relationship-tuple}
+
+`func (s *RelationshipTuplesService) Create(ctx context.Context, tuple models.RelationshipTupleCreate) (*models.RelationshipTupleRead, error)`
+
+`models.RelationshipTupleCreate` has the required fields `Subject`, `Relation`, and `Object`, and the field `Tenant`, the key or ID of the tenant that both instances belong to. Whether you need `Tenant` depends on the instances:
+
+| Instances that exist | Effect of `Tenant` |
+|---|---|
+| None | Required. Permit creates both instances in the tenant. |
+| One | Optional. Permit rejects a tenant other than the tenant of the existing instance. |
+| Both | Optional. Permit ignores the field. |
+
+This program makes the folder `finance` the parent of the document `budget`:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/permitio/permit-golang/v2"
+	"github.com/permitio/permit-golang/v2/models"
+)
+
+func main() {
+	ctx := context.Background()
+	client, err := permit.New(permit.WithAPIKey("<YOUR_API_KEY>"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	tuple, err := client.RelationshipTuples.Create(ctx, models.RelationshipTupleCreate{
+		Subject: "folder:finance", Relation: "parent", Object: "document:budget",
+		Tenant: "acme",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("created", tuple.Subject, tuple.Relation, tuple.Object)
+}
+```
+
+The program prints `created folder:finance parent document:budget`. A subject and an object in different tenants can't be linked.
+
+## List relationship tuples \{#list-relationship-tuples}
+
+`func (s *RelationshipTuplesService) List(ctx context.Context, opts *permit.RelationshipTuplesListOptions) (*permit.Page[models.RelationshipTupleRead], error)`
+
+`func (s *RelationshipTuplesService) All(ctx context.Context, opts *permit.RelationshipTuplesListOptions) iter.Seq2[models.RelationshipTupleRead, error]`
+
+`List` returns one page, and `All` iterates over every tuple. Both take these filters, next to the page fields of [`permit.ListOptions`](/sdk/golang/lists-and-pagination#list-options):
+
+| Field | Keeps the tuples with |
+|---|---|
+| `Tenant` | Instances of this tenant, by key or ID. |
+| `Subject`, `Object` | This subject or object, as `<resource>:<key>` or an ID. |
+| `Relation` | This relation, by key or ID. |
+| `SubjectType`, `ObjectType` | A subject or an object of this resource, by key or ID, such as `folder`. |
+
+This code prints every document in the folder `finance`:
+
+```go
+opts := &permit.RelationshipTuplesListOptions{
+	Subject: "folder:finance", Relation: "parent", ObjectType: "document",
+}
+for tuple, err := range client.RelationshipTuples.All(ctx, opts) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(tuple.Object, "in", tuple.Tenant)
+}
+```
+
+For one document, the code prints `document:budget in acme`.
+
+### List relationship tuples with details \{#list-with-details}
+
+`ListDetailed` and `AllDetailed` take the same options and return `models.RelationshipTupleDetailedRead` items, with the fields `SubjectDetails`, `RelationDetails`, `ObjectDetails`, and `TenantDetails`. A details field can be `nil`. This code prints the attributes of each object:
+
+```go
+page, err := client.RelationshipTuples.ListDetailed(ctx,
+	&permit.RelationshipTuplesListOptions{Subject: "folder:finance"})
+if err != nil {
+	return err
+}
+for _, tuple := range page.Data {
+	if tuple.ObjectDetails != nil {
+		fmt.Println(tuple.Object, tuple.ObjectDetails.Attributes)
+	}
+}
+```
+
+## Delete a relationship tuple \{#delete-a-relationship-tuple}
+
+`func (s *RelationshipTuplesService) Delete(ctx context.Context, tuple models.RelationshipTupleDelete) error`
+
+Deleting a tuple removes the link between the two instances. Users lose the access that a role derivation gave them through the link.
+
+```go
+err := client.RelationshipTuples.Delete(ctx, models.RelationshipTupleDelete{
+	Subject: "folder:finance", Relation: "parent", Object: "document:budget",
+})
+if err != nil {
+	return err
+}
+```
+
+`Delete` returns `nil` when the tuple is deleted, and also when the tuple doesn't exist.
+
+## Wait until the PDP has the relationship \{#wait-for-the-pdp}
+
+A PDP gets each change from Permit after the write returns, so a permission check right after `Create` can miss the relationship. A PDP container can hold its answer until the tuple reaches its policy. Build the client with `permit.WithFactsViaPDP()`, and create the tuple through a `WaitForSync` copy of the service:
+
+```go
+viaPDP, err := permit.New(
+	permit.WithAPIKey("<YOUR_API_KEY>"),
+	permit.WithPDPURL("http://localhost:7766"),
+	permit.WithFactsViaPDP(),
+)
+if err != nil {
+	return err
+}
+defer viaPDP.Close()
+
+tuples := viaPDP.RelationshipTuples.WaitForSync(10 * time.Second)
+_, err = tuples.Create(ctx, models.RelationshipTupleCreate{
+	Subject: "folder:finance", Relation: "parent", Object: "document:roadmap", Tenant: "acme",
+})
+if err != nil {
+	return err
+}
+```
+
+Only `Create` waits. Any other method of the copy returns an error that matches `permit.ErrInvalidConfig` and sends no request. The Cloud PDP doesn't serve these calls.
+
+## Errors of `client.RelationshipTuples` \{#errors}
+
+Check the cause of an error with `errors.Is`, and read the HTTP status from the `StatusCode` field of the `*permit.Error`:
+
+| Error | HTTP status | Cause |
+|---|---|---|
+| A `*permit.Error` without a sentinel | 400 | The Permit API rejects the tuple, for example because the subject and the object are in different tenants. |
+| `permit.ErrNotFound` | 404 | The tuple names an object that the environment doesn't have. |
+| `permit.ErrValidation` | 422 | A field failed validation, or `PerPage` is above 100. |
+| `permit.ErrUnauthorized`, `permit.ErrForbidden` | 401, 403 | The API key is invalid or has no access to the environment. |
+
+The SDK doesn't repeat `Create` after a server error or a lost connection, because the first request may have created the tuple. For all the error types and the retry rules, see [Handle errors and retries with the Go SDK](/sdk/golang/errors-and-retries).
+
+## Related pages
+
+- [Manage resource instances with the Go SDK](/sdk/golang/resource-instance/resource-instances)
+- [Bulk operations with the Go SDK](/sdk/golang/bulk-operations)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)
+- [How ReBAC policies work](/how-to/build-policies/rebac/overview)
