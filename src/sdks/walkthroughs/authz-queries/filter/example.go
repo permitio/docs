@@ -1,8 +1,12 @@
-resourcesToCheck := []enforcement.ResourceI{
-    enforcement.ResourceBuilder("blog_post").WithID("1"),
-    enforcement.ResourceBuilder("blog_post").WithID("2"),
-    enforcement.ResourceBuilder("blog_post").WithID("3"),
+postIDs := []string{"1", "2", "3"}
+allowedIDs, err := permit.FilterObjects(ctx, client, postIDs,
+	func(id string) permit.CheckRequest {
+		return permit.CheckRequest{
+			User:     permit.User{Key: "alice@permit.io"},
+			Action:   "edit",
+			Resource: permit.Resource{Type: "blog_post", Key: id},
+		}
+	})
+if err != nil {
+	return err
 }
-allowedResources, err = permit.FilterObjects(
-    user, "edit", requestContext, resourcesToCheck...
-)

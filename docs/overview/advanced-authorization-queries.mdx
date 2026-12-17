@@ -20,12 +20,14 @@ Answer authorization questions that a single `permit.check()` can't: which of ma
 
 | Question | Query | Node.js | Python | Go | Java | PDP endpoint |
 |---|---|---|---|---|---|---|
-| Can the user perform each of these actions on these resources? | [Bulk check](#bulk-check) | `permit.bulkCheck()` | `permit.bulk_check()` | `permit.BulkCheck()` | `permit.bulkCheck()` | `POST /allowed/bulk` |
+| Can the user perform each of these actions on these resources? | [Bulk check](#bulk-check) | `permit.bulkCheck()` | `permit.bulk_check()` | `client.BulkCheck()` | `permit.bulkCheck()` | `POST /allowed/bulk` |
 | Which of these objects can the user access? | [Filter objects](#filterobjects) | `permit.filterObjects()` (`permitio` 3.0 or later) | `permit.filter_objects()` | `permit.FilterObjects()` | Not available | |
-| Which users can perform this action on this resource? | [Authorized users](#get-authorized-users) | `permit.getAuthorizedUsers()` (`permitio` 3.0 or later) | `permit.authorized_users()` | Not available | Not available | `POST /authorized_users` |
-| What can this user do, across tenants and resources? | [User permissions](#get-user-permissions) | `permit.getUserPermissions()` | `permit.get_user_permissions()` | `permit.GetUserPermissions()` | `permit.getUserPermissions()` | `POST /user-permissions` |
+| Which users can perform this action on this resource? | [Authorized users](#get-authorized-users) | `permit.getAuthorizedUsers()` (`permitio` 3.0 or later) | `permit.authorized_users()` | `client.AuthorizedUsers()` | Not available | `POST /authorized_users` |
+| What can this user do, across tenants and resources? | [User permissions](#get-user-permissions) | `permit.getUserPermissions()` | `permit.get_user_permissions()` | `client.UserPermissions()` | `permit.getUserPermissions()` | `POST /user-permissions` |
 
-`filterObjects()`, `filter_objects()`, and `FilterObjects()` have no PDP endpoint of their own. Each sends one bulk check to `POST /allowed/bulk` and drops the denied objects in the SDK.
+In the Go column, `client` is the `*permit.Client` that `permit.New()` returns, and `permit` is the package `github.com/permitio/permit-golang/v2`.
+
+`filterObjects()`, `filter_objects()`, and `permit.FilterObjects()` have no PDP endpoint of their own. Each sends one bulk check to `POST /allowed/bulk` and drops the denied objects in the SDK.
 
 ## The example scenario
 
@@ -100,37 +102,41 @@ asyncio.run(main())
 package main
 
 import (
+	"context"
 	"fmt"
+	"log"
 
-	"github.com/permitio/permit-golang/pkg/config"
-	"github.com/permitio/permit-golang/pkg/enforcement"
-	"github.com/permitio/permit-golang/pkg/permit"
+	"github.com/permitio/permit-golang/v2"
 )
 
 func main() {
-	permitClient := permit.NewPermit(
-		config.NewConfigBuilder("<YOUR_API_KEY>").
-			WithPdpUrl("http://localhost:7766").
-			Build(),
+	ctx := context.Background()
+	client, err := permit.New(
+		permit.WithAPIKey("<YOUR_API_KEY>"),
+		permit.WithPDPURL("http://localhost:7766"),
 	)
-
-	alice := enforcement.UserBuilder("alice@permit.io").Build()
-	requestContext := map[string]string{}
-
-	var checkRequests []enforcement.CheckRequest
-	for _, postID := range []string{"1", "2", "3"} {
-		post := enforcement.ResourceBuilder("blog_post").WithID(postID).Build()
-		checkRequests = append(checkRequests, *enforcement.NewCheckRequest(alice, "read", post, requestContext))
-	}
-
-	// results[i] is the decision for checkRequests[i]
-	results, err := permitClient.BulkCheck(checkRequests...)
 	if err != nil {
-		fmt.Printf("Error enforcing permissions: %s\n", err)
-		return
+		log.Fatal(err)
 	}
-	for i, request := range checkRequests {
-		fmt.Printf("%d. blog_post:%s read = %v\n", i, request.Resource.ID, results[i])
+	defer client.Close()
+
+	postKeys := []string{"1", "2", "3"}
+	checks := make([]permit.CheckRequest, len(postKeys))
+	for i, key := range postKeys {
+		checks[i] = permit.CheckRequest{
+			User:     permit.User{Key: "alice@permit.io"},
+			Action:   "read",
+			Resource: permit.Resource{Type: "blog_post", Key: key},
+		}
+	}
+
+	// decisions[i] is the decision for checks[i]
+	decisions, err := client.BulkCheck(ctx, checks)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for i, allowed := range decisions {
+		fmt.Printf("%d. blog_post:%s read = %t\n", i, postKeys[i], allowed)
 	}
 }
 ```
@@ -180,11 +186,11 @@ See [Bulk check](/how-to/enforce-permissions/bulk-check/) for the full reference
 
 ## Filter objects \{#filterobjects}
 
-Filtering objects removes the objects a user can't access from a list you already fetched. Fetch the records from your database, pass them to `FilterObjects()` (Go), `filter_objects()` (Python), or `filterObjects()` (Node.js, `permitio` 3.0 or later), and get back the subset the policy allows, in the original order. The Java SDK has no equivalent function: send a bulk check and keep the records whose decision is `true`.
+Filtering objects removes the objects a user can't access from a list you already fetched. Fetch the records from your database, pass them to `permit.FilterObjects()` (Go), `filter_objects()` (Python), or `filterObjects()` (Node.js, `permitio` 3.0 or later), and get back the subset the policy allows, in the original order. The Java SDK has no equivalent function: send a bulk check and keep the records whose decision is `true`.
 
 ### Example: Alice filters the posts she can edit \{#example-alice-filters-blog-posts}
 
-Alice wants the blog posts she can edit. Pass Alice as the user, `edit` as the action, and the three posts as the resources.
+Alice wants the blog posts she can edit. Pass Alice as the user, `edit` as the action, and the three posts as the resources. In Go, pass the posts in your own type, and a function that returns the check of one post.
 
 <Tabs groupId="code-snippets">
 <TabItem value="example.js" label="Node.js">
@@ -253,35 +259,42 @@ asyncio.run(main())
 package main
 
 import (
+	"context"
 	"fmt"
+	"log"
 
-	"github.com/permitio/permit-golang/pkg/config"
-	"github.com/permitio/permit-golang/pkg/enforcement"
-	"github.com/permitio/permit-golang/pkg/permit"
+	"github.com/permitio/permit-golang/v2"
 )
 
+type blogPost struct {
+	ID, Title string
+}
+
 func main() {
-	permitClient := permit.NewPermit(
-		config.NewConfigBuilder("<YOUR_API_KEY>").
-			WithPdpUrl("http://localhost:7766").
-			Build(),
+	ctx := context.Background()
+	client, err := permit.New(
+		permit.WithAPIKey("<YOUR_API_KEY>"),
+		permit.WithPDPURL("http://localhost:7766"),
 	)
-
-	alice := enforcement.UserBuilder("alice@permit.io").Build()
-	requestContext := map[string]string{}
-	posts := []enforcement.ResourceI{
-		enforcement.ResourceBuilder("blog_post").WithID("1").WithTenant(enforcement.DefaultTenant),
-		enforcement.ResourceBuilder("blog_post").WithID("2").WithTenant(enforcement.DefaultTenant),
-		enforcement.ResourceBuilder("blog_post").WithID("3").WithTenant(enforcement.DefaultTenant),
-	}
-
-	allowed, err := permitClient.FilterObjects(alice, "edit", requestContext, posts...)
 	if err != nil {
-		fmt.Printf("Error enforcing permissions: %s\n", err)
-		return
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	posts := []blogPost{{"1", "First post"}, {"2", "Second post"}, {"3", "Third post"}}
+	allowed, err := permit.FilterObjects(ctx, client, posts,
+		func(post blogPost) permit.CheckRequest {
+			return permit.CheckRequest{
+				User:     permit.User{Key: "alice@permit.io"},
+				Action:   "edit",
+				Resource: permit.Resource{Type: "blog_post", Key: post.ID, Tenant: "default"},
+			}
+		})
+	if err != nil {
+		log.Fatal(err)
 	}
 	for _, post := range allowed {
-		fmt.Printf("alice@permit.io can edit blog_post:%s\n", post.GetID())
+		fmt.Printf("alice@permit.io can edit blog_post:%s\n", post.ID)
 	}
 }
 ```
@@ -302,7 +315,7 @@ See [Filter data by permission](/how-to/enforce-permissions/data-filtering) to c
 
 ## Get authorized users
 
-The authorized users query lists the users who can perform an action on a resource type or a resource instance. It returns the users with the role assignments that grant the access. The Python SDK exposes it as `permit.authorized_users()`, and the Node.js SDK as `permit.getAuthorizedUsers()` in `permitio` 3.0 or later. In the other SDKs, call the PDP endpoint directly.
+The authorized users query lists the users who can perform an action on a resource type or a resource instance. It returns the users with the role assignments that grant the access. The Python SDK exposes it as `permit.authorized_users()`, the Node.js SDK as `permit.getAuthorizedUsers()` in `permitio` 3.0 or later, and the Go SDK as `client.AuthorizedUsers()`. In the other SDKs, call the PDP endpoint directly.
 
 ### Example: Bob lists who can read Blog Post 3 \{#example-retrieve-authorized-users}
 
@@ -373,9 +386,48 @@ curl http://localhost:7766/authorized_users \
 ```
 
 </TabItem>
+<TabItem value="example.go" label="Go">
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"maps"
+	"slices"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	ctx := context.Background()
+	client, err := permit.New(
+		permit.WithAPIKey("<YOUR_API_KEY>"),
+		permit.WithPDPURL("http://localhost:7766"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	result, err := client.AuthorizedUsers(ctx, "read",
+		permit.Resource{Type: "blog_post", Key: "3"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(result.Resource, result.Tenant)
+	for _, userKey := range slices.Sorted(maps.Keys(result.Users)) {
+		fmt.Println(userKey)
+	}
+}
+```
+
+</TabItem>
 </Tabs>
 
-Both users can read Blog Post 3, so the `users` map has two keys, `alice@permit.io` and `bob@permit.io`. The Node.js and Python samples print `blog_post:3 default` and then one line per user key:
+Both users can read Blog Post 3, so the `users` map has two keys, `alice@permit.io` and `bob@permit.io`. The Node.js, Python, and Go samples print `blog_post:3 default` and then one line per user key:
 
 ```text
 blog_post:3 default
@@ -460,6 +512,45 @@ curl http://localhost:7766/user-permissions \
     "resource_types": ["blog_post"],
     "context": {}
   }'
+```
+
+</TabItem>
+<TabItem value="example.go" label="Go">
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	ctx := context.Background()
+	client, err := permit.New(
+		permit.WithAPIKey("<YOUR_API_KEY>"),
+		permit.WithPDPURL("http://localhost:7766"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	permissions, err := client.UserPermissions(ctx,
+		permit.User{Key: "bob@permit.io"},
+		permit.WithTenants("default"),
+		permit.WithResourceTypes("blog_post"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for object, details := range permissions {
+		fmt.Println(object, details.Permissions)
+	}
+}
 ```
 
 </TabItem>
