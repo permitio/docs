@@ -12,7 +12,17 @@ This page is for operators who install or run a self-hosted Permit Platform on K
 
 For routine operations such as upgrades, backups, and credential lookups, see the [management guide](/how-to/deploy/on-prem/management). For installer flags and `values.yaml` keys, see the [on-premises reference](/how-to/deploy/on-prem/reference).
 
-Every installer command on this page shows `--gke`, the flag for an existing Kubernetes cluster. Replace it with the target flag you installed with: `--openshift` for OpenShift or `--kind` for a local Kind cluster. A run with no target flag takes the Kind path and fails on an existing cluster, so keep the target flag on every re-run. See [Installer command reference](/how-to/deploy/on-prem/reference#installation-command-reference).
+Start with the two commands that check an installation. Both change nothing:
+
+```bash
+# What is wrong with the running platform
+./scripts/troubleshoot.sh status
+
+# What would stop the next installer run
+./scripts/troubleshoot.sh preflight
+```
+
+Add the flags you installed with to every installer command on this page: `--openshift` for OpenShift or `--kind` for a local Kind cluster, and options such as `--skip-tls-check` or `--small`. Packages before 1.1.0 need `--gke` for an existing Kubernetes cluster. See [Installer command reference](/how-to/deploy/on-prem/reference#installation-command-reference).
 
 ## Installation issues \{#installation-issues}
 
@@ -21,15 +31,13 @@ Every installer command on this page shows `--gke`, the flag for an existing Kub
 **Symptom:** The installer stops with this error:
 
 ```bash
-[ERROR] ❌ Frontend domain not configured in values.yaml
-Please edit charts/permit-platform/values.yaml and replace:
-  frontendDomain: "CHANGEME_FRONTEND_DOMAIN"
+[ERROR] Preflight: global.frontendDomain is not set in charts/permit-platform/values.yaml (CHANGEME_FRONTEND_DOMAIN). Set it to the host name users open, such as app.company.com
 ```
 
 **Fix:**
 
 1. Open `charts/permit-platform/values.yaml`.
-2. Replace `CHANGEME_FRONTEND_DOMAIN` with the domain users open to reach Permit Platform:
+2. Replace `CHANGEME_FRONTEND_DOMAIN` with the domain users open to reach Permit Platform, without `https://`, a port, or a path:
    ```yaml
    global:
      frontendDomain: "permit.yourcompany.com"  # Your domain here
@@ -38,11 +46,14 @@ Please edit charts/permit-platform/values.yaml and replace:
 
 ### Docker image loading fails \{#docker-image-loading-failures}
 
-**Symptom:** The installer can't load the images from the package:
+**Symptom:** The installer or `push-images-to-registry.sh` can't load the images from the package:
 
 ```bash
-[ERROR] Failed to load permit-backend-v2.tar after 3 attempts
-Error loading image: docker: Error response from daemon
+[ERROR] Failed to load permit-backend-v2 after 3 attempts
+```
+
+```bash
+  ERROR: docker load failed: Error response from daemon: ...
 ```
 
 **Find the cause.** Check the Docker service, free disk space, and the Docker daemon logs:
@@ -55,10 +66,10 @@ systemctl status docker
 df -h
 
 # Check Docker daemon logs
-journalctl -u docker --tail=20
+journalctl -u docker --lines=20
 
-# Test Docker manually
-docker pull hello-world
+# Test the connection to the Docker daemon
+docker info
 ```
 
 **Fix the cause:**
@@ -86,13 +97,14 @@ docker pull hello-world
    # Log out and back in, then retry
    ```
 
+4. **The package isn't complete.** The script says `This package is not whole`. Extract the package again into an empty directory.
+
 ### Kubernetes cluster not reachable \{#kubernetes-access-issues}
 
 **Symptom:** The installer can't connect to the cluster:
 
 ```bash
-[ERROR] Kubernetes cluster not accessible
-error: couldn't get current server API group list
+[ERROR] Preflight: the cluster doesn't answer (kubectl version). Check the context and the API server above, and that you are logged in; no other cluster check ran
 ```
 
 **Find the cause.** Check which kubeconfig `kubectl` uses and whether it reaches the cluster:
@@ -135,7 +147,7 @@ The connection works when `kubectl get nodes` lists your nodes.
 
 ### Helm deployment fails \{#helm-installation-issues}
 
-**Symptom:** Helm returns one of these errors:
+**Symptom:** The installer says that a release is `pending-install` or `pending-upgrade`, or Helm returns one of these errors:
 
 ```bash
 Error: failed to install chart: context deadline exceeded
@@ -157,15 +169,18 @@ kubectl get all -n permit-platform
 
 **Fix the cause:**
 
-1. **A release is stuck after a failed upgrade.** Roll the release back, or uninstall the `permit-platform` release and run the installer again. Uninstalling `permit-platform` keeps the databases, which belong to the `third-party-services` release.
+1. **A release is stuck after a run was killed.** If no other run is active, delete the record of the unfinished revision, and run the installer again. This changes no workload and no data:
    ```bash
-   # If upgrade failed
-   helm rollback permit-platform -n permit-platform
-   
-   # Or uninstall and retry (use the flags you installed with)
-   helm uninstall permit-platform -n permit-platform
-   ./scripts/install-permit-platform.sh --gke --skip-images
+   # Find the release and its last revision
+   helm history <release> -n permit-platform
+
+   # Delete the record of that revision
+   kubectl delete secret sh.helm.release.v1.<release>.v<revision> -n permit-platform
+
+   # Run the installer again (add the flags you installed with)
+   ./scripts/install-permit-platform.sh
    ```
+   To go back to the old version instead, don't delete the record. Follow `RESTORE.txt` in the backup. See [Go back to the version before an upgrade](/how-to/deploy/on-prem/management#rollback-procedures).
 
 2. **Pods can't start before the Helm timeout.** Check node capacity and failed pods:
    ```bash
@@ -176,6 +191,18 @@ kubectl get all -n permit-platform
    # Check for failed pods
    kubectl get pods -n permit-platform --field-selector=status.phase=Failed
    ```
+
+### Other installer messages \{#other-installer-messages}
+
+| What you see | What to do |
+|---|---|
+| Another run works on this install | Two runs at once would damage the installation. The message names the host and the process of the other run. Wait until it ends, or stop it there with `kill <process>`. If you can't reach that host, stop it with the command in the message, and wait 3 minutes. |
+| The migrations job failed | The installer prints the log of the job. The old version of the platform continues to run. Fix the cause and run the installer again. |
+| The installer ends with exit code 3 | The platform is up, and one step is left. The last lines of the output name it. |
+| The installer finds volumes without passwords | The volumes are from an older installation. Copy its passwords from its `values.yaml`, or apply `secrets.yaml` from its backup. |
+| A volume claim is being deleted | The installer stops so that no data is lost. Follow "A volume that is being deleted" in the package's `README.md`. |
+
+Each run writes a log into the package directory, `permit-install-<namespace>-<time>.log`.
 
 ## Post-installation issues \{#post-installation-issues}
 
@@ -284,18 +311,27 @@ kubectl get events -n permit-platform --sort-by='.lastTimestamp'
    ```
    Raise the service's memory limit under `permitServices.<service>.resources` in `values.yaml` and run the installer again.
 
-3. **A service needs more capacity.** Add replicas. The next installer run resets replicas to the values in `values.yaml`.
+3. **The node isn't `linux/amd64`.** The log shows `exec format error`. The images in the package run on `linux/amd64` only. See [Choose the nodes](/how-to/deploy/on-prem/reference#node-placement).
+
+4. **Keycloak doesn't start.** If you set `global.extraCaSecrets`, check that each Secret exists and that its `ca.crt` holds only certificates in PEM format. Correct the Secret, then restart Keycloak:
+   ```bash
+   kubectl rollout restart deployment/keycloak -n permit-platform
+   ```
+
+5. **Many services fail at the same time.** Check RabbitMQ and Redis first. Services aren't ready while one of them doesn't answer.
+
+6. **A service needs more capacity.** Add replicas. The next installer run resets replicas to the values in `values.yaml`.
    ```bash
    # Scale backend replicas
-   kubectl scale deployment permit-backend-v2 -n permit-platform --replicas=2
+   kubectl scale deployment permit-backend-v2 -n permit-platform --replicas=3
    
    # Scale celery workers
-   kubectl scale deployment celery-general -n permit-platform --replicas=1
+   kubectl scale deployment celery-general -n permit-platform --replicas=2
    ```
 
 ### ImagePullBackOff errors \{#imagepullbackoff-errors}
 
-**Symptom:** Pods stay in `ImagePullBackOff` because the cluster can't pull the container images:
+**Symptom:** The installer names an image that the cluster can't pull, and stops. Or pods stay in `ImagePullBackOff`:
 
 ```bash
 kubectl get pods -n permit-platform
@@ -324,12 +360,12 @@ kubectl describe pod permit-backend-v2-xxx -n permit-platform
 | Pull error | Cause | Fix |
 |---|---|---|
 | `unauthorized: authentication required` | The registry needs credentials and no pull secret is configured | [Add a pull secret](#missing-imagepullsecrets) |
-| `not found` or `manifest unknown` | The images aren't in the registry, `imageRegistry` is wrong, or the installer ran without `--skip-images` | [Check the registry setting](#wrong-imageregistry) and [push the images](#images-not-pushed) |
+| `not found` or `manifest unknown` | The images aren't in the registry, or `imageRegistry` is wrong | [Check the registry setting](#wrong-imageregistry) and [push the images](#images-not-pushed) |
 | `denied: Permission denied` | The cluster nodes can't read the cloud registry | [Grant GKE](#gke-iam-permissions), [EKS](#eks-ecr-iam-role), or [AKS](#aks-acr-role-assignment) pull access |
 
 #### Missing pull secret for Artifactory, Harbor, or a private registry \{#missing-imagepullsecrets}
 
-Create a `docker-registry` secret, list it in `global.imagePullSecrets`, and upgrade the release:
+Create a `docker-registry` secret, list it in `global.imagePullSecrets`, and run the installer again:
 
 ```bash
 # Step 1: Create the Kubernetes secret
@@ -351,23 +387,16 @@ vi charts/permit-platform/values.yaml
 #   imagePullSecrets:
 #     - registry-credentials
 
-# Step 4: Upgrade the Helm release
-helm upgrade permit-platform charts/permit-platform -n permit-platform
+# Step 4: Run the installer again (add the flags you installed with)
+./scripts/install-permit-platform.sh
 ```
 
-#### Installer ran without --skip-images \{#forgot-skip-images}
+#### OpenShift pulls from the internal registry \{#forgot-skip-images}
 
-If you pushed the images to a private registry but ran the installer without `--skip-images`, run the installer again with the flag:
+Without `--skip-openshift-registry`, the installer loads the images into the OpenShift internal registry and sets `global.imageRegistry` to it. If you pushed the images to another registry, set `global.imageRegistry` to that registry again, and run the installer with the flag:
 
 ```bash
-# Problem: Installer loaded wrong images from local tar files!
-# Solution: Re-run installer with --skip-images flag
-
-# For GKE, EKS, AKS, or self-managed Kubernetes with a private registry:
-./scripts/install-permit-platform.sh --gke --skip-images
-
-# For OpenShift with private registry:
-./scripts/install-permit-platform.sh --openshift --skip-openshift-registry --skip-images
+./scripts/install-permit-platform.sh --openshift --skip-openshift-registry
 ```
 
 #### Wrong imageRegistry value \{#wrong-imageregistry}
@@ -402,13 +431,13 @@ curl -u username:password https://harbor.company.com/v2/_catalog
 
 # For AWS ECR:
 aws ecr describe-repositories --region us-east-1
-aws ecr list-images --repository-name permit-platform --region us-east-1
+aws ecr list-images --repository-name permit-platform/permit-backend-v2 --region us-east-1
 ```
 
-If the images are missing, push them from the installer package:
+If images are missing, push them from the installer package. The script skips the images that the registry already has:
 
 ```bash
-cd permit-platform-installer
+cd permit-platform-<version>
 ./scripts/push-images-to-registry.sh YOUR_REGISTRY_URL
 ```
 
@@ -489,7 +518,7 @@ When you use a private registry, follow this order:
 1. Push the images to the registry with `push-images-to-registry.sh`.
 2. Create `imagePullSecrets` if the registry needs credentials (Artifactory or Harbor).
 3. Set `imageRegistry` and `imagePullSecrets` in `values.yaml`.
-4. Run the installer with the `--skip-images` flag.
+4. Run the installer. On OpenShift, add `--skip-openshift-registry`.
 
 See [push images to a private registry](/how-to/deploy/on-prem/installation#step-35-push-images-to-private-registry-gke-example) in the installation guide for the full workflow.
 :::
@@ -549,15 +578,15 @@ kubectl get secret global-infrastructure-secret -n permit-platform -o jsonpath='
 
 **Symptom:** Service logs show PostgreSQL connection errors.
 
-**Find the cause.** Check the PostgreSQL pod and test a query from the backend:
+**Find the cause.** Check the PostgreSQL pod and test the connection from the backend:
 
 ```bash
 # Check PostgreSQL pod
 kubectl get pods -n permit-platform -l app=postgres
 kubectl logs -n permit-platform deployment/postgres
 
-# Test database connectivity from backend
-kubectl exec -n permit-platform deployment/permit-backend-v2 -- psql -h postgres -U permit -d permit -c "SELECT 1;"
+# Test database connectivity from backend (prints nothing when PostgreSQL answers)
+kubectl exec -n permit-platform deployment/permit-backend-v2 -- python3 -c "import socket; socket.create_connection(('postgres', 5432), 3)"
 ```
 
 **Fix the cause:**
@@ -589,7 +618,7 @@ kubectl exec -n permit-platform deployment/permit-backend-v2 -- psql -h postgres
 
 **Symptom:** The `permit-policy-sync-v2` pod crashes, or its logs show Git errors.
 
-Policy sync reads the repository URL from `permitServices.policySync.policyRepoUrl` and the SSH deploy key from `permitServices.policySync.sshPrivateKey` in `values.yaml`. The chart passes both values to the deployment as environment variables and fails to render when `sshPrivateKey` isn't a multi-line block that starts with `|`.
+Policy sync reads the repository URL from `permitServices.policySync.policyRepoUrl` and the SSH key from `permitServices.policySync.sshPrivateKey` or `existingSecret` in `values.yaml`. The chart fails to render when `sshPrivateKey` isn't a multi-line block that starts with `|`. Policy sync connects to the repository only when there is a policy to write, so an error can appear only after the first change.
 
 **Find the cause.** Check the pod, its logs, and the repository URL:
 
@@ -597,8 +626,8 @@ Policy sync reads the repository URL from `permitServices.policySync.policyRepoU
 # Check Policy Sync pod status
 kubectl get pods -n permit-platform -l app=permit-policy-sync-v2
 
-# Check Policy Sync logs
-kubectl logs -n permit-platform deployment/permit-policy-sync-v2
+# Show only the errors in the Policy Sync logs
+kubectl logs -n permit-platform deployment/permit-policy-sync-v2 | grep -E '"(git|failed to) |is poison|is not written|cannot be read|is kept out|is parked' | grep -vE '"level": ?"INFO"'
 
 # Verify the repository URL passed to policy sync
 kubectl get deployment permit-policy-sync-v2 -n permit-platform -o jsonpath='{.spec.template.spec.containers[*].env[?(@.name=="POLICY_REPO_URL")].value}'
@@ -606,7 +635,7 @@ kubectl get deployment permit-policy-sync-v2 -n permit-platform -o jsonpath='{.s
 
 **Fix the cause:**
 
-1. **The key or repository is wrong.** Test the key against your Git host from a machine that has the private key. Add the public key to the repository as a deploy key if the test fails. To change the key or URL, follow [Change the repository or SSH key](/how-to/deploy/on-prem/management#repository-updates).
+1. **The key or repository is wrong.** Test the key against your Git host from a machine that has the private key. If the test fails, add the public key to the repository. The key needs write access and no passphrase. For Bitbucket Cloud, the host is `ssh.bitbucket.org`. To change the key or URL, follow [Change the repository or SSH key](/how-to/deploy/on-prem/management#repository-updates).
    ```bash
    # Check the key format in values.yaml (must be a multi-line block)
    grep -A3 "sshPrivateKey:" charts/permit-platform/values.yaml
@@ -615,12 +644,36 @@ kubectl get deployment permit-policy-sync-v2 -n permit-platform -o jsonpath='{.s
    ssh -T git@github.com -i /path/to/permit-policy-key
    ```
 
-2. **The service kept a failed state after you fixed the key.** Restart policy sync:
+2. **The host key is missing.** Policy sync doesn't start without the SSH host key of your Git server. See [Add the host keys of your own Git server](/how-to/deploy/on-prem/prerequisites#git-server-host-keys).
+
+3. **The branch `master` is missing or empty.** Prepare it as described in [Set up the Git repository](/how-to/deploy/on-prem/prerequisites#git-repository-setup-required).
+
+4. **The service kept a failed state after you fixed the key.** Restart policy sync:
    ```bash
    kubectl rollout restart deployment/permit-policy-sync-v2 -n permit-platform
    ```
 
 The problem is fixed when the `permit-policy-sync-v2` pod is `Running` and its logs show no Git errors.
+
+### Access is denied after an upgrade or a restore \{#access-denied-after-upgrade}
+
+**Symptom:** After an upgrade or a restore, a condition set denies access that it allowed before. Nothing shows an error.
+
+**Cause:** Policy sync may not have written all policies to Git yet.
+
+**Fix:** [Check whether it is finished](/how-to/deploy/on-prem/management#policies-after-upgrade). If it stopped with an error, fix what the log names and write all policies again:
+
+```bash
+kubectl exec -n permit-platform "$(kubectl get pods -n permit-platform -l app=permit-backend-v2 --sort-by=.metadata.creationTimestamp -o name | tail -n 1)" -c permit-backend-v2 -- permit-policy regenerate
+```
+
+### Configuration changes return HTTP status 402 \{#license-restricted}
+
+**Symptom:** The platform refuses a configuration change with HTTP status `402` and the code `LICENSE_RESTRICTED`. Permission checks continue to work.
+
+**Cause:** The license ended, is missing, or doesn't cover the installed version.
+
+**Fix:** Install a valid license. See [Manage the license](/how-to/deploy/on-prem/management#license).
 
 ## Admin console issues \{#admin-console-issues}
 
@@ -662,7 +715,7 @@ These cases look similar:
 
 - **The browser moves to `http://localhost:3001/...` and the page doesn't load.** You opened the console on another local port, or the port forward on local port 3001 stopped. Forward local port 3001, or set the Frontend URL to the address you use.
 - **The console doesn't open at an internal `http://` address.** The Keycloak admin console needs HTTPS on any host other than `localhost`. Serve the internal address over TLS, as described in [Reach the admin consoles without a port forward](/how-to/deploy/on-prem/management#expose-admin-consoles).
-- **After a rollback to a package without the admin listener, the console on the frontend domain sends you to `http://localhost:3001`.** The Frontend URL is still set. Follow [Roll back a release](/how-to/deploy/on-prem/management#rollback-procedures).
+- **After you go back to a package without the admin listener, the console on the frontend domain sends you to `http://localhost:3001`.** The Frontend URL is still set. Follow [Go back to the version before an upgrade](/how-to/deploy/on-prem/management#rollback-procedures).
 
 ### kubectl port-forward to the admin listener fails \{#admin-listener-port-forward-errors}
 
@@ -680,7 +733,7 @@ These cases look similar:
 
 ### Collect diagnostic information \{#collecting-diagnostic-information}
 
-The commands below save logs, pod state, events, and networking configuration to files. To package them for Permit support, follow [Collect a support bundle](/how-to/deploy/on-prem/management#support-bundle).
+For Permit support, create a support bundle with `./scripts/troubleshoot.sh support-bundle`. See [Collect a support bundle](/how-to/deploy/on-prem/management#support-bundle). The commands below save logs, pod state, events, and networking configuration to files for your own use.
 
 ```bash
 # Get all pod logs
@@ -733,27 +786,20 @@ kubectl get hpa -n permit-platform
 ### Reset the installation \{#clean-installation-reset}
 
 :::warning A reset deletes all platform data
-The reset deletes the namespace and its persistent volumes. The Permit database, Keycloak users, and audit logs are permanently deleted. [Create backups](/how-to/deploy/on-prem/management#creating-backups) first if you might need the data.
+The reset deletes the platform, its persistent volumes, and its Secrets. The Permit database, Keycloak users, and audit logs are permanently deleted. [Create backups](/how-to/deploy/on-prem/management#creating-backups) first if you might need the data.
 :::
 
-The reset uninstalls the three Helm releases, deletes the namespace and its volumes, and runs the installer again. The uninstall steps match [Uninstall Permit Platform](/how-to/deploy/on-prem/management#uninstallation).
+The reset removes the platform with its data, and runs the installer again. The uninstall script asks for the name of the namespace before it deletes anything. See [Uninstall Permit Platform](/how-to/deploy/on-prem/management#uninstallation).
 
 ```bash
-# 1. Uninstall all 3 Helm releases (in reverse order)
-helm uninstall permit-platform -n permit-platform 2>/dev/null || true        # Permit application services
-helm uninstall migrations -n permit-platform 2>/dev/null || true             # Database migrations
-helm uninstall third-party-services -n permit-platform 2>/dev/null || true   # Infrastructure (PostgreSQL, Redis, etc.)
+# 1. Remove the platform with its volumes and Secrets
+./scripts/uninstall.sh --delete-data
 
-# 2. Delete namespace (removes all resources)
-kubectl delete namespace permit-platform
-
-# 3. Clean up any persistent volumes (careful!)
-kubectl get pv | grep permit-platform  # Check before deleting
-kubectl delete pv $(kubectl get pv -o jsonpath='{.items[?(@.spec.claimRef.namespace=="permit-platform")].metadata.name}')
-
-# 4. Re-run installation (use the flags you installed with)
-./scripts/install-permit-platform.sh --gke --skip-images
+# 2. Re-run installation (add the flags you installed with)
+./scripts/install-permit-platform.sh
 ```
+
+`values.yaml` still holds the old passwords. The new installation uses them.
 
 ### Recover a single service \{#manual-service-recovery}
 
@@ -776,11 +822,11 @@ kubectl describe pvc <pvc-name> -n permit-platform
 Include this information when you contact Permit support:
 
 - **Kubernetes distribution:** EKS, GKE, AKS, OpenShift, Kind, or self-managed.
-- **Platform version:** the installer package file name.
+- **Platform version:** the content of the `VERSION` file in the installer package.
 - **Error description:** what you ran, what you expected, and what happened.
 - **Timeline:** when the issue started, and what changed before it.
 
-Attach a cluster summary. For the full support bundle, follow [Collect a support bundle](/how-to/deploy/on-prem/management#support-bundle).
+Attach the support bundle that `./scripts/troubleshoot.sh support-bundle` creates. See [Collect a support bundle](/how-to/deploy/on-prem/management#support-bundle). If you can't run the script, attach a cluster summary:
 
 ```bash
 # Create comprehensive diagnostic bundle
