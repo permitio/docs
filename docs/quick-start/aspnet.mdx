@@ -14,7 +14,7 @@ import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 | Question this page answers | How do I externalize authorization in .NET so policy changes don't need a redeploy? |
 | Where the check runs | `HandlePosts`, which calls `await permit.Check()`. |
 | SDK | `Permit` on NuGet. The SDK feature parity page lists version 1.8.0. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The tutorial server uses `HttpListener`, not the ASP.NET Core pipeline. |
-| PDP | A container PDP at `http://localhost:7766` in this tutorial, or the Cloud PDP. See [PDP overview](/concepts/pdp/overview). |
+| PDP | A container PDP at `http://localhost:7766` for the template's ABAC rule. See [PDP overview](/concepts/pdp/overview). |
 | Models used | RBAC for the **Author** and **Reader** roles. ReBAC and ABAC are also supported. |
 | Policy changes | You change roles and permissions in the Permit dashboard. The application code and the deployment stay the same. |
 | Free tier | Community plan, labeled "Free Forever" on the [Permit.io pricing](https://www.permit.io/pricing) page: MAU 1000, Tenants 20, Authorization Queries No Limit, Environments 3, PDP Instances No Limit. |
@@ -23,7 +23,7 @@ import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 
 {/* GEO pass: free-tier values are copied from https://www.permit.io/pricing as fetched on 2026-10-05 (Community column of Compare Plans). Re-check them before merging. */}
 
-Build a C# HTTP server for a blogging platform that registers users in Permit.io and allows only users with the **Author** role to create posts. This tutorial is for .NET backend developers who want to enforce Permit.io policies from their request handlers. The example uses `HttpListener` from the .NET class library, so it runs as a console project without the ASP.NET Core pipeline.
+Build a C# HTTP server for a blogging platform that registers users in Permit.io and checks whether each user can create posts. This tutorial is for .NET backend developers who want to enforce Permit.io policies from their request handlers. The example uses `HttpListener` from the .NET class library, so it runs as a console project without the ASP.NET Core pipeline.
 
 When you finish, your app has two endpoints:
 
@@ -35,13 +35,13 @@ When you finish, your app has two endpoints:
 ## Prerequisites
 
 - A Permit.io account. See [Create a Permit.io account](/quickstart).
-- The [.NET SDK](https://dotnet.microsoft.com/en-us/download) and a console project, for example one created with `dotnet new console`.
-- [Node.js](https://nodejs.org/en) and npm, to install the Permit CLI.
+- The [.NET SDK](https://dotnet.microsoft.com/en-us/download) and a console project targeting .NET 8 or later, for example one created with `dotnet new console`.
+- [Node.js](https://nodejs.org/en) 24 or later and npm to install the Permit CLI.
 - [Docker](https://www.docker.com/), to run the policy decision point (PDP) container.
 
 ## 1. Configure the policy in Permit \{#policy-configuration}
 
-Create the blogging platform policy with the Permit CLI. If your environment already has a policy with a `Post` resource and an **Author** role that can `create` posts, skip to [2. Get your API key](#2-get-your-api-key).
+Create the blogging platform policy with the Permit CLI. If your environment already uses the blogging platform template with its **Reader** and **Author** roles, skip to [2. Get your API key](#2-get-your-api-key).
 
 <TimelineWrapper>
 <TimelineStep>
@@ -67,14 +67,14 @@ Authenticate the CLI with your Permit.io account:
 permit login
 ```
 
-The command opens a browser window where you sign in. After you sign in, the CLI uses your default environment. To use a different environment, run `permit env select` and choose the environment.
+Sign in through the browser and select a workspace, project, and test environment. The CLI applies the template to that environment. Run `permit env select` to switch environments.
 
 </TimelineStep>
 <TimelineStep>
 
 ### Apply the blogging platform template \{#creating-a-policy-with-a-template}
 
-Permit CLI templates create a policy with predefined resources, roles, and rules. To see the available templates, run `permit env template list`. The template source files are in the [Permit CLI repository](https://github.com/permitio/permit-cli/tree/main/source/templates).
+Permit CLI templates create a policy with predefined resources, roles, and rules. To see the available templates, run `permit env template list`. The template source files are in the [Permit CLI repository](https://github.com/permitio/permit-cli/tree/main/source/lib/env/template/definitions).
 
 ![Terminal output of the Permit CLI template list command showing the available policy templates](/img/quick-start-guide/permit-template-list.png)
 
@@ -104,7 +104,7 @@ The blogging-platform template creates:
 | Relationship | A `Post` is the parent of its `Comment` instances. An **Author** of a post instance becomes a **Moderator** of the comments on that post. This rule is relationship-based access control (ReBAC). |
 | Resource set | **Free Post** contains posts where `premium` is `false`. **Readers** can read free posts. This rule is attribute-based access control (ABAC). |
 
-This tutorial uses one rule from the policy: the **Author** role can `create` a `Post`, and the **Reader** role cannot. To change which role can perform an action, check or clear the box in the Policy Editor.
+The **Author** and **Admin** roles grant `create` on `Post`. The **Reader** role doesn't grant that permission. To change which role can perform an action, check or clear the box in the Policy Editor.
 
 </TimelineStep>
 </TimelineWrapper>
@@ -146,7 +146,7 @@ In your project directory, add the Permit .NET SDK package:
 dotnet add package Permit
 ```
 
-For all SDK options, see [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet).
+For client options, see [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). For an ASP.NET Core app, see the [SDK example](https://github.com/permitio/permit-dotnet/tree/main/examples/PermitOnboardingApp). The separate `PermitSDK.AspNet` middleware is deprecated.
 
 </TimelineStep>
 <TimelineStep>
@@ -163,9 +163,7 @@ using System.Net;
 using System.Threading.Tasks;
 using System.IO;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using PermitSDK;
-using PermitSDK.Models;
 using PermitSDK.OpenAPI.Models;
 
 namespace PermitOnboardingApp
@@ -173,15 +171,13 @@ namespace PermitOnboardingApp
     // HttpServer class to handle the incoming connections and route the requests to the appropriate endpoints
     class HttpServer
     {
-        public static HttpListener listener;
-        public static string url = "http://localhost:8000/";
-        public static string clientToken = Environment.GetEnvironmentVariable("PERMIT_API_KEY");
-        public static string pdpUrl = Environment.GetEnvironmentVariable("PDP_URL") ?? "http://localhost:7766";
-        public static Permit permit = new Permit(
-            clientToken,
-            pdpUrl,
-            "default",
-            true
+        private static readonly HttpListener listener = new();
+        private const string url = "http://localhost:8000/";
+        private static readonly Permit permit = new Permit(
+            token: Environment.GetEnvironmentVariable("PERMIT_API_KEY")
+                ?? throw new InvalidOperationException("Set PERMIT_API_KEY before running the app."),
+            pdp: Environment.GetEnvironmentVariable("PDP_URL") ?? Permit.DEFAULT_PDP_URL,
+            raiseErrors: true
         );
         // HandleIncomingConnections function to handle the incoming connections and route the requests to the appropriate endpoints
         public static async Task HandleIncomingConnections()
@@ -192,7 +188,7 @@ namespace PermitOnboardingApp
                 HttpListenerContext ctx = await listener.GetContextAsync();
                 HttpListenerRequest req = ctx.Request;
                 HttpListenerResponse resp = ctx.Response;
-                string path = req.Url.AbsolutePath.ToLower();
+                string? path = req.Url?.AbsolutePath.ToLowerInvariant();
                 string method = req.HttpMethod.ToUpper();
                 // Handle the incoming connections and route the requests to the appropriate endpoints
                 try
@@ -211,10 +207,16 @@ namespace PermitOnboardingApp
                         await SendJsonAsync(resp, new { error = "Not found" });
                     }
                 }
+                catch (JsonException)
+                {
+                    resp.StatusCode = 400;
+                    await SendJsonAsync(resp, new { error = "Invalid request body" });
+                }
                 catch (Exception ex)
                 {
+                    Console.Error.WriteLine($"Request failed with {ex.GetType().Name}");
                     resp.StatusCode = 500;
-                    await SendJsonAsync(resp, new { error = ex.Message });
+                    await SendJsonAsync(resp, new { error = "Request failed" });
                 }
             }
         }
@@ -253,7 +255,6 @@ public static async Task SendJsonAsync(HttpListenerResponse resp, object obj)
 
 public static void Main(string[] args)
 {
-    listener = new HttpListener();
     listener.Prefixes.Add(url);
     listener.Start();
     Console.WriteLine("Listening for connections on {0}", url);
@@ -276,9 +277,9 @@ Add the following code inside the `HttpServer` class. `HandleRegister` syncs the
 // Program.cs
 public class RegisterRequest
 {
-    public string email { get; set; }
-    public string first_name { get; set; }
-    public string last_name { get; set; }
+    public string? email { get; set; }
+    public string? first_name { get; set; }
+    public string? last_name { get; set; }
 }
 
 // HandleRegister function to register a user
@@ -326,7 +327,7 @@ Add the following code inside the `HttpServer` class. `HandlePosts` asks the PDP
 // PostsRequest class to store the request body
 public class PostsRequest
 {
-    public string user { get; set; }
+    public string? user { get; set; }
 }
 // HandlePosts function to check if the user has access to the resource
 public static async Task HandlePosts(HttpListenerRequest req, HttpListenerResponse resp)
@@ -348,7 +349,7 @@ public static async Task HandlePosts(HttpListenerRequest req, HttpListenerRespon
 }
 ```
 
-The handler returns `"User is permitted"`, or `403` with `"User is not permitted"`. The handler returns `400` when the `user` field is missing. To protect other endpoints, such as commenting or editing, change the `action` and `resource` values.
+The handler returns `"User is permitted"`, or `403` with `"User is not permitted"`. The client uses `raiseErrors: true`, so a network or HTTP error from the PDP makes the SDK throw and the server return `500` without granting access. The handler returns `400` when the `user` field is missing. To protect other endpoints, such as commenting or editing, change the `action` and `resource` values.
 
 :::note
 In a production app, take the user key from your authenticated session. This example reads the user key from the request body so that you can test the endpoint with `curl`.
@@ -362,7 +363,7 @@ In a production app, take the user key from your authenticated session. This exa
 Set the environment variables and start the app, replacing `<YOUR_API_KEY>` with your API key:
 
 ```bash
-export PERMIT_API_KEY=<YOUR_API_KEY>
+export PERMIT_API_KEY='<YOUR_API_KEY>'
 export PDP_URL=http://localhost:7766
 dotnet run
 ```

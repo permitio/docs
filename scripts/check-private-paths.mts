@@ -28,12 +28,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 
 const PUBLIC_REPOS = new Set([
-  "admin-scripts",
   "cedar-agent",
   "docs",
   "examples",
-  "langchain-permit",
-  "n8n-nodes-permitio",
+  "integrations",
   "opal",
   "pdp",
   "permit-authzen-interop",
@@ -45,11 +43,9 @@ const PUBLIC_REPOS = new Set([
   "permit-golang",
   "permit-java",
   "permit-kotlin",
-  "permit-langflow-framework",
   "permit-mcp",
   "permit-node",
   "permit-php",
-  "permit-prisma",
   "permit-python",
   "permit-ruby",
   "terraform-provider-permit-io",

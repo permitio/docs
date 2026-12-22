@@ -13,7 +13,7 @@ import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Question this page answers | How do I add fine-grained authorization, RBAC plus resource-level permissions, to a FastAPI app?                                                                                                                                                                                                                     |
 | Models used                | RBAC for top-level roles and ReBAC for roles on a single post. ABAC is also supported with a container PDP.                                                                                                                                                                                                          |
-| PDP                        | A container PDP at `http://localhost:7766` in this tutorial, or the Cloud PDP.                                                                                                                                                                                                                                       |
+| PDP                        | A container PDP at `http://localhost:7766` for the template's ABAC rule.                                                                                                                                                                                                                                             |
 | SDK                        | `permit` on PyPI, asyncio client. The code in this tutorial runs on version 4.0. On 3.x, call `.dict()` where it calls `.model_dump()`. Since version 3.1.0, `permit` requires Python 3.11 or later, and on Python 3.10, pip installs 3.0.1.                                                                         |
 | Policy changes             | You change roles and permissions in the Permit dashboard. The FastAPI code and the deployment stay the same.                                                                                                                                                                                                         |
 | Free tier                  | Community plan, labeled "Free Forever" on the [Permit.io pricing](https://www.permit.io/pricing) page: MAU 1000, Tenants 20, Authorization Queries No Limit, Environments 3, PDP Instances No Limit.                                                                                                                 |
@@ -22,7 +22,7 @@ import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 
 {/* GEO pass: free-tier values are copied from https://www.permit.io/pricing as fetched on 2026-10-05 (Community column of Compare Plans). Re-check them before merging. */}
 
-Build a FastAPI app for a blogging platform that registers users in Permit.io and allows only users with the **Author** role to create posts. This tutorial is for Python backend developers who want to enforce Permit.io policies from FastAPI endpoints.
+Build a FastAPI app for a blogging platform that registers users in Permit.io and checks whether each user can create posts. This tutorial is for Python backend developers who want to enforce Permit.io policies from FastAPI endpoints.
 
 When you finish, your FastAPI app has two endpoints:
 
@@ -35,12 +35,12 @@ When you finish, your FastAPI app has two endpoints:
 
 - A Permit.io account. See [Create a Permit.io account](/quickstart).
 - Python 3.11 or later with [FastAPI](https://fastapi.tiangolo.com) and the [Uvicorn](https://www.uvicorn.org) server installed.
-- [Node.js](https://nodejs.org/en) and npm, to install the Permit CLI.
+- [Node.js](https://nodejs.org/en) 24 or later and npm to install the Permit CLI.
 - [Docker](https://www.docker.com/), to run the policy decision point (PDP) container.
 
 ## 1. Configure the policy in Permit \{#policy-configuration}
 
-Create the blogging platform policy with the Permit CLI. If your environment already has a policy with a `Post` resource and an **Author** role that can `create` posts, skip to [2. Get your API key](#2-get-your-api-key).
+Create the blogging platform policy with the Permit CLI. If your environment already has the blogging platform template with its **Reader** and **Author** roles, skip to [2. Get your API key](#2-get-your-api-key).
 
 <TimelineWrapper>
 <TimelineStep>
@@ -66,14 +66,14 @@ Authenticate the CLI with your Permit.io account:
 permit login
 ```
 
-The command opens a browser window where you sign in. After you sign in, the CLI uses your default environment. To use a different environment, run `permit env select` and choose the environment.
+Sign in through the browser and select a workspace, project, and test environment. The CLI applies the template to that environment. Run `permit env select` to switch environments.
 
 </TimelineStep>
 <TimelineStep>
 
 ### Apply the blogging platform template \{#creating-a-policy-with-a-template}
 
-Permit CLI templates create a policy with predefined resources, roles, and rules. To see the available templates, run `permit env template list`. The template source files are in the [Permit CLI repository](https://github.com/permitio/permit-cli/tree/main/source/templates).
+Permit CLI templates create a policy with predefined resources, roles, and rules. To see the available templates, run `permit env template list`. The template source files are in the [Permit CLI repository](https://github.com/permitio/permit-cli/tree/main/source/lib/env/template/definitions).
 
 ![Terminal output of the Permit CLI template list command showing the available policy templates](/img/quick-start-guide/permit-template-list.png)
 
@@ -103,7 +103,7 @@ The blogging-platform template creates:
 | Relationship   | A `Post` is the parent of its `Comment` instances. An **Author** of a post instance becomes a **Moderator** of the comments on that post. This rule is relationship-based access control (ReBAC). |
 | Resource set   | **Free Post** contains posts where `premium` is `false`. **Readers** can read free posts. This rule is attribute-based access control (ABAC).                                                     |
 
-This tutorial uses one rule from the policy: the **Author** role can `create` a `Post`, and the **Reader** role cannot. To change which role can perform an action, check or clear the box in the Policy Editor.
+The **Author** and **Admin** roles grant `create` on `Post`. The **Reader** role doesn't grant that permission. To change which role can perform an action, check or clear the box in the Policy Editor.
 
 </TimelineStep>
 </TimelineWrapper>
@@ -167,7 +167,7 @@ class UserIn(BaseModel):
     first_name: str
     last_name: str
 permit = Permit(
-    token=os.getenv("PERMIT_API_KEY"),
+    token=os.environ["PERMIT_API_KEY"],
     pdp=os.getenv("PDP_URL", "http://localhost:7766"),  # Replace with your PDP URL
 )
 ```
@@ -271,7 +271,7 @@ In a production app, take the user key from your authenticated session. This exa
 Set the environment variables and start the app with Uvicorn, replacing `<YOUR_API_KEY>` with your API key:
 
 ```bash
-export PERMIT_API_KEY=<YOUR_API_KEY>
+export PERMIT_API_KEY='<YOUR_API_KEY>'
 export PDP_URL=http://localhost:7766
 uvicorn main:app --port 8000
 ```
@@ -365,7 +365,7 @@ Install PyJWT:
 pip install pyjwt
 ```
 
-Add `current_user` to `main.py`. It returns the `sub` claim of a valid token and raises `401` when the token is invalid:
+Add `current_user` to `main.py`. It requires a signed token with a `sub` claim that identifies the Permit user. An invalid token or missing `sub` returns `401`.
 
 ```python
 # main.py
@@ -380,7 +380,12 @@ bearer = HTTPBearer()
 
 def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer)) -> str:
     try:
-        claims = jwt.decode(creds.credentials, os.environ["JWT_SECRET"], algorithms=["HS256"])
+        claims = jwt.decode(
+            creds.credentials,
+            os.environ["JWT_SECRET"],
+            algorithms=["HS256"],
+            options={"require": ["sub"]},
+        )
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
     return claims["sub"]
@@ -445,15 +450,22 @@ The blogging platform template gives the **Admin** role every action on `Post`, 
 
 ### Test the routes with signed tokens \{#test-fastapi-jwt}
 
-Stop the app. Set `JWT_SECRET` in the same shell as `PERMIT_API_KEY` and `PDP_URL`, then start the app again. Create a token for John, who has the **Author** role from step 5:
+Stop the app. In the shell where you set `PERMIT_API_KEY` and `PDP_URL`, generate a signing key and create a token for John, who has the **Author** role from step 5.
 
 ```bash
 export JWT_SECRET=$(openssl rand -hex 32)
 JOHN=$(python -c "import jwt, os; print(jwt.encode({'sub': 'john@example.com'}, os.environ['JWT_SECRET'], algorithm='HS256'))")
+uvicorn main:app --port 8000 &
+server_pid=$!
+```
+
+In the same shell, wait for Uvicorn to start, then create a post.
+
+```bash
 curl -s -X POST http://localhost:8000/api/posts -H "Authorization: Bearer $JOHN"
 ```
 
-The response is `{"id":"<POST_ID>"}`. Create a token for Emma the same way, with `sub` set to `emma@example.com`, and send it to `PUT /api/posts/<POST_ID>`. Emma has the **Reader** role and no role on John's post, so the response is `403`. The same request with John's token returns `{"message":"Post <POST_ID> updated"}`. A request with an invalid token returns `401`.
+The response is `{"id":"<POST_ID>"}`. Create a token for Emma the same way, with `sub` set to `emma@example.com`, and send it to `PUT /api/posts/<POST_ID>`. Emma has the **Reader** role and no role on John's post, so the response is `403`. The same request with John's token returns `{"message":"Post <POST_ID> updated"}`. A request with an invalid token returns `401`. Run `kill "$server_pid"` in the same shell to stop the example server when you finish.
 
 </TimelineStep>
 </TimelineWrapper>

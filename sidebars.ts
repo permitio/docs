@@ -582,7 +582,7 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: "category",
-          label: "Ruby on Rails",
+          label: "Ruby",
           link: {
             type: "doc",
             id: "sdk/ruby/quickstart-ruby",
@@ -771,6 +771,11 @@ const sidebars: SidebarsConfig = {
           type: "doc",
           label: "n8n",
           id: "integrations/workflow-automation/n8n",
+        },
+        {
+          type: "doc",
+          label: "Strapi",
+          id: "integrations/cms/strapi",
         },
         {
           type: "category",
