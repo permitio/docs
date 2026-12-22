@@ -4,12 +4,13 @@ import Link from "@docusaurus/Link";
 import Translate from "@docusaurus/Translate";
 import Heading from "@theme/Heading";
 import type { Props } from "@theme/NotFound/Content";
+import PageArt from "@site/src/components/art/PageArt";
 import siteLinks from "@site/src/data/site-links";
 
 // Same five destinations the footer's Docs column leads with (already the
 // site's established "start here" set), plus the API reference.
 const DESTINATIONS = [
-  { label: "Quickstart", to: "/quickstart", icon: "ri-rocket-line" },
+  { label: "Quickstart", to: "/quickstart", icon: "ri-play-circle-line" },
   { label: "How Permit works", to: "/overview/how-does-it-work", icon: "ri-compasses-2-line" },
   {
     label: "Guides & tutorials",
@@ -58,6 +59,7 @@ export default function NotFoundContent({ className }: Props): ReactNode {
   return (
     <main className={clsx("container margin-vert--xl pm-404", className)}>
       <div className="pm-404-intro">
+        <PageArt id="checkNapping" className="pm-404-art" eager />
         <Heading as="h1" className="pm-404-title">
           <Translate id="theme.NotFound.title" description="The title of the 404 page">
             Page not found

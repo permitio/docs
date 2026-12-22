@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 import { clsx } from "clsx";
 import Link from "@docusaurus/Link";
+import PageArt from "@site/src/components/art/PageArt";
+import type { ArtId } from "@site/src/data/art";
 import { trackLandingClick } from "./track";
 import styles from "./landing.module.scss";
 
@@ -19,14 +21,15 @@ export interface HeroAction {
   readonly primary?: boolean;
 }
 
-/** A link card: a Remixicon class (or its position, when numbered), a title, a line. */
+/** A link card: a rendered object (or its position, when numbered), a title, a line. */
 export interface CardItem {
   readonly title: string;
   /** The SDK call, as each page names it. */
   readonly method?: string;
   readonly description: string;
   readonly href: string;
-  readonly icon?: string;
+  /** The object that also stands at the head of the page the card opens. */
+  readonly art?: ArtId;
 }
 
 /** An SDK or tool tile. */
@@ -71,7 +74,10 @@ export function LandingPage({ children }: { readonly children?: ReactNode }): Re
   return <div className={styles.page}>{children}</div>;
 }
 
-/** Page title, lead, primary/secondary actions, and an optional aside. */
+/**
+ * The night band at the top of a landing page: title, lead, primary/secondary actions, and an
+ * optional aside. The page rises out of it on a curved edge.
+ */
 interface LandingHeroProps extends Tracked {
   readonly title: string;
   readonly lead: string;
@@ -87,31 +93,43 @@ export function LandingHero({
   category,
 }: LandingHeroProps): ReactNode {
   return (
-    <div className={clsx(styles.hero, aside && styles.heroWithAside)}>
-      <div className={styles.heroText}>
-        <h1 className={styles.heroTitle}>{title}</h1>
-        <p className={styles.heroLead}>{lead}</p>
-        {actions.length > 0 && (
-          <div className={styles.heroActions}>
-            {actions.map(({ label, href, primary }) => (
-              <Link
-                key={label}
-                to={href}
-                className={primary ? styles.buttonPrimary : styles.buttonSecondary}
-                onClick={() => trackLandingClick(category, label)}
-              >
-                {label}
-                {isExternal(href) ? (
-                  <ExternalMark href={href} />
-                ) : (
-                  <i className="ri-arrow-right-line" aria-hidden="true" />
-                )}
-              </Link>
-            ))}
-          </div>
-        )}
+    <div className={clsx("pm-tone-night", styles.hero)}>
+      <div className={clsx(styles.heroInner, aside && styles.heroWithAside)}>
+        <div className={styles.heroText}>
+          <h1 className={styles.heroTitle}>{title}</h1>
+          <p className={styles.heroLead}>{lead}</p>
+          {actions.length > 0 && (
+            <div className={styles.heroActions}>
+              {actions.map(({ label, href, primary }) => (
+                <Link
+                  key={label}
+                  to={href}
+                  className={primary ? styles.buttonPrimary : styles.buttonSecondary}
+                  onClick={() => trackLandingClick(category, label)}
+                >
+                  {label}
+                  {isExternal(href) ? (
+                    <ExternalMark href={href} />
+                  ) : (
+                    <i className="ri-arrow-right-line" aria-hidden="true" />
+                  )}
+                </Link>
+              ))}
+            </div>
+          )}
+        </div>
+        {aside && <div className={styles.heroAside}>{aside}</div>}
       </div>
-      {aside && <div className={styles.heroAside}>{aside}</div>}
+      <svg
+        className={styles.heroCut}
+        viewBox="0 0 100 100"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+        focusable="false"
+      >
+        <path className={styles.heroCutFill} d="M0 99 C38 99 62 1 100 1 V101 H0 Z" />
+        <path className={styles.heroCutEdge} d="M0 99 C38 99 62 1 100 1" />
+      </svg>
     </div>
   );
 }
@@ -161,8 +179,9 @@ export function LandingSection({
 }
 
 /**
- * Link cards. `numbered` renders an ordered list and shows the position in
- * place of the icon: use it only when the order is a real sequence.
+ * Link cards. `numbered` renders an ordered list and shows the position: use it
+ * only when the order is a real sequence. Otherwise a card carries its own
+ * rendered object, or nothing.
  */
 interface CardGridProps extends Tracked {
   readonly items: readonly CardItem[];
@@ -179,26 +198,55 @@ export function CardGrid({
   const List = numbered ? "ol" : "ul";
   return (
     <List className={styles.cards} data-columns={columns}>
-      {items.map(({ title, method, description, href, icon }, index) => (
+      {items.map(({ title, description, href, art }, index) => (
         <li key={href} className={styles.cardItem}>
           <Link
             to={href}
             className={styles.card}
             onClick={() => trackLandingClick(category, title)}
           >
+            {art && <PageArt id={art} className={styles.cardArt} />}
             <span className={styles.cardHead}>
-              <span className={styles.cardMarker} aria-hidden="true">
-                {numbered ? String(index + 1).padStart(2, "0") : <i className={icon} />}
-              </span>
+              {numbered && (
+                <span className={styles.cardMarker} aria-hidden="true">
+                  {String(index + 1).padStart(2, "0")}
+                </span>
+              )}
               <span className={styles.cardTitle}>{title}</span>
             </span>
-            {method && <code className={styles.cardMethod}>{method}</code>}
             <span className={styles.cardDescription}>{description}</span>
             <i className={clsx("ri-arrow-right-line", styles.cardArrow)} aria-hidden="true" />
           </Link>
         </li>
       ))}
     </List>
+  );
+}
+
+/** Rows with hairlines: the call on the left, what it answers on the right. */
+export function CallLedger({
+  items,
+  category,
+}: Tracked & { readonly items: readonly CardItem[] }): ReactNode {
+  return (
+    <ul className={styles.ledger}>
+      {items.map(({ title, method, description, href }) => (
+        <li key={href} className={styles.ledgerItem}>
+          <Link
+            to={href}
+            className={styles.ledgerRow}
+            onClick={() => trackLandingClick(category, title)}
+          >
+            <span className={styles.ledgerTerm}>
+              <span className={styles.cardTitle}>{title}</span>
+              {method && <code className={styles.ledgerMethod}>{method}</code>}
+            </span>
+            <span className={styles.ledgerBody}>{description}</span>
+            <i className={clsx("ri-arrow-right-line", styles.ledgerArrow)} aria-hidden="true" />
+          </Link>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -280,48 +328,58 @@ export function HelpLinks({
 export function CheckSnippet({ category }: Tracked): ReactNode {
   return (
     <div className={styles.snippet}>
-      <div className={styles.snippetHead}>
-        <span className={styles.snippetLabel}>Node.js</span>
-        <span className={styles.snippetFile}>permit.check()</span>
+      {/* The PDP next to your service, on the edge of the call that asks it. Check watches. */}
+      <div className={styles.snippetScene} aria-hidden="true">
+        <PageArt id="checkWatching" className={styles.sceneCheck} eager />
+        <span className={styles.scenePdp}>
+          <PageArt id="pdp" eager />
+          <PageArt id="pdpLight" className={styles.sceneLamp} eager />
+        </span>
       </div>
-      <pre
-        className={styles.snippetCode}
-        tabIndex={0}
-        aria-label="Permission check with the Node.js SDK"
-      >
-        {/* oxlint-disable react/jsx-curly-brace-presence -- The braces keep the quotes and
-            the // of the snippet as text: bare, JSX would read // as a comment. */}
-        <code>
-          <span className={styles.tkComment}>{"// Ask the PDP next to your service"}</span>
-          {"\n"}
-          <span className={styles.tkKeyword}>const</span> permitted ={" "}
-          <span className={styles.tkKeyword}>await</span> permit.
-          <span className={styles.tkFunction}>check</span>({"\n"}
-          {"  "}
-          <span className={styles.tkString}>{'"john@permit.io"'}</span>,{" "}
-          <span className={styles.tkComment}>{"// user"}</span>
-          {"\n"}
-          {"  "}
-          <span className={styles.tkString}>{'"read"'}</span>,{"           "}
-          <span className={styles.tkComment}>{"// action"}</span>
-          {"\n"}
-          {"  "}
-          <span className={styles.tkString}>{'"document"'}</span>
-          {"        "}
-          <span className={styles.tkComment}>{"// resource"}</span>
-          {"\n"});
-        </code>
-        {/* oxlint-enable react/jsx-curly-brace-presence */}
-      </pre>
-      <p className={styles.snippetFoot}>
-        Every SDK exposes the same check.{" "}
-        <Link
-          to="/how-to/enforce-permissions/check"
-          onClick={() => trackLandingClick(category, "snippet_check_docs")}
+      <div className={styles.snippetPanel}>
+        <div className={styles.snippetHead}>
+          <span className={styles.snippetLabel}>Node.js</span>
+          <span className={styles.snippetFile}>permit.check()</span>
+        </div>
+        <pre
+          className={styles.snippetCode}
+          tabIndex={0}
+          aria-label="Permission check with the Node.js SDK"
         >
-          How checks work
-        </Link>
-      </p>
+          {/* oxlint-disable react/jsx-curly-brace-presence -- The braces keep the quotes and
+            the // of the snippet as text: bare, JSX would read // as a comment. */}
+          <code>
+            <span className={styles.tkComment}>{"// Ask the PDP next to your service"}</span>
+            {"\n"}
+            <span className={styles.tkKeyword}>const</span> permitted ={" "}
+            <span className={styles.tkKeyword}>await</span> permit.
+            <span className={styles.tkFunction}>check</span>({"\n"}
+            {"  "}
+            <span className={styles.tkString}>{'"john@permit.io"'}</span>,{" "}
+            <span className={styles.tkComment}>{"// user"}</span>
+            {"\n"}
+            {"  "}
+            <span className={styles.tkString}>{'"read"'}</span>,{"           "}
+            <span className={styles.tkComment}>{"// action"}</span>
+            {"\n"}
+            {"  "}
+            <span className={styles.tkString}>{'"document"'}</span>
+            {"        "}
+            <span className={styles.tkComment}>{"// resource"}</span>
+            {"\n"});
+          </code>
+          {/* oxlint-enable react/jsx-curly-brace-presence */}
+        </pre>
+        <p className={styles.snippetFoot}>
+          Every SDK exposes the same check.{" "}
+          <Link
+            to="/how-to/enforce-permissions/check"
+            onClick={() => trackLandingClick(category, "snippet_check_docs")}
+          >
+            How checks work
+          </Link>
+        </p>
+      </div>
     </div>
   );
 }

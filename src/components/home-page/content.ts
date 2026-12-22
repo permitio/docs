@@ -15,28 +15,28 @@ export const homePaths: readonly CardItem[] = [
     description:
       "Model roles, attributes, and relationships, then call permit.check() from your backend.",
     href: "/quickstart",
-    icon: "ri-shield-keyhole-line",
+    art: "quickstart",
   },
   {
     title: "Secure AI agents with MCP Gateway",
     description:
       "Put the gateway in front of MCP servers so every tool call is checked against policy and logged.",
     href: "/permit-mcp-gateway",
-    icon: "ri-robot-2-line",
+    art: "mcpGateway",
   },
   {
     title: "Embed access requests and user management",
     description:
       "Add Permit Elements to your app so users can request access and admins can manage their own teams.",
     href: "/embeddable-uis/overview",
-    icon: "ri-layout-masonry-line",
+    art: "elements",
   },
   {
     title: "Deploy the PDP",
     description:
       "Use the managed Cloud PDP, run a container PDP next to your services, or run Nexus PDP for large data sets in your network.",
     href: "/concepts/pdp/overview",
-    icon: "ri-server-line",
+    art: "pdpConsole",
   },
 ];
 
@@ -49,7 +49,6 @@ export const homeQueries: readonly CardItem[] = [
     description:
       "Evaluate many user, action, and resource checks in a single call, for lists, tables, and dashboards.",
     href: "/how-to/enforce-permissions/bulk-check",
-    icon: "ri-stack-line",
   },
   {
     title: "Get user permissions",
@@ -57,7 +56,6 @@ export const homeQueries: readonly CardItem[] = [
     description:
       "Return everything a user can do across resources and tenants, including ABAC access, to drive your UI.",
     href: "/how-to/enforce-permissions/user-permissions",
-    icon: "ri-user-settings-line",
   },
   {
     title: "Get authorized users",
@@ -65,7 +63,6 @@ export const homeQueries: readonly CardItem[] = [
     description:
       "List the users who can perform an action on a resource, with the role assignments that grant it.",
     href: "/how-to/enforce-permissions/authorized-users",
-    icon: "ri-team-line",
   },
   {
     title: "Check in all tenants",
@@ -73,7 +70,6 @@ export const homeQueries: readonly CardItem[] = [
     description:
       "Find every tenant where a user can perform an action, without one check per tenant.",
     href: "/how-to/enforce-permissions/all-tenants-check",
-    icon: "ri-building-2-line",
   },
 ];
 

@@ -11,7 +11,7 @@ const nexusAnnouncement = {
   enabled: false,
   content:
     'Meet Permit Nexus PDP, the next-generation Permit PDP. <a href="/concepts/pdp/nexus-pdp">Read the launch notes →</a>',
-  backgroundColor: "#8132D7",
+  backgroundColor: "#7b35dc",
   textColor: "#FFFFFF",
   isCloseable: true,
 };
