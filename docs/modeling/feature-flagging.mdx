@@ -21,7 +21,7 @@ The flow has three parts:
 |---|---|---|
 | Permission check route | Your backend (Next.js API route) | Receives a list of actions and resources, calls `permit.check()` for each one against the policy decision point (PDP), and returns one boolean per item. |
 | `AbilityLoader` | Your frontend (React) | Uses `permit-fe-sdk` to call the permission check route once for all four tiles, and stores the results. |
-| Conditional rendering | Your frontend (React) | Calls `permitState.check()` for each tile and renders the tile when the stored result is `true`. |
+| Conditional rendering | Your frontend (React) | Calls the frontend client's `check()` for each tile and renders the tile when the stored result is `true`. |
 
 ## Prerequisites
 
@@ -34,7 +34,7 @@ The flow has three parts:
 
 ## 1. Create a resource for each UI component \{#modeling-basic-roles-and-resources}
 
-Each tile the dashboard toggles needs its own resource with a `view` action. The resource key is the string the frontend passes to `permitState.check()`, so keep the keys and the component names in step.
+Each tile the dashboard toggles needs its own resource with a `view` action. The resource key is the string the frontend passes to the client's `check()`, so keep the keys and the component names in step.
 
 1. On the **Policy** screen, open the **Resources** tab and create the first resource. Give it the name **Product Configurators**, the key `Product_Configurators`, and a `view` action.
 
@@ -68,39 +68,30 @@ Check `view` on all four resources to show every tile:
 
 The following route handles that request. Save it at `pages/api/permit-check.js`, which Next.js serves at `/api/permit-check`. Any path works as long as you pass the same path as `backendUrl` in the `AbilityLoader` in [step 4](#creating-the-abilityloader).
 
-```js title="pages/api/permit-check.js"
-import { Permit } from "permitio";
+Use [Clerk's `getAuth()`](https://clerk.com/docs/reference/nextjs/pages-router/get-auth) in a Next.js Pages Router app with Clerk middleware configured. The SDK sends `user` in the query string, but anyone can edit it. The route checks that value against the session and loads the user's attributes from Clerk.
 
+```js title="pages/api/permit-check.js"
+import { clerkClient, getAuth } from "@clerk/nextjs/server";
+import { Permit } from "permitio";
 const permit = new Permit({
   token: process.env.PERMIT_API_KEY,
   pdp: process.env.PERMIT_PDP_URL,
 });
 
 export default async function handler(req, res) {
-  try {
-    const { resourcesAndActions } = req.body;
-    const { user: userId } = req.query;
-
-    if (!userId) {
-      return res.status(400).json({ error: "No userId provided." });
-    }
-
-    const checkPermissions = async ({ resource, action, userAttributes, resourceAttributes }) =>
-      permit.check(
-        { key: userId, attributes: userAttributes },
-        action,
-        { type: resource, attributes: resourceAttributes, tenant: "default" }
-      );
-
-    const permittedList = await Promise.all(resourcesAndActions.map(checkPermissions));
-
-    console.log("permittedList:", permittedList);
-
-    return res.status(200).json({ permittedList });
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ error: "Internal Server Error" });
-  }
+  if (req.method !== "POST") return res.status(405).end();
+  const { userId } = getAuth(req);
+  if (!userId) return res.status(401).end();
+  if (req.query.user !== userId) return res.status(403).end();
+  const checks = req.body?.resourcesAndActions;
+  if (!Array.isArray(checks)) return res.status(400).end();
+  const { publicMetadata } = await (await clerkClient()).users.getUser(userId);
+  const { country, channel } = publicMetadata;
+  const user = { key: userId, attributes: { country, channel } };
+  const permittedList = await Promise.all(checks.map(({ action, resource }) =>
+    permit.check(user, action, { type: resource, tenant: "default" })
+  ));
+  return res.status(200).json({ permittedList });
 }
 ```
 
@@ -115,12 +106,20 @@ Set the two environment variables the route reads:
 Anyone with your environment API key can change that environment's policy through the Permit API. Load the key from an environment variable that your frontend bundle never reads, and don't commit it. A key in a `NEXT_PUBLIC_` variable ships to every browser that loads the dashboard.
 :::
 
-**Verify:** with the PDP running, send a request to the route for a user who has the `Viewer` role. `permittedList` holds one boolean per item, in the request order.
+**Verify:** sign in as a user with the `Viewer` role. Run the request in the browser console on your app's domain so the session cookie goes with it. Replace `<USER_ID>` with the signed-in user's Clerk ID.
 
-```bash
-curl -s -X POST "http://localhost:3000/api/permit-check?user=john@permit.io" \
-  -H "Content-Type: application/json" \
-  -d '{"resourcesAndActions":[{"action":"view","resource":"Products"},{"action":"view","resource":"Topics_for_you"}]}'
+```js
+const response = await fetch("/api/permit-check?user=<USER_ID>", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    resourcesAndActions: [
+      { action: "view", resource: "Products" },
+      { action: "view", resource: "Topics_for_you" },
+    ],
+  }),
+});
+console.log(await response.json());
 ```
 
 With `view` granted on `Topics_for_you` and not on `Products`, the route responds:
@@ -133,87 +132,96 @@ With `view` granted on `Topics_for_you` and not on `Products`, the route respond
 
 The `AbilityLoader` component runs after the user signs in. It reads the user ID from Clerk, initializes `permit-fe-sdk` with the route from [step 3](#creating-an-api-endpoint-to-handle-permission-checks) as `backendUrl`, and calls `loadLocalStateBulk()` once with every action and resource the dashboard checks. `permit-fe-sdk` stores the results, so later checks don't call the backend. The component also converts the results into CASL rules and shares them through a React context. For the full CASL setup, see [Integrate CASL with Permit](/integrations/feature-flagging/casl).
 
-The `loggedInUser` value must match the user key synced to Permit, or every check returns `false`. Any authentication provider works if it gives your app that key.
+Use the same key for `loggedInUser`, your Clerk user ID, and the user synced to Permit. Any authentication provider works if it gives your app that key.
+
+The examples use `permit-fe-sdk` 1.7.2. This version shares cached answers across calls to `Permit()` on a page. Mount one loader and call `reset()` before loading a different user's permissions. Otherwise, a second `loadLocalStateBulk()` can return without requesting new decisions.
+
+Add the next three blocks to `components/AbilityLoader.jsx`.
 
 ```jsx title="components/AbilityLoader.jsx"
-import React, { createContext, useEffect, useState } from "react";
+import { createContext, useEffect, useState } from "react";
 import { useUser } from "@clerk/nextjs";
 import { Ability } from "@casl/ability";
-import { Permit, permitState } from "permit-fe-sdk";
+import { Permit } from "permit-fe-sdk";
 
 const TILE_RESOURCES = ["Products", "Product_Configurators", "Project_Builder", "Topics_for_you"];
-
-export const AbilityContext = createContext();
-
-export const AbilityLoader = ({ children }) => {
-  const { isSignedIn, user } = useUser();
-  const [ability, setAbility] = useState(undefined);
-
-  useEffect(() => {
-    const getAbility = async (loggedInUser) => {
-      const permit = Permit({
-        loggedInUser: loggedInUser,
-        backendUrl: "/api/permit-check",
-      });
-
-      const userAttributes = {
-        country: user.publicMetadata.country,
-        channel: user.publicMetadata.channel,
-      };
-
-      await permit.loadLocalStateBulk(
-        TILE_RESOURCES.map((resource) => ({ action: "view", resource, userAttributes }))
-      );
-
-      const caslConfig = permitState.getCaslJson();
-
-      return caslConfig && caslConfig.length ? new Ability(caslConfig) : undefined;
-    };
-
-    if (isSignedIn) {
-      getAbility(user.id).then((caslAbility) => {
-        setAbility(caslAbility);
-      });
-    }
-  }, [isSignedIn, user]);
-
-  return <AbilityContext.Provider value={ability}>{children}</AbilityContext.Provider>;
-};
+export const AbilityContext = createContext(null);
 ```
 
-`TILE_RESOURCES` holds the four resource keys from [step 1](#modeling-basic-roles-and-resources), so one `loadLocalStateBulk()` call covers every tile. The `userAttributes` on each item are the signed-in user's `country` and `channel` from Clerk. `permit-fe-sdk` sends them to the permission check route, which passes them to `permit.check()` as the user's attributes. An RBAC policy ignores them. An attribute condition uses them, as described in [Make a tile depend on a user attribute](#make-a-tile-depend-on-a-user-attribute).
+One `loadLocalStateBulk()` call covers all four resource keys from [step 1](#modeling-basic-roles-and-resources). Keep the client that loaded the results.
 
-Wrap the dashboard in `AbilityLoader` so the permissions load before the tiles render.
+```js
+async function getAbility(userId, signal) {
+  const permit = Permit({
+    loggedInUser: userId,
+    backendUrl: "/api/permit-check",
+    axiosConfig: { signal },
+  });
+  permit.reset();
+  const checks = TILE_RESOURCES.map((resource) => ({ action: "view", resource }));
+  await permit.loadLocalStateBulk(checks);
+  return { userId, permit, ability: new Ability(permit.getCaslJson()) };
+}
+```
 
-**Verify:** sign in and open the browser devtools network tab. One `POST` request to `/api/permit-check?user=<user key>` appears, with four items in `resourcesAndActions` and a `permittedList` of four booleans in the response.
+React renders the consumers again when the context changes. Until the request succeeds for the signed-in user, the context is `null`. If the user changes during a request, the cleanup aborts it.
+
+```jsx
+export function AbilityLoader({ children }) {
+  const { user } = useUser();
+  const userId = user?.id;
+  const [access, setAccess] = useState(null);
+
+  useEffect(() => {
+    setAccess(null);
+    if (!userId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    getAbility(userId, signal)
+      .then((result) => {
+        if (!signal.aborted) setAccess(result);
+      })
+      .catch(() => {
+        if (!signal.aborted) console.error("Could not load permissions");
+      });
+    return () => controller.abort();
+  }, [userId]);
+
+  const value = access?.userId === userId ? access : null;
+  return <AbilityContext.Provider value={value}>{children}</AbilityContext.Provider>;
+}
+```
+
+Wrap the dashboard in `AbilityLoader` inside your `ClerkProvider`. The tiles stay hidden until the permissions load.
+
+**Verify:** sign in and open the browser devtools network tab. A successful `POST` request to `/api/permit-check?user=<user key>` appears, with four items in `resourcesAndActions` and a `permittedList` of four booleans in the response.
 
 ## 5. Render tiles based on the stored permissions \{#conditionally-rendering-the-ui}
 
-In the file that renders the dashboard, import `permitState`:
+Read the loaded client from the context. The frontend client's `check()` reads a stored answer without calling the backend. Pass an empty object for the resource attributes because the bulk request doesn't supply any. A missing decision defaults to `false`.
 
-```js
-import { permitState } from "permit-fe-sdk";
+```jsx title="components/Dashboard.jsx"
+import { useContext } from "react";
+import { AbilityContext } from "./AbilityLoader";
+
+export function Dashboard() {
+  const access = useContext(AbilityContext);
+  if (!access) return null;
+  const { permit } = access;
+
+  return (
+    <div className="flex flex-col">
+      {permit.check("view", "Products", {}) && <div>Products</div>}
+      {permit.check("view", "Product_Configurators", {}) && <div>Product Configurators</div>}
+      {permit.check("view", "Project_Builder", {}) && <div>Project Builder</div>}
+      {permit.check("view", "Topics_for_you", {}) && <div>Topics for you</div>}
+    </div>
+  );
+}
 ```
 
-Call `permitState.check()` for each tile. `permitState.check()` reads the result stored by `loadLocalStateBulk()` and doesn't call the backend. When no stored result matches, `permitState.check()` returns `false` by default, and the tile stays hidden.
-
-```jsx
-<div className="flex h-full">
-  <div className="flex flex-col flex-grow">
-    {permitState?.check("view", "Products") && <div className="bg-white m-4 p-4 h-[250px]">Products</div>}
-
-    {permitState?.check("view", "Product_Configurators") && <div className="bg-white m-4 p-4 h-[200px]">Product Configurators</div>}
-
-    {permitState?.check("view", "Project_Builder") && <div className="bg-white m-4 p-4 h-[200px]">Project Builder</div>}
-
-    {permitState?.check("view", "Topics_for_you") && <div className="bg-white m-4 p-4 h-[100px]">Topics for you</div>}
-  </div>
-</div>
-```
-
-:::warning Stored results must match the render check
-`permitState.check()` finds a stored result only when the action, the resource, and the resource attributes match an item that `loadLocalStateBulk()` loaded. The third argument of `permitState.check()` is resource attributes, not user attributes, so don't pass user attributes there.
-:::
+In `permit-fe-sdk` 1.7.2, the TypeScript declaration labels the third argument `userAttributes`, but the implementation uses it for resource attributes. When a bulk request includes resource attributes, pass the same attributes to `check()` or the lookup can miss the stored result.
 
 ## 6. Verify the dashboard
 
@@ -221,11 +229,11 @@ Sign in as a user with the `Viewer` role and reload the dashboard twice, once pe
 
 1. In the **Policy Editor**, check `view` for the `Viewer` role on all four resources. Reload the dashboard.
 
-   The route logs `permittedList: [ true, true, true, true ]`, and all four tiles render.
+   The response contains `"permittedList": [ true, true, true, true ]`, and all four tiles render.
 
 2. Clear `view` on `Products`, `Product_Configurators`, and `Project_Builder`, leaving it checked on `Topics_for_you`. Reload the dashboard.
 
-   The route logs `permittedList: [ false, false, false, true ]`, and only the **Topics for you** tile renders.
+   The response contains `"permittedList": [ false, false, false, true ]`, and only the **Topics for you** tile renders.
 
 The booleans follow the order of `TILE_RESOURCES` in the `AbilityLoader`, so index 0 is `Products` and index 3 is `Topics_for_you`. A tile that stays hidden while its boolean is `true` means the render check and the loaded item don't match. See [Render tiles based on the stored permissions](#conditionally-rendering-the-ui).
 
@@ -251,7 +259,7 @@ The booleans follow the order of `TILE_RESOURCES` in the `AbilityLoader`, so ind
 
 ## Make a tile depend on a user attribute \{#make-a-tile-depend-on-a-user-attribute}
 
-The `Viewer` role shows the same tiles to every viewer. To show a tile to some viewers only, move the rule to [attribute-based access control (ABAC)](/how-to/build-policies/abac/overview), which decides from the user's attributes instead of the role alone. The `country` and `channel` values that the `AbilityLoader` already sends are the attributes to condition on.
+The `Viewer` role shows the same tiles to every viewer. To show a tile to some viewers only, move the rule to [attribute-based access control (ABAC)](/how-to/build-policies/abac/overview), which decides from the user's attributes instead of the role alone. The backend reads `country` and `channel` from the user's Clerk metadata.
 
 1. Store the attributes on each user in your authentication provider. In Clerk, the example keeps `country` and `channel` in the user's public metadata.
 
@@ -264,7 +272,7 @@ The `Viewer` role shows the same tiles to every viewer. To show a tile to some v
 The steps for creating a user set and granting permissions to it are in [Building Your First ABAC Policy](/how-to/build-policies/abac/building-abac-policy).
 
 :::note The attribute values live in your identity provider, not in Permit
-Declaring `country` and `channel` as user attributes does not require you to store their values in Permit. The `AbilityLoader` reads them from Clerk and sends them with each check, and the permission check route passes them to `permit.check()` as the user's attributes. The PDP evaluates the policy with the values from the request. See [Pass just-in-time (JIT) attributes](/how-to/enforce-permissions/check#just-in-time-jit-attributes).
+Declaring `country` and `channel` as user attributes does not require you to store their values in Permit. The permission check route reads them from Clerk and passes them to `permit.check()` as the user's attributes. The PDP evaluates the policy with the values from the request. See [Pass just-in-time (JIT) attributes](/how-to/enforce-permissions/check#just-in-time-jit-attributes).
 :::
 
 :::warning The Cloud PDP does not evaluate ABAC policies

@@ -21,8 +21,8 @@ A user can change code that runs in the browser. Use frontend checks to decide w
 1. When a user signs in, the `AbilityLoader` component calls `loadLocalStateBulk()` from `permit-fe-sdk` with a list of actions and resources.
 2. `loadLocalStateBulk()` sends one `POST` request to your backend route, at `<backendUrl>?user=<loggedInUser>`, with the list in a `resourcesAndActions` body field.
 3. The backend route runs `permit.check()` for each item against the PDP, and returns the results as a `permittedList` array of booleans, in the same order.
-4. `permit-fe-sdk` stores the results in `permitState`, and `permitState.getCaslJson()` returns them as CASL rules.
-5. Your components read the results with `permitState.check()` and render only what the user is allowed to see.
+4. The client returned by `Permit()` stores the results. Its `getCaslJson()` method returns them as CASL rules.
+5. Your components read the CASL ability or call the frontend client's `check()` method to decide which controls to render.
 
 ## Prerequisites \{#our-frontend-sdk}
 
@@ -37,20 +37,20 @@ A user can change code that runs in the browser. Use frontend checks to decide w
 
 ### 1. Install the packages \{#installing-the-relevant-packages}
 
-Install CASL, the CASL React bindings, `permit-fe-sdk` for the frontend, and `permitio` (the Permit Node.js SDK) for the backend route:
+Install CASL and `permit-fe-sdk` for the frontend, and `permitio` (the Permit Node.js SDK) for the backend route:
 
 <Tabs groupId="install">
 <TabItem value="npm" label="npm" default>
 
 ```bash
-npm install @casl/ability @casl/react permit-fe-sdk permitio
+npm install @casl/ability permit-fe-sdk permitio
 ```
 
 </TabItem>
 <TabItem value="yarn" label="yarn">
 
 ```bash
-yarn add @casl/ability @casl/react permit-fe-sdk permitio
+yarn add @casl/ability permit-fe-sdk permitio
 ```
 
 </TabItem>
@@ -58,161 +58,108 @@ yarn add @casl/ability @casl/react permit-fe-sdk permitio
 
 ### 2. Create a backend route for bulk permission checks \{#create-an-api-route-to-handle-the-permissions-checks}
 
-`permit-fe-sdk` doesn't call the PDP directly, because the call needs your API key. Instead, it calls a route in your backend. The route receives the user key in the `user` query parameter and the list of checks in the `resourcesAndActions` body field, runs `permit.check()` for each item, and returns all results in one response. The frontend loads every result before the UI renders.
+`permit-fe-sdk` doesn't call the PDP directly, because the call needs your API key. Instead, it calls a route in your backend. The route receives the user key in the `user` query parameter and the list of checks in the `resourcesAndActions` body field, runs `permit.check()` for each item, and returns all results in one response. Protected controls stay hidden until the results arrive.
 
-This example is a Next.js API route. You can give the file any name. The frontend code later in this guide calls the route at `/api/something`:
+Use [Clerk's `getAuth()`](https://clerk.com/docs/reference/nextjs/pages-router/get-auth) in a Next.js Pages Router app with Clerk middleware configured. The SDK sends `user` in the query string, but anyone can edit it. The route checks that value against the session and loads the user's attributes from Clerk.
 
-```js
+```js title="pages/api/permissions.js"
+import { clerkClient, getAuth } from "@clerk/nextjs/server";
 import { Permit } from "permitio";
-
 const permit = new Permit({
-  token: "YOUR_PERMIT_API_KEY",
+  token: process.env.PERMIT_API_KEY,
   pdp: "http://localhost:7766",
 });
 
 export default async function handler(req, res) {
-  try {
-    const { resourcesAndActions } = req.body;
-    const { user: userId } = req.query;
-
-    if (!userId) {
-      return res.status(400).json({ error: "No userId provided." });
-    }
-
-    const checkPermissions = async (resourceAndAction) => {
-      const { resource, action, userAttributes, resourceAttributes } = resourceAndAction;
-
-      const allowed = permit.check(
-        {
-          key: userId,
-          attributes: userAttributes,
-        },
-        action,
-        {
-          type: resource,
-          attributes: resourceAttributes,
-          tenant: "default",
-        }
-      );
-
-      return allowed;
-    };
-
-    const permittedList = await Promise.all(resourcesAndActions.map(checkPermissions));
-
-    console.log(permittedList); // Printing the result of the checks
-
-    return res.status(200).json({ permittedList });
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ error: "Internal Server Error" });
-  }
+  if (req.method !== "POST") return res.status(405).end();
+  const { userId } = getAuth(req);
+  if (!userId) return res.status(401).end();
+  if (req.query.user !== userId) return res.status(403).end();
+  const checks = req.body?.resourcesAndActions;
+  if (!Array.isArray(checks)) return res.status(400).end();
+  const { publicMetadata } = await (await clerkClient()).users.getUser(userId);
+  const { department } = publicMetadata;
+  const user = { key: userId, attributes: { department } };
+  const permittedList = await Promise.all(checks.map(({ action, resource, resourceAttributes }) =>
+    permit.check(user, action, { type: resource, tenant: "default", attributes: resourceAttributes })
+  ));
+  return res.status(200).json({ permittedList });
 }
 ```
 
-In the route:
-
-- Replace `YOUR_PERMIT_API_KEY` with your environment API key. In a real app, load the key from an environment variable. Anyone with the key can change the environment's policy through the Permit API.
-- `pdp` is the address of your PDP. Change it if your PDP doesn't run on `localhost:7766`.
-- `userAttributes` and `resourceAttributes` are optional. Pass them for attribute-based access control (ABAC) policies. Role-based access control (RBAC) checks don't need them.
-- Every check uses the `default` tenant. Change `tenant` if your users belong to other tenants.
+- Set `PERMIT_API_KEY` on the server. Anyone with the key can change the environment's policy through the Permit API.
+- Change `pdp` if your PDP runs elsewhere. Replace `default` with the tenant your session authorizes.
+- The example reads `department` from Clerk for ABAC checks. For RBAC alone, pass the user key directly and skip the metadata lookup.
+- The browser can request a preview with resource attributes. When enforcing access to actual data, look up those attributes on the server.
 
 ### 3. Create the AbilityLoader component \{#creating-the-abilityloader-component}
 
-The `AbilityLoader` component loads the permissions of the signed-in user once, after sign-in, and shares them with the rest of the app. This example gets the user ID from Clerk:
-
-```js
-import React, { createContext, useEffect, useState } from "react";
-import { useUser } from "@clerk/nextjs";
-import { Ability } from "@casl/ability";
-import { Permit, permitState } from "permit-fe-sdk";
-
-// Create Context
-export const AbilityContext = createContext();
-
-export const AbilityLoader = ({ children }) => {
-  const { isSignedIn, user } = useUser();
-  const [ability, setAbility] = useState(undefined);
-
-  useEffect(() => {
-    const getAbility = async (loggedInUser) => {
-      const permit = Permit({
-        loggedInUser: loggedInUser,
-        backendUrl: "/api/something",
-      });
-
-      await permit.loadLocalStateBulk([
-        { action: "view", resource: "Products" },
-        { action: "view", resource: "document" },
-        { action: "view", resource: "file" },
-        { action: "view", resource: "component" },
-      ]);
-
-      const caslConfig = permitState.getCaslJson();
-
-      return caslConfig && caslConfig.length ? new Ability(caslConfig) : undefined;
-    };
-
-    if (isSignedIn) {
-      getAbility(user.id).then((caslAbility) => {
-        setAbility(caslAbility);
-      });
-    }
-  }, [isSignedIn, user]);
-
-  return <AbilityContext.Provider value={ability}>{children}</AbilityContext.Provider>;
-};
-```
-
-Replace the resource keys and actions in the `loadLocalStateBulk()` list with the resources and actions of your policy. Set `backendUrl` to the path of your backend route. `loadLocalStateBulk()` runs its request only once per page load. Later calls return without sending another request.
-
-The next sections explain each part of the `AbilityLoader` component.
+Add the next three blocks to `utils/AbilityLoader.jsx`. The examples use `permit-fe-sdk` 1.7.2. This version shares cached answers across calls to `Permit()` on a page. Mount one loader and call `reset()` before loading a different user's permissions. Otherwise, a second `loadLocalStateBulk()` can return without requesting new decisions.
 
 #### Share the abilities with a React context \{#creating-a-context}
 
-`AbilityContext` is a React context that holds the CASL ability of the signed-in user. Any component that reads the context gets the ability, without passing it through props at each level:
+Create a context to share the loaded client and CASL ability with child components.
 
-```js
-// Create Context
-export const AbilityContext = createContext();
+```jsx title="utils/AbilityLoader.jsx"
+import { createContext, useEffect, useState } from "react";
+import { useUser } from "@clerk/nextjs";
+import { Ability } from "@casl/ability";
+import { Permit } from "permit-fe-sdk";
+
+export const AbilityContext = createContext(null);
 ```
 
 #### Load the permission results \{#getting-abilities}
 
-The `getAbility` function takes the ID of the signed-in user and:
-
-1. Creates a `permit-fe-sdk` client with `Permit()`. `loggedInUser` is the user key that Permit checks, and `backendUrl` is your backend route.
-2. Calls `loadLocalStateBulk()` with the actions and resources to check. The function sends the list to the backend route and stores the results in `permitState`.
-3. Converts the results to CASL rules with `permitState.getCaslJson()`, and creates a CASL `Ability` from the rules. Each rule has an `action`, a `subject` (the resource), and `inverted: true` when the check denied the action.
-
-This excerpt shows the function from the component:
+Set `backendUrl` to your route and replace the examples with the actions and resource keys from your policy. A CASL rule contains the action, the resource as its subject, and `inverted: true` for a denial.
 
 ```js
-const getAbility = async (loggedInUser) => {
+async function getAbility(userId, signal) {
   const permit = Permit({
-    loggedInUser: loggedInUser,
-    backendUrl: "/api/something",
+    loggedInUser: userId,
+    backendUrl: "/api/permissions",
+    axiosConfig: { signal },
   });
-
+  permit.reset();
   await permit.loadLocalStateBulk([
     { action: "view", resource: "Products" },
     { action: "view", resource: "document" },
     { action: "view", resource: "file" },
     { action: "view", resource: "component" },
   ]);
-
-  const caslConfig = permitState.getCaslJson();
-
-  return caslConfig && caslConfig.length ? new Ability(caslConfig) : undefined;
-};
+  return { userId, permit, ability: new Ability(permit.getCaslJson()) };
+}
 ```
 
 #### Provide the context to child components \{#returning-the-abilitycontextprovider}
 
-The `AbilityLoader` component returns the context provider with the loaded ability, so the component can wrap the whole app:
+React renders the consumers again when the context changes. Until the request succeeds for the signed-in user, the context is `null`. If the user changes during a request, the cleanup aborts it.
 
-```js
-<AbilityContext.Provider value={ability}>{children}</AbilityContext.Provider>
+```jsx
+export function AbilityLoader({ children }) {
+  const { user } = useUser();
+  const userId = user?.id;
+  const [access, setAccess] = useState(null);
+
+  useEffect(() => {
+    setAccess(null);
+    if (!userId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    getAbility(userId, signal)
+      .then((result) => {
+        if (!signal.aborted) setAccess(result);
+      })
+      .catch(() => {
+        if (!signal.aborted) console.error("Could not load permissions");
+      });
+    return () => controller.abort();
+  }, [userId]);
+
+  const value = access?.userId === userId ? access : null;
+  return <AbilityContext.Provider value={value}>{children}</AbilityContext.Provider>;
+}
 ```
 
 ### 4. Wrap your app with AbilityLoader \{#wrapping-our-app-with-the-abilityloader}
@@ -239,36 +186,33 @@ export default MyApp;
 
 ### 5. Render components based on permissions \{#conditionally-rendering-components-with-permitstate}
 
-Import `permitState` in each file that renders UI based on a permission:
-
-```js
-import { permitState } from "permit-fe-sdk";
-```
-
-`permitState.check()` returns the stored result for an action and resource. It doesn't call the backend. If the action and resource weren't in the `loadLocalStateBulk()` list, `permitState.check()` returns `false`.
+In a component under `AbilityLoader`, read the client and the CASL ability with `useContext(AbilityContext)`. Adjust the import path to match your project.
 
 #### Render based on an RBAC permission \{#conditional-render-for-rbac}
 
-Pass the action and the resource key. This element renders only when the user can `view` a `document`:
+```jsx
+import { useContext } from "react";
+import { AbilityContext } from "../utils/AbilityLoader";
 
-```js
-<div>
-  {permitState?.check("view", "document") && (
-    <div className="bg-white m-4 p-4 h-full">Document</div>
-  )}
-</div>
+export function DocumentTile() {
+  const access = useContext(AbilityContext);
+  return access?.ability.can("view", "document") ? <div>Document</div> : null;
+}
 ```
 
 #### Render based on an ABAC permission \{#conditional-render-for-abac}
 
-For an ABAC check, pass the same resource key and resource attributes that you passed to `loadLocalStateBulk()`. The `permit-fe-sdk` source defines `permitState.check(action, resource, resourceAttributes)`: the third argument is the resource attributes. User attributes come from the `userAttributes` option of `Permit()`:
+The CASL rules omit attributes. To distinguish resources by their attributes, call the frontend client's `check()` with the same action, resource, and resource attributes used in the bulk request. It reads the cached answer and defaults to `false` when no answer matches.
 
-```js
-<div>
-  {permitState?.check("view", "files_for_poland_employees", { country: "PL" }) && (
-    <div className="bg-white m-4 p-4 h-full">Files for Poland employees</div>
-  )}
-</div>
+```jsx
+import { useContext } from "react";
+import { AbilityContext } from "../utils/AbilityLoader";
+
+export function FilesTile() {
+  const access = useContext(AbilityContext);
+  const allowed = access?.permit.check("view", "files_for_poland_employees", { country: "PL" });
+  return allowed ? <div>Files for Poland employees</div> : null;
+}
 ```
 
 ## Check ABAC permissions with attributes \{#working-with-rbac--abac}
@@ -277,36 +221,29 @@ For an ABAC check, pass the same resource key and resource attributes that you p
 The Cloud PDP supports RBAC and relationship-based access control (ReBAC) only. If your backend route sends checks to the Cloud PDP, ABAC policies that use user or resource attributes don't evaluate. Use an Edge PDP for ABAC. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
 :::
 
-The same `AbilityLoader` handles RBAC and ABAC checks. For an ABAC check, add `userAttributes` and `resourceAttributes` to an item in the `loadLocalStateBulk()` list. The backend route passes the attributes to `permit.check()`, and the PDP evaluates the conditions of your ABAC policy:
+Add the file resource to the original `loadLocalStateBulk()` list. The route reads the user's department from Clerk and passes the file's country to the PDP.
 
 ```js
 await permit.loadLocalStateBulk([
-    { action: 'view', resource: 'statement' },
-    { action: 'view', resource: 'products' },
-    { action: 'delete', resource: 'file' },
-    { action: 'create', resource: 'document' },
-    {
-      action: 'view',
-      resource: 'files_for_poland_employees',
-      userAttributes: {
-        department: "Engineering",
-        salary: "100K"
-      },
-      resourceAttributes: { country: 'PL' },
-    },
-  ]);
+  { action: "view", resource: "document" },
+  {
+    action: "view",
+    resource: "files_for_poland_employees",
+    resourceAttributes: { country: "PL" },
+  },
+]);
 ```
 
-In this list, the last item asks whether a user in the Engineering department can `view` resources of the `files_for_poland_employees` type with `country` set to `PL`.
+With a policy that grants access to files in Poland to Engineering, the file tile appears when the signed-in user's `department` is `Engineering`.
 
 ## Verify the integration \{#verify-the-integration}
 
 1. Sign in to your app as a user who has a role that allows `view` on `document`.
-2. In the browser developer tools, open the **Network** tab. Confirm one `POST` request to your backend route with the `user` query parameter, and a response with a `permittedList` array that has one boolean per item in your list.
+2. In the browser developer tools, open the **Network** tab. Confirm a successful `POST` request to your backend route with the `user` query parameter, and a response with a `permittedList` array that has one boolean per item in your list.
 3. Confirm that the `Document` element renders.
 4. Sign in as a user without that permission. The `permittedList` entry for `document` is `false`, and the `Document` element doesn't render.
 
-If every result is `false`, check the backend route's console output for the results, check that the user key matches a user synced to Permit, and check the decisions in the [audit log](/how-to/use-audit-logs/types-and-filtering).
+If every result is `false`, check the route's response, check that the user key matches a user synced to Permit, and check the decisions in the [audit log](/how-to/use-audit-logs/types-and-filtering).
 
 ## Next steps
 
