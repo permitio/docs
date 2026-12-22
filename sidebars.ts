@@ -582,7 +582,7 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: "category",
-          label: "Ruby on Rails",
+          label: "Ruby",
           link: {
             type: "doc",
             id: "sdk/ruby/quickstart-ruby",

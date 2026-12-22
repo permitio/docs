@@ -36,31 +36,35 @@ dependencies {
   </TabItem>
 </Tabs>
 
-2. Create a `Permit` client. Replace `[YOUR_API_KEY]` with your environment API key, and pass the URL of your PDP to `withPdpAddress()`:
+2. Set the `PERMIT_API_KEY` environment variable to your environment API key. Create a `Permit` client and pass your PDP URL to `withPdpAddress()`.
 
 ```java
 import io.permit.sdk.Permit;
 import io.permit.sdk.PermitConfig;
 
-// This line initializes the SDK and connects your Java app
-// to the Permit.io PDP container you've set up in the previous step.
+String apiKey = System.getenv("PERMIT_API_KEY");
+if (apiKey == null || apiKey.trim().isEmpty()) {
+    throw new IllegalStateException("Set PERMIT_API_KEY before starting the app");
+}
+
 Permit permit = new Permit(
-    new PermitConfig.Builder("[YOUR_API_KEY]")
-        // in production, you might need to change this url to fit your deployment
+    new PermitConfig.Builder(apiKey)
         .withPdpAddress("http://localhost:7766")
-        // optionally, if you wish to get more debug messages to your log, set this to true
-        .withDebugMode(false)
         .build()
-    );
+);
 ```
 
 | Builder method | Description |
 |---|---|
-| `PermitConfig.Builder("[YOUR_API_KEY]")` | Your environment API key. |
+| `PermitConfig.Builder(apiKey)` | Your environment API key. |
 | `withPdpAddress()` | The URL of the PDP that evaluates checks: `http://localhost:7766` for the container PDP, or `https://cloudpdp.api.permit.io` for the Cloud PDP. |
-| `withDebugMode()` | Set to `true` to log more debug messages. |
+| `withDebugMode()` | Leave debug mode off (the default). In version 2.2.5, debug logging can include the API key. |
 
-3. Sync the user to Permit. After your application authenticates a user, for example by validating the user's JWT access token, create or update the user in Permit with `permit.api.users.sync()`. For role-based checks, the user must exist in Permit and have a role. Replace `[A_UNIQUE_USER_ID]` with the user's key.
+3. Sync a test user and assign a role. Use a test environment with a [`document` resource](/sdk/java/resource/create) and an [`admin` role](/sdk/java/role/create) that grants `document:create`. Replace `[A_UNIQUE_USER_ID]` with the test user's key.
+
+In your app, call `permit.api.users.sync()` after you authenticate the user. Assign roles only from trusted application logic.
+
+Handle or declare `IOException`, `PermitApiError`, and `PermitContextError` for the sync and role assignment calls.
 
 ```java
 import io.permit.sdk.api.models.CreateOrUpdateResult;
@@ -77,7 +81,7 @@ userAttributes.put("subscription", "pro");
 // Syncing the user to the permission system
 CreateOrUpdateResult<UserRead> response = permit.api.users.sync(
   (new User.Builder("[A_UNIQUE_USER_ID]"))
-    .withEmail("john@smith.com") // optional
+    .withEmail("john@example.com") // optional
     .withFirstName("John") // optional
     .withLastName("Smith") // optional
     .withAttributes(userAttributes) // optional, used for ABAC permission checks
@@ -96,7 +100,7 @@ permit.api.users.assignRole(user.key, "admin", "default");
 
 ### Check permissions with the Java SDK
 
-Call `permit.check()` with three arguments. `permit.check()` returns `true` when the policy allows the action, and `false` otherwise.
+Call `permit.check()` with three arguments. A completed check returns `true` for an allowed action and `false` for a denied action. If the request fails, the SDK can throw `IOException` or `PermitApiError`. Allow the action only when the check returns `true`.
 
 | Argument | Description |
 |---|---|
@@ -104,20 +108,16 @@ Call `permit.check()` with three arguments. `permit.check()` returns `true` when
 | `action` | The action key, for example `"create"`. |
 | `resource` | A `Resource`. Build one with `new Resource.Builder("<resource key>")`, and set the tenant key with `withTenant()`. |
 
-This example checks whether a user can `create` a `document` in the `default` tenant. Replace `[A_USER_ID]` with the key of the user you synced:
+This example checks whether the user you synced can `create` a `document` in the `default` tenant.
 
 ```java
 import io.permit.sdk.enforcement.Resource;
 import io.permit.sdk.enforcement.User;
 
-// to run a permission check, use permit.check()
 boolean permitted = permit.check(
-  // the user you check permission on
-  User.fromString("[A_USER_ID]"),
-  // the action (key) the user want to perform
-  "create",
-  // the resource the user is trying to access
-  new Resource.Builder("document").withTenant("default").build()
+    User.fromString(user.key),
+    "create",
+    new Resource.Builder("document").withTenant("default").build()
 );
 
 if (permitted) {
@@ -127,7 +127,7 @@ if (permitted) {
 }
 ```
 
-If the user has a role in the `default` tenant that grants `create` on `document`, the example prints `User is PERMITTED to create a document`. Otherwise, the example prints `User is NOT PERMITTED to create a document`.
+After the PDP receives the role assignment, the example prints `User is PERMITTED to create a document`. If you see `User is NOT PERMITTED to create a document`, verify the role and tenant keys and retry after the PDP syncs.
 
 In a multi-tenant application, pass the tenant key to `withTenant()` on the resource. To look up the keys of your tenants, call the [list tenants API](https://api.permit.io/v2/redoc#tag/Tenants/operation/list_tenants).
 
@@ -139,27 +139,23 @@ In a multi-tenant application, pass the tenant key to `withTenant()` on the reso
 
 An attribute-based access control (ABAC) policy grants permissions based on user and resource attributes, grouped into user sets and resource sets. See [ABAC policy components](/how-to/build-policies/abac/components). ABAC checks need a container PDP.
 
-To check an ABAC policy, pass a `User` and a `Resource` that carry attributes, set with `withAttributes()`. Replace `action` and `resource` with an action key and a resource key from your environment:
+To check an ABAC policy, pass a `User` and a `Resource` that carry attributes, set with `withAttributes()`. This example assumes that your policy uses the boolean user attribute `isAllowed` and the boolean resource attribute `hasApproval`. Replace `[ABAC_USER_ID]` with the key of a test user whose roles do not already grant `document:create`.
 
 ```java
-// Creating a UserSet
-HashMap<String, Object> userAttributes = new HashMap<>();
-userAttributes.put("isAllowed", "True");
+HashMap<String, Object> checkAttributes = new HashMap<>();
+checkAttributes.put("isAllowed", true);
+User userWithAttributes = new User.Builder("[ABAC_USER_ID]")
+    .withAttributes(checkAttributes)
+    .build();
 
-User userWithAttributes = (new User.Builder("John"))
-	.withEmail("John@smith.com")
-	.withFirstName("John")
-	.withLastName("Smith")
-	.withAttributes(userAttributes)
-	.build();
-
-// Creating a ResourceSet
 HashMap<String, Object> resourceAttributes = new HashMap<>();
-resourceAttributes.put("hasApproval", "true");
-Resource resourceWithAttributes = new Resource.Builder("resource").withTenant("default").withAttributes(resourceAttributes).build();
+resourceAttributes.put("hasApproval", true);
+Resource resourceWithAttributes = new Resource.Builder("document")
+    .withTenant("default")
+    .withAttributes(resourceAttributes)
+    .build();
 
-// Checking the permissions
-permit.check(userWithAttributes, "action", resourceWithAttributes);
+boolean allowed = permit.check(userWithAttributes, "create", resourceWithAttributes);
 ```
 
 For more check options, see [Check permissions with permit.check()](/how-to/enforce-permissions/check).
@@ -170,7 +166,7 @@ This single-file Spring Boot app syncs a user, assigns the user the `admin` role
 
 1. Create a Spring Boot web project that includes the Permit.io Java SDK dependency.
 2. Save the following code as `DemoApplication.java` in the `com.example.myproject` package.
-3. Replace `[YOUR_API_KEY]` with your environment API key, and both `[A_USER_ID]` placeholders with the same user key.
+3. Set `PERMIT_API_KEY` and replace `[A_USER_ID]` with a test user key. The app checks that fixed identity for every request. In production, get the user key from the authenticated session.
 
 ```java
 package com.example.myproject;
@@ -200,11 +196,13 @@ public class DemoApplication {
 	final UserRead user;
 
 	public DemoApplication() {
-		// init the permit SDK
+		String apiKey = System.getenv("PERMIT_API_KEY");
+		if (apiKey == null || apiKey.trim().isEmpty()) {
+			throw new IllegalStateException("Set PERMIT_API_KEY before starting the app");
+		}
 		this.permit = new Permit(
-			new PermitConfig.Builder("[YOUR_API_KEY]")
+			new PermitConfig.Builder(apiKey)
 				.withPdpAddress("http://localhost:7766")
-				.withDebugMode(true)
 				.build()
 		);
 
@@ -228,16 +226,15 @@ public class DemoApplication {
 	}
 
 	@GetMapping("/")
-	ResponseEntity<String> home() throws IOException, PermitApiError, PermitContextError {
-		// is `user` allowed to do `action` on `resource`?
-		User user = User.fromString("[A_USER_ID]"); // pass the user key to init a user from string
+	ResponseEntity<String> home() throws IOException, PermitApiError {
+		User subject = User.fromString(user.key);
 		String action = "create";
 		Resource resource = new Resource.Builder("document")
 			.withTenant("default")
 			.build();
 
 		// to run a permission check, use permit.check()
-		boolean permitted = permit.check(user, action, resource);
+		boolean permitted = permit.check(subject, action, resource);
 
 		if (permitted) {
 			return ResponseEntity.status(HttpStatus.OK).body(
@@ -271,7 +268,11 @@ The [Java quickstart example](https://github.com/permitio/examples/tree/main/jav
 - Terraform setup
 - Runs with Docker Compose and a local PDP
 
-To run it, clone the repository and start it with Docker Compose:
+:::warning Use a fresh Permit environment
+Docker Compose applies the sample Terraform policy. Each time the app starts, it deletes all `blog` and `comment` resource instances in the configured environment.
+:::
+
+Clone the repository and copy the sample environment file.
 
 ```bash
 git clone https://github.com/permitio/examples
