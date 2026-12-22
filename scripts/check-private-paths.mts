@@ -51,7 +51,6 @@ const PUBLIC_REPOS = new Set([
   "permit-prisma",
   "permit-python",
   "permit-ruby",
-  "permit-strapi",
   "terraform-provider-permit-io",
 ]);
 const PRIVATE_REPOS = [
