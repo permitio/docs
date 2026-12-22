@@ -773,6 +773,11 @@ const sidebars: SidebarsConfig = {
           id: "integrations/workflow-automation/n8n",
         },
         {
+          type: "doc",
+          label: "Strapi",
+          id: "integrations/cms/strapi",
+        },
+        {
           type: "category",
           label: "Database-level Authorization",
           items: ["integrations/database-access-control/trino-integration"],
