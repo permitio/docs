@@ -33,6 +33,7 @@ const PUBLIC_REPOS = new Set([
   "examples",
   "integrations",
   "opal",
+  "opal-fetcher-postgres",
   "opal-helm-chart",
   "pdp",
   "permit-authzen-interop",
