@@ -1,52 +1,57 @@
 ### Install and initialize the Ruby SDK
 
-Install the `permit-sdk` gem, load the SDK, and create a `Permit` client that connects to your PDP.
+Use Ruby 3.3.14 or later, Git, and Bundler. The [RubyGems release of `permit-sdk` 0.0.4](https://rubygems.org/gems/permit-sdk/versions/0.0.4) omits runtime dependencies such as `typhoeus` and can fail to load `Logger` on case-sensitive filesystems. This quickstart uses a [specific Git revision](https://github.com/permitio/permit-ruby/tree/cadcc45672ac6178f0873b44b500397de0569118) that fixes both problems.
 
-1. Install the Permit.io Ruby SDK:
+1. Create a `Gemfile` in your app directory. If your app already uses Bundler, add only the `gem` declaration.
+
+   ```ruby
+   source 'https://rubygems.org'
+
+   gem 'permit-sdk', git: 'https://github.com/permitio/permit-ruby.git',
+                     ref: 'cadcc45672ac6178f0873b44b500397de0569118'
+   ```
+
+2. Install the bundle and verify that the SDK loads. The second command prints `http://localhost:7766`, the default PDP URL.
 
    ```bash
-   gem install permit-sdk
+   bundle install
+   bundle exec ruby -rpermit -e 'puts Permit::DEFAULT_PDP_URL'
    ```
 
-2. Load the SDK in your code:
+3. Set `PERMIT_API_KEY` to your environment API key in your server's environment. Load the key when you create a `Permit` client. Run Ruby files with `bundle exec ruby` to use the pinned SDK.
 
    ```ruby
    require 'permit'
+   permit = Permit.new(ENV.fetch('PERMIT_API_KEY'))
    ```
 
-3. Create a `Permit` client with `Permit.new(token, pdp_url)`. Replace `<YOUR_API_KEY>` with your environment API key. The second argument is the PDP URL, and defaults to `http://localhost:7766`, the address of a container PDP on your machine:
-
-   ```ruby
-   require 'permit'
-   permit = Permit.new("<YOUR_API_KEY>", "http://localhost:7766") # the PDP url is optional
-   ```
-
-To send checks to the managed Cloud PDP instead of a container PDP, pass the Cloud PDP URL:
+To send checks to the managed Cloud PDP, pass the Cloud PDP URL as the second argument.
 
 ```ruby
 require 'permit'
-permit = Permit.new("<YOUR_API_KEY>", "https://cloudpdp.api.permit.io")
+permit = Permit.new(ENV.fetch('PERMIT_API_KEY'), 'https://cloudpdp.api.permit.io')
 ```
 
 The Cloud PDP supports RBAC (role-based access control) and ReBAC (relationship-based access control) policies. ABAC (attribute-based access control) checks need a container PDP. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
 
 ### Check permissions with the Ruby SDK
 
-Call `permit.check()` with three arguments. `permit.check()` returns `true` when the policy allows the action, and `false` otherwise.
+Call `permit.check(user, action, resource)` with an optional fourth argument for context. The SDK returns `true` only when the PDP returns the JSON boolean `true` in `allow`.
 
 | Argument | Description |
 |---|---|
 | `user` | The user key as a string, or a hash with `key` and optional `first_name`, `last_name`, `email`, and `attributes`. The user key is typically the user ID from your authentication provider. |
 | `action` | The action key as a string, for example `"create"`. |
-| `resource` | The resource type key as a string, for example `"document"`, or a hash with `type`, `tenant`, and `attributes`. A string resource uses the `default` tenant. |
+| `resource` | A string such as `"document:report"` for the `report` instance of type `document` in the `default` tenant. A bare string such as `"document"` sets both the type and the instance key to `"document"`. To omit the instance key or choose a tenant, pass a hash with `type`, `tenant`, and optional `key` and `attributes`. |
+| `context` | An optional hash of request data. The default is an empty hash. |
 
-The following examples check whether the user `john@permit.io` can `create` a `document`. This example passes the user and the resource as strings:
+The following examples check whether the user `john@permit.io` can `create` a `document` in the `default` tenant. For a check on a resource type without an instance key, pass the resource as a hash.
 
 ```ruby
 require 'permit'
-permit = Permit.new("<YOUR_API_KEY>", "http://localhost:7766") # the PDP url is optional
+permit = Permit.new(ENV.fetch('PERMIT_API_KEY'))
 
-permitted = permit.check("john@permit.io", "create" , "document")
+permitted = permit.check("john@permit.io", "create", { type: "document", tenant: "default" })
 if permitted
   puts "john@permit.io is permitted to create a document"
 else
@@ -58,7 +63,7 @@ This example passes the user and the resource as hashes:
 
 ```ruby
 require 'permit'
-permit = Permit.new("<YOUR_API_KEY>", "http://localhost:7766") # the PDP url is optional
+permit = Permit.new(ENV.fetch('PERMIT_API_KEY'))
 
 user_hash = {"key": "john@permit.io", "first_name": "john", "last_name": "doe", "email": "john@permit.io"}
 resource_hash = {"type": "document", "tenant": "default"}
@@ -72,8 +77,8 @@ end
 
 If `john@permit.io` exists in your environment and has a role that grants `create` on `document`, both examples print `john@permit.io is permitted to create a document`. Otherwise, the examples print `john@permit.io is not permitted to create a document`. To add users and assign roles, see [Sync users](/how-to/sync-users).
 
-:::warning A PDP error raises an exception instead of returning false
-When the PDP answers with a status code other than `200`, for example because the PDP URL is wrong or the API key belongs to another environment, `permit.check()` raises a `RuntimeError` that names the status code. Handle the exception in request code, or the request fails with a server error instead of a deny.
+:::warning Block the operation when a check fails
+When the PDP returns an HTTP status other than `200`, `permit.check()` raises a `RuntimeError` that names the status code. Network failures and invalid JSON can also raise exceptions. Keep the operation blocked if the check fails.
 :::
 
 #### Check a permission in a specific tenant
@@ -94,27 +99,27 @@ end
 
 This single-file WEBrick app listens on port `4000` and runs a permission check on each request. The app uses the default PDP URL, `http://localhost:7766`. The app loads the `json` library, because the response bodies call `to_json` on a hash.
 
-1. Install the `permit-sdk` and `webrick` gems:
+1. Add WEBrick to the bundle that contains `permit-sdk`.
 
    ```bash
-   gem install permit-sdk webrick
+   bundle add webrick
    ```
 
-2. Save the following code as `app.rb`. Replace `<YOUR_API_KEY>` with your environment API key, and `john@permit.io` with the key of a user in your environment:
+2. Save the following code as `app.rb`. Set `PERMIT_API_KEY` in your environment and replace `john@permit.io` with the key of a user in that environment.
 
    ```ruby
    require 'json'
    require 'webrick'
    require 'permit'
 
-   permit = Permit.new("<YOUR_API_KEY>")
+   permit = Permit.new(ENV.fetch('PERMIT_API_KEY'))
 
-   server = WEBrick::HTTPServer.new(Port: 4000)
+   server = WEBrick::HTTPServer.new(BindAddress: '127.0.0.1', Port: 4000)
 
    server.mount_proc '/' do |_, res|
      res['Content-Type'] = 'application/json'
 
-     permitted = permit.check("john@permit.io", "read", "document")
+     permitted = permit.check("john@permit.io", "read", { type: "document", tenant: "default" })
      if permitted
        res.status = 200
        res.body = { result: "john@permit.io is PERMITTED to read document!" }.to_json
@@ -132,10 +137,10 @@ This single-file WEBrick app listens on port `4000` and runs a permission check 
 3. Run the app:
 
    ```bash
-   ruby app.rb
+   bundle exec ruby app.rb
    ```
 
-4. Open `http://localhost:4000` in a browser.
+4. Open `http://127.0.0.1:4000` in a browser.
 
 If the user's role grants `read` on `document`, the page returns HTTP `200` with this body:
 

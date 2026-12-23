@@ -21,7 +21,7 @@ The finished flows, with the policy setup, the test JWTs and a local PDP in Dock
 - A [Permit.io account](https://app.permit.io/) and your environment API key. See [Get your API key](/overview/get-api-key).
 - Docker, to run an Edge policy decision point (PDP). The policies in this tutorial use attribute-based access control (ABAC), which the Cloud PDP doesn't evaluate. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
 - A Langflow instance. See the [Langflow installation guide](https://docs.langflow.org/get-started-installation).
-- The Permit components for Langflow, which Langflow doesn't include. They come in the [`permit-langflow` package](https://pypi.org/project/permit-langflow/), whose source is the [permit-langflow-framework repository](https://github.com/permitio/permit-langflow-framework). Install it into Langflow's environment with `pip install permit-langflow`. It needs Python 3.11.5 or later and Langflow (`lfx`) 1.12.10 or later, except 1.13.0. Langflow loads the components as custom components from the folder that `python -m permit_langflow` prints, once that folder is on `LANGFLOW_COMPONENTS_PATH`. See [Custom components](https://docs.langflow.org/components-custom-components) in the Langflow docs. For a retrieval-augmented generation (RAG) chat that filters the retrieved records per user with its own Permit Filter component, see the [Langflow RAG demo](https://github.com/permitio/examples/tree/main/ai-langflow-rag-demo) in the permitio/examples repository.
+- The Permit components for Langflow, which Langflow doesn't include. They come in the [`permit-langflow` package](https://pypi.org/project/permit-langflow/), whose source is the [permit-langflow folder](https://github.com/permitio/integrations/tree/main/permit-langflow) of the permitio/integrations repository. Install it into Langflow's environment with `pip install permit-langflow`. It needs Python 3.11.5 or later and Langflow (`lfx`) 1.13.4 or later. Langflow loads the components as custom components from the folder that `python -m permit_langflow` prints, once that folder is on `LANGFLOW_COMPONENTS_PATH`. See [Custom components](https://docs.langflow.org/components-custom-components) in the Langflow docs. For a retrieval-augmented generation (RAG) chat that filters the retrieved records per user with its own Permit Filter component, see the [Langflow RAG demo](https://github.com/permitio/examples/tree/main/ai-langflow-rag-demo) in the permitio/examples repository.
 - Python 3.13, to generate the RS256-signed JSON Web Tokens (JWTs) and the JSON Web Key Set (JWKS) endpoint that the JWT Validator component needs. See [Create the test JWTs and the JWKS endpoint](#create-the-test-jwts-and-the-jwks-endpoint).
 
 ### Tools and services \{#tools--services}
@@ -34,19 +34,21 @@ The finished flows, with the policy setup, the test JWTs and a local PDP in Dock
 
 ### Required environment variables
 
-Collect these values. You enter them in the component settings in Langflow:
+Collect these values. You enter them in the component settings in Langflow, or set them as environment variables before you start Langflow:
 
 ```bash
 PERMIT_API_KEY=your_api_key
 PERMIT_PDP_URL=http://localhost:7766
-JWKS_URL=http://localhost:8080/jwks.json
+PERMIT_JWKS_URL=http://localhost:8080/jwks.json
 ```
 
 | Variable | Used in |
 | --- | --- |
 | `PERMIT_API_KEY` | **API Key** field of Permissions Check and Data Protection |
 | `PERMIT_PDP_URL` | **PDP URL** field of Permissions Check and Data Protection. Point it at your Edge PDP. The Cloud PDP returns a denial for every ABAC check in this tutorial. |
-| `JWKS_URL` | **JWKS URL** field of JWT Validator |
+| `PERMIT_JWKS_URL` | **JWKS URL** field of JWT Validator |
+
+When you add a component, **PDP URL** and **JWKS URL** start with the values of `PERMIT_PDP_URL` and `PERMIT_JWKS_URL`, or with the local addresses above if the variables aren't set. The **API Key** fields use the Langflow global variable `PERMIT_API_KEY`. To fill that global variable from the environment, also set `LANGFLOW_VARIABLES_TO_GET_FROM_ENVIRONMENT=PERMIT_API_KEY`.
 
 ## Plan the access model \{#planning-our-policies}
 
@@ -278,7 +280,7 @@ The Permissions Check and Data Protection components send checks to the PDP. Run
 1. Pull the PDP image:
 
    ```bash
-   docker pull permitio/pdp-v2:0.9.16
+   docker pull permitio/pdp-v2:0.9.17
    ```
 
 2. Start the PDP container on `127.0.0.1` only. Replace `<YOUR_API_KEY>` with your environment API key.
@@ -287,7 +289,7 @@ The Permissions Check and Data Protection components send checks to the PDP. Run
    docker run -it -p 127.0.0.1:7766:7000 \
      --env PDP_DEBUG=True \
      --env PDP_API_KEY=<YOUR_API_KEY> \
-     permitio/pdp-v2:0.9.16
+     permitio/pdp-v2:0.9.17
    ```
 
 3. Verify that the PDP is up:
@@ -304,17 +306,39 @@ For more deployment options, see the [PDP overview](/concepts/pdp/overview).
 
 Each flow starts with the same two identity components: a **Text Input** for the JWT and a **JWT Validator** that turns the JWT into a user key. The **User ID** output of JWT Validator connects to the **User ID** input of Permissions Check.
 
-Permissions Check has two outputs, **Allowed** and **Denied**. When the PDP allows the check, **Allowed** carries the text `Permission granted for <user> to <action> on <resource>` and **Denied** is empty. When the PDP denies the check, **Denied** carries `Permission denied for <user> to <action> on <resource>` and **Allowed** is empty. A PDP that can't be reached raises an error instead of answering as a denial.
+Permissions Check has two outputs. Only the output that matches the PDP's answer continues the flow:
 
-The **If-Else** component routes on that text: its **Text Input** takes the **Allowed** output. The allowed path connects to **Case True**, and the **Denied** output of Permissions Check connects to **Case False**. Its **True** and **False** outputs drive the allowed and denied Chat Outputs. If-Else has no **Message** input. **Case True** and **Case False** are advanced fields: show them with the node's **Controls** before you connect them, because the canvas drops an edge into a hidden input. Without **Case True**, If-Else passes on the `Permission granted ...` sentence instead of the message.
+- **Allowed** carries the text `Permission granted for <user> to <action> on <resource>`.
+- **Denied** carries the text `Permission denied for <user> to <action> on <resource>`.
+
+Langflow doesn't run the components that only the other output leads to. A component connected to both outputs runs for every user. If the PDP can't be reached, Permissions Check raises an error and the flow stops.
+
+You can connect the outputs in two ways. Connect **Denied** in both, because a denied user gets no answer from a flow that connects only **Allowed**:
+
+| Wiring | **Allowed** | **Denied** | Use it to |
+| --- | --- | --- | --- |
+| Direct | The step that only an allowed user may start, such as an agent or an **API Request** | The Chat Output that shows the denial | Start a protected step |
+| Through If-Else | **Text Input** of If-Else | **Case False** of If-Else | Choose between two answers, as the flows in this tutorial do |
+
+In the If-Else wiring, connect the allowed answer to **Case True**. The **True** and **False** outputs of If-Else drive the allowed and denied Chat Outputs. If-Else has no **Message** input. **Case True** and **Case False** are advanced fields: show them with the node's **Controls** before you connect them, because the canvas drops an edge into a hidden input. Without **Case True**, If-Else passes on the `Permission granted ...` sentence instead of the message.
+
+:::warning What feeds Case True runs for every user
+If-Else only picks the answer. A component that feeds **Case True** without coming from **Allowed** also runs for a denied user. Connect a step that only an allowed user may start to **Allowed**, or to the **True** output of If-Else.
+:::
+
+:::warning Don't freeze Permissions Check
+Don't use Langflow's **Freeze** on Permissions Check, or on a component before it. Langflow answers a frozen component from its cache: the PDP isn't asked, the next user gets the last user's result, and no branch stops.
+:::
+
+In `permit-langflow` 0.2.1 and earlier, neither output stops a branch: a component connected directly to **Allowed** also runs for a denied user, with empty text. Put protected steps behind the **True** output of If-Else there, or [update](#update-saved-flows).
 
 :::warning
-Permissions Check emits text, not a boolean. An If-Else set to **Operator** `equals` and **Match Text** `True` never matches either output, so every request takes the False branch and the allowed path never runs. Set **Operator** to `contains` and **Match Text** to `Permission granted`.
+Permissions Check emits text, not a boolean. An If-Else set to **Operator** `equals` and **Match Text** `True` never matches either output, so every request takes the **False** branch and the **True** branch never runs. Set **Operator** to `contains` and **Match Text** to `Permission granted`.
 :::
 
 ## Flight Search flow \{#flight-search-flow}
 
-The Flight Search flow applies prompt filtering. The flow checks `search` on `flight` before the user's query reaches the allowed path.
+The Flight Search flow applies prompt filtering. The flow checks `search` on `flight` before the user's query reaches the allowed Chat Output.
 
 ### Flight Search components \{#overview-of-flow-components}
 
@@ -326,11 +350,11 @@ Add these components to the canvas:
 | Chat Input | Receives the flight search query |
 | JWT Validator | Verifies the JWT and outputs the user key |
 | Permissions Check | Checks `search` on `flight` for the user |
-| Prompt Template | The allowed path: builds the answer from the query |
+| Prompt Template | Builds the allowed answer from the query |
 | If-Else | Routes the answer on the Permissions Check result |
 | Two Chat Outputs | Show the allowed response or the denial |
 
-The Prompt Template stands in for the search itself, so the flow runs with no model and no other account. To build a full assistant, put your own components on the allowed path instead, for example an agent and a vector store, and connect them the same way.
+The Prompt Template stands in for the search itself, so the flow runs with no model and no other account. To build a full assistant, connect your own components, for example an agent and a vector store, to the **True** output of If-Else, before the allowed Chat Output. Don't put them in the place of the Prompt Template: what feeds **Case True** runs for denied users too.
 
 ### Flight Search component configuration \{#component-configuration}
 
@@ -375,11 +399,11 @@ With these connections, the query reaches the allowed Chat Output only when the 
 | User | Query | Result |
 | --- | --- | --- |
 | A user in a user set that grants `flight:search`, such as `user-001` | "Flights from NYC to LA" | `Searching flights for: Flights from NYC to LA` |
-| Any other user | Any query | The denied Chat Output, before the allowed path runs |
+| Any other user | Any query | The denied Chat Output |
 
 ## Flight Information flow \{#flight-information-flow}
 
-The Flight Information flow answers questions about travel policies, baggage allowances, and services. It applies secure external access: the flow checks `info` on `flight` before the allowed path, where a full assistant would fetch data from external policy pages.
+The Flight Information flow answers questions about travel policies, baggage allowances, and services. It applies secure external access: the flow checks `info` on `flight` before the **True** output of If-Else, where a full assistant would fetch data from external policy pages.
 
 ### Flight Information components \{#overview-of-flow-components-1}
 
@@ -389,7 +413,7 @@ The Flight Information flow answers questions about travel policies, baggage all
 | Chat Input | Receives the policy question |
 | JWT Validator | Verifies the JWT and outputs the user key |
 | Permissions Check | Checks `info` on `flight` for the user |
-| Prompt Template | The allowed path: builds the answer from the question |
+| Prompt Template | Builds the allowed answer from the question |
 | If-Else | Routes the answer on the Permissions Check result |
 | Two Chat Outputs | Show the allowed response or the denial |
 
@@ -419,7 +443,7 @@ The Flight Information flow answers questions about travel policies, baggage all
 
 Connect the components as in [Connect the Flight Search flow](#flow-logic). Only the action on Permissions Check and the Prompt Template's text differ.
 
-![Langflow canvas with the Flight Information flow: JWT Validator, Permissions Check set to the info action on flight with PDP URL http://localhost:7766, a Prompt Template on the allowed path, and an If-Else that routes the Allowed and Denied outputs to two Chat Outputs](/img/ai-security/integrations/langflow/12.png)
+![Langflow canvas with the Flight Information flow: JWT Validator, Permissions Check set to the info action on flight with PDP URL http://localhost:7766, a Prompt Template that builds the allowed answer, and an If-Else that routes the Allowed and Denied outputs to two Chat Outputs](/img/ai-security/integrations/langflow/12.png)
 
 ### Flight Information results \{#example-behavior-1}
 
@@ -444,7 +468,7 @@ The Flight Booking flow completes a booking, which changes data in an external s
 | JWT Validator | Verifies the JWT and outputs the user key |
 | Permissions Check | Checks `create` on `booking` for the user |
 | Data Protection | Outputs the `booking` IDs, from its **Filter IDs** input, that the user can `create` |
-| Prompt Template | The allowed path: builds the answer from the request and the allowed IDs |
+| Prompt Template | Builds the allowed answer from the request and the allowed IDs |
 | If-Else | Routes the answer on the Permissions Check result |
 | Two Chat Outputs | Show the booking result or the denial |
 
@@ -489,7 +513,13 @@ With **Filter IDs**, Data Protection checks those keys in one `permit.bulk_check
 4. Connect the **Allowed** output of **Permissions Check** to the **Text Input** input of **If-Else**. Show **Case True** and **Case False** with its **Controls**, connect the **Prompt** output of **Prompt Template** to **Case True**, and the **Denied** output of **Permissions Check** to **Case False**.
 5. Connect the **True** output of **If-Else** to the allowed **Chat Output**, and the **False** output to the denied **Chat Output**.
 
-Data Protection checks the IDs from **Filter IDs** with the PDP and emits, as a comma-separated Message, the `booking` IDs that the user can `create`. In a full assistant, put an **API Request** to your booking API on the allowed path, and filter its response with those IDs (for example with a **Filter Data** component), so the response holds only the bookings the user is allowed to create. A user the PDP denies never reaches the allowed path, because If-Else takes the **False** branch.
+Data Protection checks the IDs from **Filter IDs** with the PDP and emits, as a comma-separated Message, the `booking` IDs that the user can `create`. If the user can create none of them, it emits the text `no allowed IDs` instead of an empty text, which a filter can take for "no filter".
+
+:::warning Choose a filter operator that fails closed
+On the text `no allowed IDs`, a filter that uses `equals`, `contains`, `starts with`, or `ends with` lets no record through, because no Permit key has a space. A filter that uses `not equals` or `not contains` lets every record through, so don't enforce the permission with those.
+:::
+
+In a full assistant, put an **API Request** to your booking API behind the **True** output of If-Else, and filter its response with those IDs (for example with a **Filter Data** component), so the response holds only the bookings the user is allowed to create. A user the PDP denies never reaches the **True** output, because If-Else takes the **False** branch.
 
 ### Flight Booking results \{#example-scenario}
 
@@ -508,7 +538,7 @@ Request: "Book a ticket for me from LAX to BOS"
    docker run -it -p 127.0.0.1:7766:7000 \
      --env PDP_DEBUG=True \
      --env PDP_API_KEY=<YOUR_API_KEY> \
-     permitio/pdp-v2:0.9.16
+     permitio/pdp-v2:0.9.17
    ```
 
 2. Start the JWKS server, serving only the folder that holds `jwks.json`:
@@ -520,6 +550,7 @@ Request: "Book a ticket for me from LAX to BOS"
 3. Install Langflow and the `permit-langflow` package, and start Langflow with the Permit components' folder on `LANGFLOW_COMPONENTS_PATH`. Langflow lists **JWT Validator**, **Permissions Check**, and **Data Protection** under **permit**. For other installation options, see the [Langflow installation guide](https://docs.langflow.org/get-started-installation):
 
    ```bash
+   uv venv --python 3.13
    uv pip install langflow permit-langflow
    LANGFLOW_COMPONENTS_PATH="$(uv run python -m permit_langflow)" uv run langflow run
    ```
@@ -548,7 +579,7 @@ These results assume the policy from [Grant permissions in the Policy Editor](#g
 | Flight Information | Allowed. `regional restrictions` grants `flight:info`. | Denied. |
 | Flight Booking | Allowed. `regional restrictions` grants `booking:create`. | Denied. |
 
-A denied flow shows the text `Permission denied for user-002 to <action> on <resource>` in its denial Chat Output, and the allowed path stays unexecuted on the canvas.
+A denied flow shows the text `Permission denied for user-002 to <action> on <resource>` in its denial Chat Output, and the allowed Chat Output doesn't run.
 
 In the Playground, `user-001` gets the bookings Data Protection kept:
 
@@ -562,10 +593,25 @@ The same request with the `user-002` token is denied:
 
 Open [audit logs](/how-to/use-audit-logs/types-and-filtering) in the Permit dashboard to see each check and why the PDP allowed or denied it. Each entry names the user, the action, the resource, and the decision. When you change a condition in the Policy Editor, the PDP receives the updated policy and the next check uses it.
 
+## Update saved flows after an upgrade \{#update-saved-flows}
+
+A saved flow keeps the code of its components, so a new version of `permit-langflow` doesn't change the flows you already have. A flow from 0.2.1 or earlier that you don't update still runs the steps connected directly to **Allowed** for a denied user, with empty text. After you upgrade the package:
+
+1. Restart Langflow, and open each flow.
+2. Click **Update** on each Permit component, or **Update All**. The components keep their values and connections.
+3. If you deploy a flow as a file, export the updated flow again.
+
+When you update a flow from 0.2.1 or earlier, check these points:
+
+- A component that only **Allowed** leads to no longer runs for a denied user, and one that only **Denied** leads to no longer runs for an allowed user.
+- An If-Else that takes only **Allowed** gives a denied user no answer. Connect **Denied** to its **Case False**.
+- Data Protection emits `no allowed IDs` instead of empty text. Change any step that looks for empty text.
+- JWT Validator rejects a token whose `sub` claim is empty.
+
 ## Next steps \{#further-reading--resources}
 
 - Read how the four perimeters fit together in the [Four-Perimeter Framework](/ai-security/framework).
 - Learn how user sets and conditions work in [Build ABAC policies](/how-to/build-policies/abac/building-abac-policy).
-- Review the component inputs and outputs in the [permit-langflow-framework README](https://github.com/permitio/permit-langflow-framework).
+- Review the component inputs and outputs in the [permit-langflow README](https://github.com/permitio/integrations/tree/main/permit-langflow).
 - Read the [flight booking agent walkthrough on the Permit blog](https://www.permit.io/blog/building-a-secure-flight-booking-ai-agent-with-langflow).
 - Ask questions in the [Permit Slack community](https://io.permit.io/slack).

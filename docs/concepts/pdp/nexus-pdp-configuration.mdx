@@ -158,6 +158,20 @@ Nexus PDP also uses ports `7002`, `7003`, `8181`, `4222`, and `8222` internally,
 
 Set the Kubernetes `terminationGracePeriodSeconds` to at least `EDGE_DRAIN_TIMEOUT_SECS` plus `EDGE_CHILD_TERMINATION_TIMEOUT_SECS`, which is 40 seconds at the defaults. See [Nexus PDP deployment requirements](/concepts/pdp/nexus-pdp-deployment#deployment-requirements).
 
+### Request time limits on the authorization port \{#request-time-limits}
+
+In Nexus PDP 0.8.1 and later, port `7000` limits how long a request may take to arrive and to be answered:
+
+| Limit | Value | What the client sees |
+| --- | --- | --- |
+| Receiving the request line and headers of an HTTP/1.1 request | 10 seconds. No variable changes it. | Nexus PDP closes the connection without a response. |
+| Answering an authorization API request | 26.8 seconds at the defaults | `408 Request Timeout`, with no body |
+
+- The 10 seconds start when the client connects, for the first request on a connection, and at the first byte of the request, for each later one. A connection that a client opens in advance and sends nothing on for 10 seconds is closed. A keep-alive connection that is idle between requests is not subject to this limit.
+- The second limit starts once Nexus PDP has the headers, so it includes the time the client takes to send the request body. It is 10 seconds longer than the longest policy evaluation deadline: `OPA_TIMEOUT_MS`, or three times `PDP_ABAC_LIST_TIMEOUT_MS` (`4000` by default) plus 4.8 seconds, whichever is longer. Raising either variable can raise the limit.
+- A policy evaluation that runs past its own deadline fails before this limit, so a `408` usually means that the request body didn't arrive in time.
+- Requests that Nexus PDP [forwards to the Permit API](#requests-forwarded-to-the-permit-api) have their own time limits instead of the second one.
+
 ### Child process logging
 
 | Variable | Default | Description |
@@ -181,7 +195,24 @@ These variables set how long Nexus PDP stays ready while it is behind the contro
 
 ## Storage engine
 
-The Nexus PDP embedded database is SurrealDB on RocksDB. The database that serves checks sizes its memory from the container's memory limit, or from the host's memory when the container has none, not from environment variables:
+How the embedded database uses memory depends on the build. Whichever build you run, set a memory limit, for example `resources.limits.memory` on Kubernetes: 4 GiB to start, and more for a large data set.
+
+### Builds after 0.8.8 \{#storage-engine-surrealdb-4}
+
+The embedded database is SurrealDB 4 on SurrealKV. Two variables set its memory, whatever the container's memory limit is:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `EDGE_DB_BLOCK_CACHE_BYTES` | `268435456` (256 MiB) | Size of the block cache (the read cache), in bytes. At least `16777216` (16 MiB): a lower value fails startup. |
+| `EDGE_DB_MEMTABLE_BYTES` | `67108864` (64 MiB) | Size of the memtable, which holds recent writes in memory, in bytes. At least `4194304` (4 MiB): a lower value fails startup. |
+
+These builds don't enforce a minimum memory limit, but don't set one below 2 GiB. The database's cache is only part of the memory Nexus PDP uses: one change with a large, deeply nested set of attributes can take about 0.8 GiB while Nexus PDP applies it, and a [rebuild](/concepts/pdp/nexus-pdp-how-it-works#self-healing) holds two databases, each with its own cache, at once. If you raise `EDGE_DB_BLOCK_CACHE_BYTES`, raise the memory limit by at least twice as much.
+
+These builds don't read the `SURREAL_ROCKSDB_*` variables.
+
+### Nexus PDP 0.8.8 and earlier \{#storage-engine-surrealdb-3}
+
+The embedded database is SurrealDB 3 on RocksDB. The database that serves checks sizes its memory from the container's memory limit, or from the host's memory when the container has none, not from environment variables:
 
 | Setting | Size |
 | --- | --- |
@@ -189,11 +220,9 @@ The Nexus PDP embedded database is SurrealDB on RocksDB. The database that serve
 | Size of each write buffer | 32 MiB below a 1 GiB limit, 64 MiB below 16 GiB, and 128 MiB from 16 GiB |
 | Write buffers in memory at once | 2 below a 4 GiB limit, 4 below 16 GiB, 8 below 64 GiB, and 32 from 64 GiB |
 
-Set a memory limit, for example `resources.limits.memory` on Kubernetes. In Nexus PDP 0.8.0 and later, Nexus PDP refuses to start below 2304 MiB and exits with code `78`, because below that the block cache is smaller than two write buffers and writes can stall. See [Nexus PDP resource footprint](/concepts/pdp/nexus-pdp-how-it-works#resource-footprint).
+Never set the memory limit below 2.5 GiB. Builds 0.8.0 to 0.8.8 refuse to start below 2304 MiB and exit with code `78`, because below that the block cache is smaller than two write buffers and writes can stall. See [Nexus PDP resource footprint](/concepts/pdp/nexus-pdp-how-it-works#resource-footprint).
 
-The `SURREAL_ROCKSDB_*` variables, such as `SURREAL_ROCKSDB_BLOCK_CACHE_SIZE`, `SURREAL_ROCKSDB_WRITE_BUFFER_SIZE`, `SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER`, and `SURREAL_ROCKSDB_BACKGROUND_THREADS`, don't change the memory of the database that serves checks. Only the step of a cold start that loads the snapshot reads them. In 0.8.0 and later, Nexus PDP logs a WARN at startup that lists any that are set. You can't lower the memory Nexus PDP needs with them.
-
-Give the Nexus PDP container a memory limit of 4 GiB to start, and more for a large data set. Never set it below 2.5 GiB.
+The `SURREAL_ROCKSDB_*` variables, such as `SURREAL_ROCKSDB_BLOCK_CACHE_SIZE`, `SURREAL_ROCKSDB_WRITE_BUFFER_SIZE`, `SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER`, and `SURREAL_ROCKSDB_BACKGROUND_THREADS`, don't change the memory of the database that serves checks. Only the step of a cold start that loads the snapshot reads them. Builds 0.8.0 to 0.8.8 log a WARN at startup that lists any that are set. You can't lower the memory Nexus PDP needs with them.
 
 ## Next steps \{#related-documentation}
 
