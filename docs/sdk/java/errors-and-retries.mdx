@@ -1,0 +1,129 @@
+---
+sidebar_position: 1.3
+title: Handle errors and retries in the Java SDK
+sidebar_label: Errors and retries
+description: "Tell a failed check from a denial in the Java SDK, deny access when a check throws, read PermitException and its subclasses, and control retries."
+---
+
+Every call of the Permit.io Java SDK that fails throws an exception. This page is for Java developers who decide what their application does when a permission check or a write fails. It describes version 3 of the SDK, `io.permit:permit-java`.
+
+The examples assume an initialized `Permit` client named `permit`, as set up in [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+
+## Deny access when a check fails \{#deny-on-failure}
+
+`permit.check()` has three outcomes:
+
+| Outcome | Meaning | What to do |
+|---|---|---|
+| `true` | The PDP allows the action. | Continue. |
+| `false` | The PDP denies the action. | Deny the action, for example with HTTP status 403. |
+| An exception | There is no decision, because the check failed. | Don't allow the action. Log the exception, and answer with a server error, for example HTTP status 500. |
+
+The exceptions are unchecked, so the compiler doesn't remind you of them. If you catch the exception, return `false` or stop the request. This method treats a failed check as a denial:
+
+```java
+import io.permit.client.PermitException;
+import io.permit.client.Resource;
+import io.permit.client.User;
+
+boolean mayRead(User user, Resource document) {
+    try {
+        return permit.check(user, "read", document);
+    } catch (PermitException e) {
+        logger.log(System.Logger.Level.ERROR, "Access denied, because the check failed", e);
+        return false;
+    }
+}
+```
+
+`permit.bulkCheck()`, `permit.filterObjects()`, and the other permission queries follow the same rule: a failed request throws, and never returns an empty result.
+
+## Exceptions \{#exceptions}
+
+All exceptions of the SDK are in the `io.permit.client` package and extend `PermitException`:
+
+| Exception | HTTP status | What failed |
+|---|---|---|
+| `PermitException` | Any | Any failed call. `operation()` names the call. |
+| `PermitApiException` | Any error status | The Permit API or the PDP answered with an error. The exceptions in the next seven rows extend it. |
+| `UnauthorizedException` | 401 | The Permit API or the PDP doesn't accept the API key. |
+| `ForbiddenException` | 403 | The API key isn't allowed to do what the request asks, or the PDP runs with another API key than the client. |
+| `NotFoundException` | 404 | The object doesn't exist, or the call needs a container PDP and the client uses the Cloud PDP. |
+| `ConflictException` | 409 | The object exists already, or the request conflicts with another object. |
+| `ValidationException` | 422 | A field of the request isn't valid. `errors()` lists the fields. |
+| `RateLimitedException` | 429 | Too many requests, after the retries. `retryAfter()` returns how long to wait, or null when the reply doesn't say. |
+| `ServerException` | 500 to 599 | The Permit API or the PDP failed. |
+| `PermitConnectionException` | No reply | The server can't be reached, or the connection was lost. The server may still have carried out the request. |
+| `PermitTimeoutException` | No reply in time | The call took longer than its timeout. It extends `PermitConnectionException`. |
+| `UnexpectedResponseException` | 200 to 299 | The SDK can't read the reply, for example because it holds no decision. |
+
+A mistake in the call itself throws an `IllegalArgumentException`, an `IllegalStateException`, or a `NullPointerException`, for example for a blank key. These don't extend `PermitException`, so a `catch (PermitException e)` doesn't handle them. They reach the caller of your method, and give no decision. Check the values that come from a request, such as a key, before you use them.
+
+### Read an error of the Permit API \{#permit-api-exception}
+
+A `PermitApiException` has the HTTP status in `status()`, the error code of the Permit API in `code()`, the description in `detail()`, and the ID of the request in `requestId()`. Quote the request ID to Permit support. Don't compare the text of the message in your code, because it can change.
+
+This method treats a missing user as a normal result, and logs the request ID of every other error of the API:
+
+```java
+import io.permit.client.NotFoundException;
+import io.permit.client.PermitApiException;
+import io.permit.client.model.UserRead;
+import java.util.Optional;
+
+Optional<UserRead> findUser(String key) {
+    try {
+        return Optional.of(permit.users().get(key));
+    } catch (NotFoundException e) {
+        return Optional.empty();
+    } catch (PermitApiException e) {
+        logger.log(System.Logger.Level.ERROR,
+            "Permit answered with status " + e.status() + ", request " + e.requestId());
+        throw e;
+    }
+}
+```
+
+## Retries \{#retries}
+
+The client sends a failed request again, up to 3 times by default. What the client retries depends on whether a second request is safe:
+
+| Failure | Which calls are retried |
+|---|---|
+| Status 429 (too many requests) | Every call, except rotating the secret of an API key |
+| Status 500, 502, 503, or 504, or no complete reply, such as a lost connection | Permission checks and other reads, deletes, replacing an object or a list, `permit.users().sync()`, assigning and unassigning a role, adding a user or a role to a group, creating a relationship tuple, and refreshing the data of the PDPs |
+| Status 409 (conflict) | `permit.users().sync()`, and the calls of the previous row after a failure of the same call |
+| Any other status, such as 400, 401, 403, or 404 | None |
+
+After a server error or a lost connection, the client doesn't send any other create, an update, or an approval again, because the server may have carried it out. Read the object to find out.
+
+With a `Retry-After` header in the reply, the client waits as long as the header says. If the header asks for more than a minute, the client doesn't retry. Without the header, the client waits a random time, up to 200 milliseconds before the first retry. The limit doubles with each retry, up to 5 seconds.
+
+The waits count toward the [timeout](/sdk/java/configuration#timeouts) of the call. If the next wait doesn't fit into the time that is left, the call throws the exception of the last attempt. A call that ran out of time isn't sent again.
+
+### Change the retries \{#retry-policy}
+
+`RetryPolicy.of()` takes the number of retries and the longest wait without a `Retry-After` header. `RetryPolicy.none()` sends each request once:
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.RetryPolicy;
+import java.time.Duration;
+
+Permit permit = Permit.builder()
+    .retry(RetryPolicy.of(1, Duration.ofSeconds(1)))
+    .build();
+```
+
+## Delete an object that doesn't exist \{#delete-missing}
+
+A method that deletes an object by its key, such as `permit.users().delete()`, throws a `NotFoundException` when the object doesn't exist. If the first request gets a server error or no reply, and the retry finds no object, the delete succeeds, because the first request can have deleted it. The client can't tell this from a wrong key or a wrong environment.
+
+`permit.users().unassignRole()` throws a `NotFoundException` when the user doesn't have the role, also when the first request of the same call removed it.
+
+## Next steps
+
+- [Configure the Java SDK](/sdk/java/configuration): timeouts, proxies, certificates, and logging.
+- [Check permissions with permit.check()](/how-to/enforce-permissions/check).
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+- [Java SDK API reference](https://permitio.github.io/permit-java/): the exceptions of each method.

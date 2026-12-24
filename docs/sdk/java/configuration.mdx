@@ -1,0 +1,170 @@
+---
+sidebar_position: 1.2
+title: Configure the Java SDK
+sidebar_label: Configuration
+description: "Reference for the Java SDK client: builder methods, environment variables, PDP and API URLs, API key scope, timeouts, proxies, certificates, and logging."
+---
+
+`Permit.builder()` creates a Permit.io client from settings and environment variables. This reference is for Java developers who set up the client for development and production. It describes version 3 of the SDK, `io.permit:permit-java`. To install the SDK and make a first check, see [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+
+## Client settings \{#options}
+
+Set these on `Permit.builder()`. A setting that you leave out comes from its environment variable, when the variable is set and not empty, and otherwise from its default. `Permit.fromEnv()` is the same as `Permit.builder().build()`.
+
+| Builder method | Environment variable | Default | Description |
+|---|---|---|---|
+| `apiKey(key)` | `PERMIT_API_KEY` | None | The Permit API key. `build()` throws an `IllegalArgumentException` without an API key. |
+| `pdpUrl(url)` | `PERMIT_PDP_URL` | `http://localhost:7766` | The URL of the policy decision point (PDP) that evaluates checks. See [Container PDP and Cloud PDP](#pdp). |
+| `apiUrl(url)` | `PERMIT_API_URL` | `https://api.permit.io` | The URL of the Permit API. |
+| `scope(project, environment)` | None | The scope of the API key | The project and the environment that the calls to the Permit API act on. See [API key levels and scope](#scope). |
+| `defaultTenant(tenant)` | None | The tenant `default` | The tenant of a check whose resource names no tenant. See [Default tenant](#default-tenant). |
+| `noDefaultTenant()` | None | Not set | Makes a check without a tenant throw an `IllegalArgumentException`. |
+| `context(map)` | None | Empty | A context that the client sends with every permission query. The client merges it with the context of the call. |
+| `timeout(duration)` | None | 30 seconds | The longest that a call may take, including its retries. See [Timeouts](#timeouts). |
+| `apiTimeout(duration)` | None | The value of `timeout` | The timeout of the calls to the Permit API, and of the calls that `factsViaPdp(true)` sends to the PDP. |
+| `pdpTimeout(duration)` | None | The value of `timeout` | The timeout of the permission queries, such as checks. |
+| `retry(policy)` | None | Up to 3 retries | How often a failed request is sent again. See [Retries](/sdk/java/errors-and-retries#retries). |
+| `factsViaPdp(true)` | None | `false` | Sends the calls for users, tenants, role assignments, resource instances, and relationship tuples through a container PDP. See [Facts through the PDP](#facts-via-pdp). |
+| `waitForSync(duration, policy)` | None | The settings of the PDP, by default 10 seconds | How long the container PDP waits for a write to reach it. Needs `factsViaPdp(true)`. |
+| `httpClient(httpClient)` | None | A `java.net.http.HttpClient` that the client creates | Your own HTTP client. See [Proxies and certificates](#proxies). |
+| `sslContext(sslContext)` | None | The TLS settings of the JVM | The TLS settings, for example to trust a private certificate authority. See [Proxies and certificates](#proxies). |
+| `logger(logger)` | None | The `System.Logger` named `io.permit.client` | Where the client logs. See [Logging](#logging). |
+
+## Create a client \{#create-a-client}
+
+This client reads the API key from the `PERMIT_API_KEY` environment variable and sets two values in code:
+
+```java
+import io.permit.client.Permit;
+import java.time.Duration;
+
+Permit permit = Permit.builder()
+    .pdpUrl("http://localhost:7766")
+    .timeout(Duration.ofSeconds(10))
+    .build();
+```
+
+Create one client when your application starts, and share it between threads. Call `permit.close()` when the application stops. `Permit` implements `AutoCloseable`, so a short program can create it in a `try` statement. A client can't change after `build()`. `permit.withTimeout()` and `permit.withScope()` return another client on the same connections, which you don't need to close.
+
+`build()` sends no request. It throws an `IllegalArgumentException` for an API key with a space or a line break, for a URL with a user name, query, or fragment, and for a URL whose host name has an underscore. In Docker Compose, the host name is the name of the service, so give the service a name such as `permit-pdp`.
+
+## Container PDP and Cloud PDP \{#pdp}
+
+Set the PDP URL to the PDP that evaluates your checks:
+
+| PDP | PDP URL | Use it for |
+|---|---|---|
+| Container PDP, which you run | `http://localhost:7766`, or the URL of your container | Every policy model, including attribute-based access control (ABAC), and every call of the SDK |
+| Cloud PDP, which Permit runs | `https://cloudpdp.api.permit.io` | Role-based access control (RBAC) and relationship-based access control (ReBAC) policies |
+
+To start a container, see [Run the PDP](/overview/run-pdp). For the policy models and the limits of the Cloud PDP, see [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+A container PDP accepts only the API key that it runs with. A check with another API key throws a `ForbiddenException`. Use HTTPS for a PDP on another machine, because each request holds the API key.
+
+Only a container PDP serves `permit.checkInAllTenants()`, `permit.checkUrl()`, `permit.getLocalRoleAssignments()`, `permit.getAllLocalRoleAssignments()`, and the calls that `factsViaPdp(true)` sends to the PDP. With the Cloud PDP, these calls throw a `NotFoundException` whose message says that the call needs a container PDP.
+
+:::warning The Cloud PDP ignores ABAC rules
+On the Cloud PDP, a check that only an ABAC rule allows returns `false` without an exception. Use a container PDP to evaluate ABAC rules.
+:::
+
+## Default tenant \{#default-tenant}
+
+A check of a `Resource` without `inTenant()` uses the client's default tenant. The default tenant is `default`, the key of the tenant that every environment starts with.
+
+In an application with several tenants, build the client with `noDefaultTenant()`. A check, a bulk check, a filter, or a query for authorized users whose resource names no tenant then throws an `IllegalArgumentException` and sends no request, so you find a tenant that you forgot.
+
+## API key levels and scope \{#scope}
+
+A Permit API key belongs to an environment, to a project, or to the organization. An application that checks permissions and syncs users uses an environment API key, and needs no scope setting.
+
+With a project or an organization API key, name the project and the environment with `scope()`. Without them, a call that acts on an environment throws an `IllegalStateException`:
+
+```java
+import io.permit.client.Permit;
+
+Permit permit = Permit.builder()
+    .scope("my-project", "staging")
+    .build();
+```
+
+`permit.withScope(project, environment)` returns a client for another scope with the same API key and connections. `permit.getScope()` returns the project and the environment of the client. Without `scope()`, it asks the Permit API, so call it at startup to find a wrong API key.
+
+:::warning The scope doesn't change which environment the PDP uses
+The scope applies to calls to the Permit API only. A check acts on the environment of the PDP's API key. To check permissions in another environment, create a client with the URL of a PDP that serves it.
+
+With `factsViaPdp(true)`, the calls for facts act on the environment of the PDP too. On a client from `withScope()`, they throw an `IllegalStateException`. For the facts of another environment, use a client without `factsViaPdp(true)`.
+:::
+
+## Timeouts \{#timeouts}
+
+A call takes at most its timeout, from its start to its result, across every request, every retry, and every wait between them. The default is 30 seconds.
+
+If a PDP accepts a request and doesn't answer, a check waits for the whole timeout. This client allows one second for permission queries and 10 seconds for calls to the Permit API:
+
+```java
+import io.permit.client.Permit;
+import java.time.Duration;
+
+Permit permit = Permit.builder()
+    .apiTimeout(Duration.ofSeconds(10))
+    .pdpTimeout(Duration.ofSeconds(1))
+    .build();
+```
+
+A call that runs out of time throws a `PermitTimeoutException`.
+
+## Facts through the PDP \{#facts-via-pdp}
+
+By default, the client writes users, tenants, role assignments, resource instances, and relationship tuples through the Permit API, and the PDP gets each change from Permit after the write returns. A check right after the write can miss the change.
+
+`factsViaPdp(true)` sends these calls through a container PDP, which forwards each call to Permit and can wait until a write reaches it before it answers:
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.SyncPolicy;
+import java.time.Duration;
+
+Permit permit = Permit.builder()
+    .pdpUrl("http://localhost:7766")
+    .factsViaPdp(true)
+    .waitForSync(Duration.ofSeconds(5), SyncPolicy.FAIL)
+    .build();
+```
+
+With `SyncPolicy.FAIL`, a write that doesn't reach the PDP in time throws a `PermitApiException` with status 424, although Permit made the change. With `SyncPolicy.IGNORE`, the call returns as usual.
+
+- **Timeout.** These calls use the `apiTimeout()`. For a write that can wait, the client adds the time of `waitForSync()` to it.
+- **Assigned roles.** `permit.users().getAssignedRoles()` always asks the Permit API.
+- **Other PDPs.** Leave `factsViaPdp()` off if the environment has PDPs with another PDP configuration: of the writes that can wait, Permit sends them only the removal of a role, so they can use the old data until they read all their data again.
+
+For the writes that can wait and a full example, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+
+## Proxies and certificates \{#proxies}
+
+The client uses the proxy settings of the JVM, such as the system properties `https.proxyHost`, `https.proxyPort`, and `http.nonProxyHosts`. It doesn't read the `HTTPS_PROXY` and `NO_PROXY` environment variables:
+
+```bash
+java -Dhttps.proxyHost=proxy.example.com -Dhttps.proxyPort=8080 -jar app.jar
+```
+
+A proxy that needs a password needs an `httpClient()` with an authenticator, and Java 24 or later. On an earlier Java version, `build()` throws an `IllegalArgumentException` for such a client.
+
+To trust a private certificate authority, pass an `SSLContext` that trusts it to `sslContext()`. It applies to the calls to the Permit API too, so it must also trust the authorities that Java trusts. See the [example with a private certificate authority](https://github.com/permitio/permit-java/blob/master/src/test/java/example/PrivateCertificateExample.java).
+
+To add a header to each request, for example for a gateway, pass your own client to `httpClient()`. See the [example with a header of your own](https://github.com/permitio/permit-java/blob/master/src/test/java/example/OwnHeadersExample.java). An `httpClient()` has its own TLS settings, so don't set `sslContext()` with it. It also sends the checks: if it has a proxy, checks go through the proxy too, even to a PDP on `localhost`. `permit.close()` leaves your own client open.
+
+## Logging \{#logging}
+
+The client logs to the `System.Logger` named `io.permit.client`. At the debug level, it writes the operation, the status, and the duration of each attempt, and never keys, headers, or bodies. To send the log to SLF4J, add `org.slf4j:slf4j-jdk-platform-logging` to your application.
+
+:::warning Keep header logging of the JDK off in production
+The HTTP client of the JDK has its own logs. If the system property `jdk.httpclient.HttpClient.log` is `headers` or `all`, the JDK writes your API key to the log.
+:::
+
+## Next steps
+
+- [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries).
+- [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+- [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production).
+- [Java SDK API reference](https://permitio.github.io/permit-java/): the Javadoc of every setting.

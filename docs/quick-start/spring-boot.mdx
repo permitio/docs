@@ -13,7 +13,7 @@ import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 |---|---|
 | Question this page answers | How do I externalize authorization in Spring Boot so policy changes don't need a redeploy? |
 | Where the check runs | the `POST /posts` handler in `PermitController`, which calls `permit.check()`. |
-| SDK | Java SDK, `io.permit:permit-sdk-java` from `https://maven.permit.io`. This tutorial uses version 2.3.0. See [Check permissions with the Java SDK](/sdk/java/quickstart-java). |
+| SDK | Java SDK, `io.permit:permit-java` from `https://maven.permit.io`. This tutorial uses version 3.0.0. See [Check permissions with the Java SDK](/sdk/java/quickstart-java). |
 | PDP | A container PDP at `http://localhost:7766` for the template's ABAC rule. See [PDP overview](/concepts/pdp/overview). |
 | Models used | RBAC for the **Author** and **Reader** roles. ReBAC and ABAC are also supported. |
 | Policy changes | You change roles and permissions in the Permit dashboard. The application code and the deployment stay the same. |
@@ -35,7 +35,7 @@ When you finish, your Spring Boot app has two endpoints:
 ## Prerequisites
 
 - A Permit.io account. See [Create a Permit.io account](/quickstart).
-- A Java development kit and [Maven](https://maven.apache.org/).
+- A Java development kit, version 17 or later, and [Maven](https://maven.apache.org/).
 - A [Spring Boot](https://spring.io/projects/spring-boot) project with the Spring Web dependency, in the package `com.example.permitdemo`. You can generate one with [Spring Initializr](https://start.spring.io/).
 - [Node.js](https://nodejs.org/en) 24 or later and npm to install the Permit CLI.
 - [Docker](https://www.docker.com/), to run the policy decision point (PDP) container.
@@ -139,11 +139,10 @@ The Free Post resource set is an ABAC rule, and the Cloud PDP doesn't evaluate A
 
 ### Install the Java SDK \{#installing-the-java-sdk}
 
-Add the repositories and the Permit Java SDK dependency to your `pom.xml` file. A project generated with Spring Initializr already has a `<dependencies>` element. Add the `<dependency>` element to that list.
+Add the Permit Maven repository and the Java SDK dependency to your `pom.xml` file. If the file already has a `<dependencies>` element, add only the `<dependency>` to it:
 
 ```xml
 <repositories>
-  <!-- Maven asks in this order, so keep Maven Central first. -->
   <repository>
     <id>central</id>
     <url>https://repo.maven.apache.org/maven2</url>
@@ -160,13 +159,13 @@ Add the repositories and the Permit Java SDK dependency to your `pom.xml` file. 
 <dependencies>
   <dependency>
     <groupId>io.permit</groupId>
-    <artifactId>permit-sdk-java</artifactId>
-    <version>2.3.0</version>
+    <artifactId>permit-java</artifactId>
+    <version>3.0.0</version>
   </dependency>
 </dependencies>
 ```
 
-Run `mvn clean install` to download the dependency. Maven downloads the Java SDK from `https://maven.permit.io` and the other dependencies from Maven Central. To use a later release, change the `version` value. For all SDK options, see [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+Run `mvn clean install` to download the dependency. To use a later release, change the `version` value. For all SDK options, see [Check permissions with the Java SDK](/sdk/java/quickstart-java).
 
 </TimelineStep>
 <TimelineStep>
@@ -199,25 +198,26 @@ Create a `PermitController` class in the same package:
 ```java
 package com.example.permitdemo;
 
-import io.permit.sdk.Permit;
-import io.permit.sdk.PermitConfig;
-import io.permit.sdk.api.PermitApiError;
-import io.permit.sdk.api.PermitContextError;
-import io.permit.sdk.enforcement.Resource;
-import io.permit.sdk.enforcement.User;
-import io.permit.sdk.openapi.models.UserRead;
-import io.permit.sdk.openapi.models.UserCreate;
-import io.permit.sdk.openapi.models.RoleAssignmentRead;
+import io.permit.client.Permit;
+import io.permit.client.PermitException;
+import io.permit.client.Resource;
+import io.permit.client.User;
+import io.permit.client.model.RoleAssignmentRead;
+import io.permit.client.model.UserCreate;
+import io.permit.client.model.UserRead;
+import io.permit.client.model.UserRoleCreate;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.io.IOException;
 import java.util.Map;
 
 @RestController
-public class PermitController {
+public class PermitController implements DisposableBean {
+
+    private static final System.Logger logger = System.getLogger(PermitController.class.getName());
 
     private final Permit permit;
 
@@ -225,16 +225,20 @@ public class PermitController {
             @Value("${PERMIT_API_KEY}") String apiKey,
             @Value("${PDP_URL:http://localhost:7766}") String pdpUrl
     ) {
-        this.permit = new Permit(
-                new PermitConfig.Builder(apiKey)
-                        .withPdpAddress(pdpUrl)
-                        .build()
-        );
-    }    
+        this.permit = Permit.builder()
+                .apiKey(apiKey)
+                .pdpUrl(pdpUrl)
+                .build();
+    }
+
+    @Override
+    public void destroy() {
+        permit.close();
+    }
 }
 ```
 
-The constructor creates a `Permit` client from two properties that Spring resolves from environment variables:
+The constructor creates a `Permit` client from two properties that Spring resolves from environment variables. When the app stops, Spring calls `destroy()`, which closes the client.
 
 | Variable | Value |
 |---|---|
@@ -261,20 +265,26 @@ Add the following methods inside the `PermitController` class, before the closin
         }
 
         try {
-            UserRead user = permit.api.users.sync(
-                    new UserCreate(email)
-                            .withEmail(email)
-                            .withFirstName(firstName)
-                            .withLastName(lastName)
-            ).getResult();
+            UserRead user = permit.users().sync(
+                    UserCreate.builder(email)
+                            .email(email)
+                            .firstName(firstName)
+                            .lastName(lastName)
+                            .build()
+            ).user();
             // Assign a role to the user ("Reader" in tenant "default")
-            RoleAssignmentRead roleAssignment = permit.api.users.assignRole(email, "Reader", "default");
+            RoleAssignmentRead roleAssignment = permit.users().assignRole(
+                    email,
+                    UserRoleCreate.builder("Reader").tenant("default").build()
+            );
             return ResponseEntity.status(HttpStatus.CREATED).body(Map.of(
                 "message", "User registered and role assigned",
-                "user", user,
-                "role_assignment", roleAssignment
+                "user", user.key(),
+                "role", roleAssignment.role(),
+                "tenant", "default"
             ));
-        } catch (IOException | PermitApiError | PermitContextError e) {
+        } catch (PermitException e) {
+            logger.log(System.Logger.Level.ERROR, "Failed to sync user or assign role", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(Map.of("error", "Failed to sync user or assign role"));
         }
@@ -292,15 +302,16 @@ Add the following methods inside the `PermitController` class, before the closin
         }
 
         try {
-            User user = new User.Builder(userKey).build();
-            Resource res = new Resource.Builder(resource).withTenant("default").build();
+            User user = User.of(userKey);
+            Resource res = Resource.of(resource).inTenant("default");
             boolean permitted = permit.check(user, action, res);
             if (permitted) {
                 return ResponseEntity.ok(Map.of("message", "User is permitted"));
             } else {
                 return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "User is not permitted"));
             }
-        } catch (IOException | PermitApiError e) {
+        } catch (PermitException e) {
+            logger.log(System.Logger.Level.ERROR, "Permission check failed", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(Map.of("error", "Permission check failed"));
         }
@@ -311,10 +322,10 @@ The controller has two endpoints:
 
 | Endpoint | What it does |
 |---|---|
-| `POST /register` | Syncs the user to Permit.io with `permit.api.users.sync()`, with the email address as the user key, then assigns the **Reader** role in the `default` tenant with `permit.api.users.assignRole()`. Returns `201` with the user and the role assignment. |
+| `POST /register` | Syncs the user to Permit.io with `permit.users().sync()`, with the email address as the user key, then assigns the **Reader** role in the `default` tenant with `permit.users().assignRole()`. Returns `201` with the user key, the role, and the tenant. |
 | `POST /posts` | Asks the PDP whether the user key in the `user` field of the request body can `create` a `Post`. Returns `"User is permitted"`, or `403` with `"User is not permitted"`. |
 
-Both endpoints return `400` when a required field is missing and `500` when a call to Permit.io or the PDP fails. To protect other endpoints, such as commenting or editing, change the `action` and `resource` values.
+Both endpoints return `400` when a required field is missing and `500` when a call to Permit.io or the PDP fails. A failed call throws a `PermitException`, which the controller logs, so a check that gets no answer never allows the action. To protect other endpoints, such as commenting or editing, change the `action` and `resource` values.
 
 :::note
 In a production app, take the user key from your authenticated session. This example reads the user key from the request body so that you can test the endpoint with `curl`.
@@ -359,7 +370,7 @@ curl -X POST http://localhost:8080/register \
   -d '{"email": "emma@example.com", "first_name": "Emma", "last_name": "Den"}'
 ```
 
-Each request returns HTTP `201` with `"message": "User registered and role assigned"`, the synced user under `user`, and the Reader role assignment under `role_assignment`.
+Each request returns HTTP `201` with `"message": "User registered and role assigned"`, the key of the synced user under `user`, and the assigned role and its tenant under `role` and `tenant`.
 
 </TimelineStep>
 <TimelineStep>
@@ -438,7 +449,7 @@ When a small set of fixed roles lives in one application and changes only with a
 
 ### Which Permit SDK does this tutorial use?
 
-Java SDK, `io.permit:permit-sdk-java` from `https://maven.permit.io`. This tutorial uses version 2.3.0. See [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+Java SDK, `io.permit:permit-java` from `https://maven.permit.io`. This tutorial uses version 3.0.0. See [Check permissions with the Java SDK](/sdk/java/quickstart-java).
 
 ### What does the free tier include?
 
