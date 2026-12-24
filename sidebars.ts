@@ -579,6 +579,11 @@ const sidebars: SidebarsConfig = {
               dirName: "sdk/java",
             },
             {
+              type: "doc",
+              id: "sdk/kotlin/quickstart-kotlin",
+              label: "Use the Java SDK in Kotlin",
+            },
+            {
               type: "link",
               label: "API reference",
               href: "https://permitio.github.io/permit-java/",
@@ -603,11 +608,6 @@ const sidebars: SidebarsConfig = {
           type: "doc",
           id: "sdk/php/quickstart-php",
           label: "PHP (Beta)",
-        },
-        {
-          type: "doc",
-          id: "sdk/kotlin/quickstart-kotlin",
-          label: "Kotlin",
         },
         {
           type: "doc",
