@@ -67,7 +67,7 @@ The application disposes the client when it stops.
 The constructor checks the options and sends no request. For a setting that the SDK can't use, the constructor throws an `ArgumentException` that names the option or the environment variable and never holds the API key. The rules are:
 
 - The API key isn't blank, and holds no space or line break.
-- A URL uses `http://` or `https://`, and has no user name, password, query, or fragment. A path after the host, such as `/permit` in `https://proxy.example.com/permit`, is kept and starts every route.
+- A URL uses `http://` or `https://`, has a valid host name, and has no user name, password, query, or fragment. A path after the host, such as `/permit` in `https://proxy.example.com/permit`, is kept and starts every route.
 - A timeout is at least a millisecond and at most a day.
 - `MaxRetries` isn't negative.
 - `DefaultTenant` isn't blank. It can be `null`.
@@ -177,7 +177,7 @@ catch (PermitUnauthorizedException error)
 }
 ```
 
-A client with `Project` and `Environment`, or from `WithScope()`, returns the scope that you gave and sends no request.
+A client with `Project` and `Environment`, or from `WithScope()`, returns the scope that you gave and sends no request. A client that knows the scope of its API key sends none either. To check the API key in every case, read the environment with `permit.Environments.GetAsync(project, environment)`, which always asks the Permit API.
 
 ## Timeouts \{#timeouts}
 
@@ -189,7 +189,12 @@ A call takes at most its timeout, from its start to its result, across every req
 | Writes that `FactsViaPdp` sends to the PDP | `ApiTimeout`, or `Timeout` without it. The time of `WaitForSync` comes on top. |
 | Every other call to the PDP, such as `permit.CheckAsync` | `PdpTimeout`, or `Timeout` without it |
 
-To open a connection, the client takes at most 10 seconds of that time, even with a longer timeout. A connection that doesn't open in time counts as a failed connection, so the client tries again. After the last retry, the call throws a `PermitConnectionException`. With the default timeout, the 30 seconds pass first, and the call throws a `PermitTimeoutException`. To change the 10 seconds, set `ConnectTimeout` of the handler in [`ConfigureHandler`](#connections).
+To open a connection, the client takes at most 10 seconds of that time, even with a longer timeout. A connection that doesn't open in time counts as a failed connection. What happens then depends on the call:
+
+- The client tries again if the call is one that it [retries](/sdk/dotnet/errors-and-retries#retries) after a lost reply, such as a check. With the default timeout, the 30 seconds pass before the last retry, and the call throws a `PermitTimeoutException`. With a longer timeout, the call throws a `PermitConnectionException` after the last retry.
+- Every other call, such as `permit.Users.CreateAsync`, throws a `PermitConnectionException` after the 10 seconds.
+
+To change the 10 seconds, set `ConnectTimeout` of the handler in [`ConfigureHandler`](#connections).
 
 This client allows half a second for a permission query and 10 seconds for a call to the Permit API:
 
@@ -229,13 +234,21 @@ using var permit = new Permit(
 
 With `SyncPolicy.Fail`, a write whose change doesn't reach the PDP in time throws a `PermitApiException` with status 424, although Permit has the change. With `SyncPolicy.Ignore`, the call returns the result of the write.
 
+Without `WaitForSync`, the PDP waits up to 10 seconds by default, and that time counts toward the timeout of the call. With a shorter timeout, a write can throw a `PermitTimeoutException` although Permit has the change.
+
 The container also limits each such request to 60 seconds by default. If that limit passes first, the PDP answers with status 502, and Permit might have applied the write. For the writes that can wait and a full example, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+
+The change reaches this PDP and the PDPs with the same PDP configuration. PDPs of the environment with another configuration can use the old data for longer. If you have such PDPs, leave `FactsViaPdp` off.
+
+The container writes to the environment of its own API key. A client from [`permit.WithScope()`](#with-scope) throws an `InvalidOperationException` for the writes that go through the PDP. These writes also refuse a key with a backslash, `?`, `#`, or an escape such as `%20`, and a key that ends with a semicolon.
 
 ## Proxy, certificates, and connections \{#connections}
 
-The client creates its own connections with the `SocketsHttpHandler` of .NET. It uses the proxy of the system or of the `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` environment variables, except for a PDP on the same machine. It checks the certificate of each `https` server, and never follows a redirect.
+The client creates its own connections with the `SocketsHttpHandler` of .NET. It uses the proxy of the system or of the `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` environment variables, except for a PDP on the same machine. It checks the certificate of each `https` server, never follows a redirect, and keeps no cookies.
 
-To change the proxy, the TLS settings, or the connection pool, set `ConfigureHandler`. The client calls the function twice when you create it: first for the connections to the Permit API, and then for those to the PDP. This client sends its requests through a proxy:
+To change the proxy, the TLS settings, or the connection pool, set `ConfigureHandler`. The client calls the function twice when you create it: first for the connections to the Permit API, and then for those to the PDP. The function can't turn on redirects, cookies, or the `Credentials` of the handler.
+
+The login for a proxy belongs in the `Credentials` of the `WebProxy`. To send the requests to a PDP on the same machine through a proxy, set `UseProxy` to `true` as well as `Proxy`. This client sends its requests through a proxy:
 
 ```csharp
 using System.Net;
@@ -302,8 +315,8 @@ The client logs nothing without a logger factory. Pass an `ILoggerFactory` to tu
 
 | Level | What the client logs |
 |---|---|
-| `Debug` | One line for each attempt of a request, with the operation, the server, the status, the number of the attempt, and the time in milliseconds. The line never holds a key of your objects, a header, or a body. |
-| `Warning` | A warning when you create the client, if the API URL uses `http://` to another machine, or if `FactsViaPdp` is set with the URL of the Cloud PDP. |
+| `Debug` | One line when you create the client, with the addresses of the Permit API and the PDP. One line for each attempt of a request, with the operation, the server, the status or the kind of failure, the number of the attempt, and the time in milliseconds. The lines never hold a key of your objects, a header, or a body. |
+| `Warning` | A warning when you create the client, if the API URL uses `http://` and its host isn't `localhost` or a loopback address, or if `FactsViaPdp` is set with the URL of the Cloud PDP. |
 
 A line for a check looks like this one:
 
@@ -317,13 +330,13 @@ The client replaces your API key, every other Permit API key, and the value of a
 
 A property that holds a credential in a reply, such as the secret of an API key that you create, has the type `Secret`. A `Secret` prints as `[REDACTED]`. Call its `Reveal()` method to get the value.
 
-The client doesn't replace other data that its calls return, such as the attributes of your users, even an attribute named `password`.
+The client doesn't replace other data that its calls return, such as the attributes of your users, even an attribute named `password`. `ToString()` of a model is made for a log: it hides credentials, attributes, and the names and email addresses of people.
 
 ## Dispose the client \{#dispose}
 
 `permit.Dispose()` closes the connections and ends the calls in progress. A call on a disposed client throws an `ObjectDisposedException`. Dispose the client when your application stops, not after each request.
 
-A client from `permit.WithScope()` or `permit.WithTimeout()` shares the connections of the first one. Disposing such a client ends only its own calls, and disposing the first one ends the calls of all of them.
+A client from `permit.WithScope()` or `permit.WithTimeout()` shares the connections of the first one. Disposing such a client ends its own calls and those of the clients that you made from it. Disposing the first one ends the calls of all of them.
 
 ## Next steps
 

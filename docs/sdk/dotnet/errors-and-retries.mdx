@@ -109,7 +109,7 @@ These exceptions don't come from a failed call, and none of them is a `PermitExc
 | Type | Cause |
 |---|---|
 | `ArgumentException` | An option of the client or an argument of the call isn't valid. The client sends no request. |
-| `InvalidOperationException` | The call needs a project and an environment, and the API key and the client name none. See [API key levels and scope](/sdk/dotnet/configuration#scope). |
+| `InvalidOperationException` | The call needs a project and an environment, and the API key and the client name none. See [API key levels and scope](/sdk/dotnet/configuration#scope). Or a write can't go through the PDP or can't wait for it. See [Facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp). |
 | `ObjectDisposedException` | The client is disposed. |
 | `OperationCanceledException` | Your code canceled the call. |
 
@@ -153,9 +153,9 @@ catch (PermitValidationException error)
 
 The example prints a line that names the field, such as `body.email: value is not a valid email address: An email address must have an @-sign.`
 
-### Hints for PDP failures \{#hints}
+### Hints in the message \{#hints}
 
-For these failures of the PDP, `Message` says what to check:
+For these failures, `Message` says what to check:
 
 | Failure | What to check |
 |---|---|
@@ -165,6 +165,9 @@ For these failures of the PDP, `Message` says what to check:
 | The Cloud PDP answers with status 401 or 403. | The API key of the client is right. |
 | The Cloud PDP doesn't serve a call. | The call needs a container PDP. See [Container PDP queries](/sdk/dotnet/container-pdp-queries). |
 | A bulk check gets no decisions. | A container PDP older than 0.9.0 answers so until its policy has loaded. |
+| The PDP or the Permit API answers with status 413, or a request to the PDP of more than 2 MB gets no reply. | The request is too long. Split it into several calls. |
+| A write through the PDP answers with status 424. | Permit made the change, and it didn't reach the PDP within the wait. |
+| A proxy answers with status 407. | The proxy needs a user name and a password. See [Proxy, certificates, and connections](/sdk/dotnet/configuration#connections). |
 
 The Cloud PDP evaluates neither attribute-based access control (ABAC) policies nor [custom policy code](/integrations/gitops/custom_policy/), and no call throws because of that. A check there denies what only they allow, and allows what only your code forbids. Use a container PDP if your policy has either. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
 
@@ -189,7 +192,7 @@ catch (PermitTimeoutException)
 }
 ```
 
-Every method takes a `CancellationToken` as its last argument. When your code cancels the token, for example because the browser closed the connection, the call throws an `OperationCanceledException`, not a `PermitTimeoutException`.
+Every method that sends a request takes a `CancellationToken` as its last argument. When your code cancels the token, for example because the browser closed the connection, the call throws an `OperationCanceledException`, not a `PermitTimeoutException`.
 
 ## Retries \{#retries}
 
@@ -198,11 +201,11 @@ The client sends a failed request again, up to 3 times by default. What the clie
 | Failure | Which calls are retried |
 |---|---|
 | Status 429 (too many requests) | Every call except `permit.ApiKeys.RotateSecretAsync` |
-| Status 500 to 599, or no complete reply, such as a failed connection | Calls that have the same result when they are sent twice: permission checks and other reads, deletes, role assignments, relationship tuples, bulk replaces, and `permit.Users.SyncAsync` |
+| Status 500 to 599, or no complete reply, such as a failed connection | Calls that have the same result when they are sent twice: permission checks and other reads, deletes, role assignments, relationship tuples, `permit.Resources.ReplaceAsync`, bulk replaces, PDP refreshes, and `permit.Users.SyncAsync` |
 | Status 409 (conflict) | `permit.Users.SyncAsync`, and a call whose earlier attempt might still run |
 | Any other status, such as 400, 401, 403, or 404 | None |
 
-A call that creates or updates one object, such as `permit.Users.CreateAsync` or `permit.Users.UpdateAsync`, is retried only after status 429. After another failure, Permit might have done the write, so the call throws instead of writing twice. Read the object to find out, or use `permit.Users.SyncAsync`, which you can send again.
+Most other calls that create or update something, such as `permit.Users.CreateAsync`, `permit.Users.UpdateAsync`, `permit.Users.BulkCreateAsync`, or `permit.Tenants.BulkCreateAsync`, are retried only after status 429. After another failure, Permit might have done the write, so the call throws instead of writing twice. Read the object to find out, or use `permit.Users.SyncAsync`, which you can send again.
 
 If your application retries calls itself, for example with Polly, remove these retries or turn off those of the client.
 
@@ -222,11 +225,13 @@ using PermitSDK;
 using var permit = new Permit(new PermitClientOptions { MaxRetries = 0 });
 ```
 
+.NET itself also sends a GET request again when the server closes the connection without a reply, up to 3 times for each attempt. `MaxRetries` doesn't change that.
+
 To see each attempt, give the client a logger at the debug level. See [Logging](/sdk/dotnet/configuration#logging).
 
 ## Delete an object that doesn't exist \{#delete-missing}
 
-A method that deletes one object, such as `permit.Users.DeleteAsync` or `permit.Tenants.DeleteAsync`, throws a `PermitNotFoundException` when the object doesn't exist. When a retry finds that the object is gone, the call succeeds, because an earlier attempt might have deleted it. To delete an object whether or not it exists, catch the exception:
+A method that deletes one object, such as `permit.Users.DeleteAsync` or `permit.Tenants.DeleteAsync`, throws a `PermitNotFoundException` when the object doesn't exist. When a retry after a server error or a lost reply finds that the object is gone, the call succeeds, because the earlier attempt might have deleted it. Some deletes that take a model, such as `permit.Users.UnassignRoleAsync` or `permit.ConditionSetRules.DeleteAsync`, throw a `PermitNotFoundException` then. To delete an object whether or not it exists, catch the exception:
 
 ```csharp
 using PermitSDK;

@@ -66,7 +66,7 @@ var project = await permit.Projects.CreateAsync(
 Console.WriteLine($"created {project.Key} {project.Id}");
 ```
 
-Without `InitialEnvironments`, Permit creates a development and a production environment. An empty list creates none.
+Without `InitialEnvironments`, Permit creates environments with the keys `dev` and `production`. An empty list creates none.
 
 :::danger
 `permit.Projects.DeleteAsync` deletes the project with all its environments and their data, and `permit.Environments.DeleteAsync` deletes one environment with all its data. The .NET SDK has no method to restore them.
@@ -114,7 +114,7 @@ foreach (var pdp in environment.PdpConfigs)
 
 ### Copy an environment \{#copy-an-environment}
 
-A copy writes the policy of one environment into a new or existing environment of the same project. It doesn't copy users, tenants, or role assignments. `CopyAsync` returns when the copy is done, and the timeout of the client applies to it. `StartCopyAsync` starts a background task, which suits a large environment.
+A copy writes the policy of one environment into a new or existing environment of the same project. It doesn't copy users, tenants, or role assignments. `CopyAsync` returns when the copy is done, and the timeout of the client applies to it. The copy can still end after the timeout. `StartCopyAsync` starts a background task, which suits a large environment.
 
 This example merges `staging` into the existing environment `production`, and waits for the task:
 
@@ -130,11 +130,14 @@ var copy = new EnvironmentCopy
         Roles = new EnvironmentCopyScopeFilters { Exclude = ["test-*"] },
     },
 };
-var task = await permit.Environments.StartCopyAsync("my-project", "staging", copy);
 var wait = TimeSpan.FromSeconds(30);
+using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(30));
+var stop = limit.Token;
+var environments = permit.Environments;
+var task = await environments.StartCopyAsync("my-project", "staging", copy, wait, stop);
 while (task.Status == TaskResultStatus.Processing)
 {
-    task = await permit.Environments.GetCopyResultAsync("my-project", "staging", task.TaskId, wait);
+    task = await environments.GetCopyResultAsync("my-project", "staging", task.TaskId, wait, stop);
 }
 Console.WriteLine(
     task.Status == TaskResultStatus.Success
@@ -144,19 +147,23 @@ Console.WriteLine(
 ```
 
 :::warning
-You can't undo a copy with `Overwrite` into an existing environment. Objects with the same key get the values of the source, and a copied resource loses the attributes and actions that only the target has.
+You can't undo a copy with `Overwrite` into an existing environment. Objects with the same key get the values of the source, and lose what only the target has. Resources lose attributes, actions with their permissions and rules, and relations with their relationship tuples. Roles lose permissions and role derivations, and condition sets lose rules. Users can lose access.
 :::
 
-A copy that failed doesn't throw from `StartCopyAsync` or `GetCopyResultAsync`, so check `Status`. `wait` is the longest time that one call waits for the task, up to 60 seconds, on top of the timeout of the client.
+A copy that failed doesn't throw from `StartCopyAsync` or `GetCopyResultAsync`, so check `Status`. A copy that was interrupted can keep the status `Processing` for about a day, so the example stops after 30 minutes with an `OperationCanceledException`. Look at the target before you copy again. `wait` is the longest time that one call waits for the task, up to 60 seconds, on top of the timeout of the client.
 
 `EnvironmentCopy` has these properties:
 
 | Property | Description |
 |---|---|
 | `TargetEnvironment` | Required. `NewEnvironment` creates an environment, and `Existing` names one by key or ID. |
-| `ConflictStrategy` | What to do with an object that both environments have. `EnvironmentCopyConflictStrategy.Fail`, the default, changes nothing when there is a conflict. `EnvironmentCopyConflictStrategy.Overwrite` replaces the object in the target. |
+| `ConflictStrategy` | What to do with an object that both environments have. `EnvironmentCopyConflictStrategy.Fail`, the default, changes nothing when there is a conflict. `EnvironmentCopyConflictStrategy.Overwrite` replaces the object in the target. See [Roles in a copy](#copy-roles). |
 | `Scope` | The objects to copy: `Include` and `Exclude` filters for `Resources`, `Roles`, `UserSets`, `ResourceSets`, and `CustomPolicies`. `*` matches any text. |
 | `DeleteTargetOnlyConditionSets` | `true` deletes the condition sets, with their rules, that only the target has. You can't restore them. |
+
+#### Roles in a copy \{#copy-roles}
+
+With `Fail`, a role that both environments have isn't a conflict by itself. The role in the target gets the name and the description of the source, and each permission that only the source has. Its users in the target can then do more than before. The role is a conflict if its attributes have other values, or if it would lose a permission. `Fail` doesn't copy custom policy files into an existing environment.
 
 For the copy rules, see [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments).
 
@@ -217,7 +224,7 @@ For every method, see [`ApiKeysService` in the .NET SDK reference](https://permi
 
 ## Audit logs \{#audit-logs}
 
-`permit.AuditLogs` reads the decisions that PDPs sent to Permit. This example prints the denied permission checks of the tenant `acme` in the last 24 hours, newest first:
+`permit.AuditLogs` reads the decisions that PDPs sent to Permit. This example prints the denied permission checks of the tenant `acme` in the last 24 hours, newest first. For bulk checks in the Cloud PDP, also set `QueryType`:
 
 ```csharp
 using PermitSDK;
@@ -244,17 +251,19 @@ Besides `Page` and `PerPage` of [`ListOptions`](/sdk/dotnet/lists-and-pagination
 | `Tenant` | `string?` | This tenant. |
 | `Action` | `string?` | This action, by a key in lowercase without hyphens. For another key, filter on the `Action` of each log in your code. |
 | `Decision` | `bool?` | Allowed (`true`) or denied (`false`) requests. |
-| `From`, `To` | `DateTimeOffset?` | This time range. |
-| `QueryType` | `AuditLogQueryType?` | This kind of query. Without it, the list holds permission checks only. `AuditLogQueryType.None` keeps every kind. |
+| `From`, `To` | `DateTimeOffset?` | This time range, in whole seconds. |
+| `QueryType` | `AuditLogQueryType?` | This kind of query. Without it, the list holds permission checks, except those of a bulk check in the Cloud PDP. `AuditLogQueryType.None` keeps these too, and every other kind. |
 | `PdpId` | `string?` | The PDP configuration with this ID. |
 
-The Permit API serves the first 10,000 logs of a list. A loop throws a `PermitApiException` with `StatusCode` 400 after them. To read more, split the time range.
+The Permit API serves the first 10,000 logs of a list. With more than 9,900 logs, a loop returns those that it can read, and then throws a `PermitApiException` with `StatusCode` 400. A `PerPage` that doesn't divide 10,000 ends the loop earlier. To read more, split the time range. A log at the border of two ranges can be in both, so compare the `Id`.
+
+A loop returns no log twice. One can be missing if it arrives during the loop, or if others have the same time, such as those of one bulk check.
 
 `GetAsync` returns one log by its ID, with the decision log of the policy engine. A log can appear in the list shortly before `GetAsync` finds it, and `GetAsync` then throws a `PermitNotFoundException`. For what the properties mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
 
 ## Refresh the data of PDPs \{#refresh-pdps}
 
-`permit.Pdps.RefreshAllAsync` makes every PDP of the environment read its data again. Use it when data that your policy depends on changed outside Permit, such as in an [external data source](/how-to/manage-data/use-external-data-source):
+`permit.Pdps.RefreshAllAsync` makes the PDPs of the environment read their data again. It needs an API key with write or admin access. Use it when data that your policy depends on changed outside Permit, such as in an [external data source](/how-to/manage-data/use-external-data-source):
 
 ```csharp
 using PermitSDK.Api;
@@ -265,7 +274,9 @@ var refresh = await permit.Pdps.RefreshAllAsync(
 Console.WriteLine($"update {refresh.UpdateId} is for {refresh.PdpIds.Count} PDP configurations");
 ```
 
-The call returns when Permit accepts the refresh, not when the PDPs have the data. A permission check right after the call can still use the old data. When the environment has no PDP configuration, the call throws a `PermitNotFoundException`.
+The call returns when Permit accepts the refresh, not when the PDPs have the data. A permission check right after the call can still use the old data.
+
+Without admin access, the refresh leaves out the configurations of admin keys that `permit.ApiKeys.CreateAsync` created, and doesn't throw. `PdpIds` has the configurations that it refreshes. When the API key can't refresh any of them, the call throws a `PermitForbiddenException`. When the environment has no PDP configuration, the call throws a `PermitNotFoundException`.
 
 To refresh one PDP configuration, pass its ID to `permit.Pdps.RefreshAsync`. `permit.Pdps.ListAsync` returns the configurations of the environment. See [`PdpsService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.PdpsService.html).
 
