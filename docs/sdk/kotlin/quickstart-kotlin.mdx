@@ -1,11 +1,11 @@
 ---
 title: Check permissions from Kotlin with the Java SDK
-description: "Add the Permit.io Java SDK to a Kotlin project with Gradle, and call permit.check() from Kotlin code."
+description: "Use the Permit.io Java SDK in a Kotlin application: add it with Gradle, create a client, check permissions, and manage users, roles, and tenants."
 ---
 
-In Kotlin applications on the JVM, use the [Permit.io Java SDK](/sdk/java/quickstart-java). Add the SDK to your Gradle project, and call `permit.check()` from Kotlin to allow or deny a request.
+Permit.io has no native Kotlin SDK. Kotlin applications use the [Permit.io Java SDK](/sdk/java/quickstart-java), which works from Kotlin. We are open to contributions: if you want to build a native Kotlin SDK, see [Contribute a Kotlin SDK](#contribute-a-kotlin-sdk).
 
-Permit.io has no Kotlin SDK, and contributions are welcome. See [Contribute a Kotlin SDK](#contribute-a-kotlin-sdk).
+This page is for Kotlin developers. It shows in Kotlin how to add the Java SDK with Gradle, create a client, check permissions, and manage tenants, users, and roles.
 
 ## Prerequisites
 
@@ -34,11 +34,35 @@ dependencies {
 
 If your `settings.gradle.kts` declares the repositories in `dependencyResolutionManagement`, add the `maven` block there instead.
 
-## 2. Check a permission
+## 2. Create a client
 
-Set the `PERMIT_API_KEY` environment variable to your environment API key. The client sends each check to a container PDP at `http://localhost:7766`. To use the Cloud PDP, set `PERMIT_PDP_URL` to `https://cloudpdp.api.permit.io`.
+Set the `PERMIT_API_KEY` environment variable to your environment API key. `Permit.fromEnv()` creates a client from the environment variables:
 
-Run this program in your application. Replace `[A_UNIQUE_USER_ID]` with the key of the user.
+```kotlin
+import io.permit.client.Permit
+
+val permit = Permit.fromEnv()
+```
+
+The client sends each check to a container PDP at `http://localhost:7766`. To use the Cloud PDP, set `PERMIT_PDP_URL` to `https://cloudpdp.api.permit.io`.
+
+To change settings in code, use the builder. A setting that you leave out, such as the API key in this example, comes from its environment variable:
+
+```kotlin
+import io.permit.client.Permit
+import java.time.Duration
+
+val permit = Permit.builder()
+    .pdpUrl("http://localhost:7766")
+    .timeout(Duration.ofSeconds(10))
+    .build()
+```
+
+Create one client when your application starts, and call `permit.close()` when it stops. Many threads can use the client at the same time. For all settings, see [Configure the Java SDK](/sdk/java/configuration).
+
+## 3. Check a permission
+
+This program checks whether a user can `create` a `document` in the `default` tenant. Replace `[A_UNIQUE_USER_ID]` with the key of the user.
 
 ```kotlin
 import io.permit.client.Permit
@@ -62,24 +86,117 @@ fun main() {
 }
 ```
 
-The program prints `User is PERMITTED to create a document` for the user who has the role, and `User is NOT PERMITTED to create a document` for a user without it.
+The program prints `User is PERMITTED to create a document` for the user who has the role, and `User is NOT PERMITTED to create a document` for a user without it. `use` closes the client when the program ends.
 
-`use` closes the client when the program ends. In an application that keeps running, create one client, and close it when the application stops. Many threads can use the client at the same time.
+The next examples use a client named `permit`, as created in [step 2](#2-create-a-client).
 
-:::warning Deny access when a check throws
-If a check fails, for example because the PDP can't be reached, `permit.check()` throws a `PermitException`. Allow the action only when the check returns `true`. If you catch the exception, deny the action. See [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries#deny-on-failure).
-:::
+### Check a permission with attributes
+
+For an attribute-based access control (ABAC) policy, add the attributes to the user and the resource. ABAC checks need a container PDP. This example assumes that your policy uses the user attribute `isAllowed` and the resource attribute `hasApproval`.
+
+```kotlin
+import io.permit.client.Resource
+import io.permit.client.User
+
+val user = User.of("[A_UNIQUE_USER_ID]")
+    .withAttribute("isAllowed", true)
+
+val document = Resource.of("document")
+    .inTenant("default")
+    .withAttribute("hasApproval", true)
+
+val permitted = permit.check(user, "create", document)
+println("Permitted: $permitted")
+```
+
+### Deny access when a check fails
+
+If a check fails, for example because the PDP can't be reached, `permit.check()` throws a `PermitException`. Allow the action only when the check returns `true`. This function logs the exception and denies the action:
+
+```kotlin
+import io.permit.client.Permit
+import io.permit.client.PermitException
+import io.permit.client.Resource
+import io.permit.client.User
+
+private val logger = System.getLogger("my-application")
+
+fun isAllowed(permit: Permit, user: User, action: String, resource: Resource): Boolean =
+    try {
+        permit.check(user, action, resource)
+    } catch (e: PermitException) {
+        logger.log(System.Logger.Level.ERROR, "Access denied, because the check failed", e)
+        false
+    }
+```
+
+Kotlin has no checked exceptions, and the exceptions of the SDK are unchecked, so the compiler doesn't remind you to handle them. See [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries).
+
+## 4. Manage tenants, users, and roles
+
+These calls go to the Permit API. A check can miss a change until the PDP receives it.
+
+### Create a tenant
+
+```kotlin
+import io.permit.client.model.TenantCreate
+
+val tenant = permit.tenants().create(
+    TenantCreate.builder("acme-corp", "Acme Corp")
+        .description("An example customer")
+        .build(),
+)
+println("Created the tenant ${tenant.key()}")
+```
+
+If a tenant with this key exists, the call throws a `ConflictException`. See [Create a tenant](/sdk/java/tenant/create).
+
+### Sync a user
+
+`sync()` creates the user, or updates the user if the key exists. Call it when a user signs up or signs in.
+
+```kotlin
+import io.permit.client.model.UserCreate
+
+val result = permit.users().sync(
+    UserCreate.builder("john")
+        .email("john@example.com")
+        .firstName("John")
+        .lastName("Smith")
+        // optional attributes for attribute-based access control
+        .attributes(mapOf("age" to 50, "fav_color" to "red"))
+        .build(),
+)
+println("Synced the user ${result.user().key()}, created: ${result.created()}")
+```
+
+See [Sync a user](/sdk/java/user/sync).
+
+### Assign a role
+
+This example assigns the `editor` role to the user in the `acme-corp` tenant. The role must exist in your environment.
+
+```kotlin
+import io.permit.client.model.UserRoleCreate
+
+val assignment = permit.users().assignRole(
+    "john",
+    UserRoleCreate.builder("editor").tenant("acme-corp").build(),
+)
+println("${assignment.user()} has the role ${assignment.role()} in ${assignment.tenant()}")
+```
+
+See [Assign a role](/sdk/java/role/assign-role).
 
 ## Next steps
 
 The classes and methods have the same names in Kotlin as in the examples of the Java pages.
 
-- [Sync a user](/sdk/java/user/sync) and [assign a role](/sdk/java/role/assign-role).
-- [Configure the Java SDK](/sdk/java/configuration): PDP address, timeouts, retries, and proxies.
 - [Check permissions with permit.check()](/how-to/enforce-permissions/check) with tenants, attributes, and relationships.
+- [Configure the Java SDK](/sdk/java/configuration): PDP address, timeouts, retries, and proxies.
 - [Java SDK API reference](https://permitio.github.io/permit-java/): the Javadoc of every class and method.
 - [Compare SDK features by language](/sdk/sdks-overview).
 
 ## Contribute a Kotlin SDK
 
-Permit.io has no Kotlin SDK. If you want to build a native Kotlin SDK, we welcome your contribution. Open an issue in the [permit-java repository](https://github.com/permitio/permit-java/issues) first.
+Permit.io has no native Kotlin SDK. If you want to build one, we welcome your contribution. Open an issue in the [permit-java repository](https://github.com/permitio/permit-java/issues) first.
