@@ -28,6 +28,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 
 const PUBLIC_REPOS = new Set([
+  "actions",
   "cedar-agent",
   "docs",
   "examples",

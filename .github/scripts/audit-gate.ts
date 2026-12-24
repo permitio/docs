@@ -4,7 +4,7 @@
 // advisory nobody can act on yet. The scheduled run of security.yml posts all of them to Slack.
 //
 // Run: node .github/scripts/audit-gate.ts <the AUDIT_REPORT_DIR dependency-audit.sh wrote>
-import { type Advisory, readAuditReport } from "./security-slack.ts";
+import { type Advisory, readAuditReport } from "./audit-report.ts";
 
 const BLOCKING_SEVERITIES: ReadonlySet<Advisory["severity"]> = new Set(["CRITICAL", "HIGH"]);
 

@@ -11,10 +11,8 @@
 #
 # When AUDIT_REPORT_DIR is set, the scanners' reports are kept there once both
 # completed: pnpm-audit.json, osv-scanner.json, and summary.json with how many
-# packages each read. security.yml's Slack message is built from them
-# (security-slack.ts). A scan that did not complete writes none. Once they are
-# written, the step output `reports` is `true` when GITHUB_OUTPUT is set, so the
-# message can tell reports that were never written from ones it could not download.
+# packages each read. security.yml's Slack message lists the findings of the first
+# two, and audit-gate.ts reads all three. A scan that did not complete writes none.
 #
 # Exit codes: 0 no finding; 1 a finding from either scanner; 2 a scanner did not
 # complete, or read no package.
@@ -53,9 +51,11 @@ if ((pnpm_packages == 0)); then
 fi
 
 # osv-scanner exits 0 with no finding, 1 with findings, and anything else when it
-# did not complete.
+# did not complete. --all-packages puts the packages without a finding in the report
+# too: a clean one is empty otherwise, which the Slack message does not take for a
+# clean scan.
 osv_status=0
-osv-scanner scan source --lockfile "${LOCKFILE}" --format json \
+osv-scanner scan source --lockfile "${LOCKFILE}" --all-packages --format json \
   >"${work}/osv.json" 2>"${work}/osv.err" || osv_status=$?
 if ((osv_status != 0 && osv_status != 1)); then
   did_not_complete "osv-scanner exited ${osv_status}: $(tr '\n' ' ' <"${work}/osv.err")"
@@ -72,9 +72,6 @@ if [[ -n ${AUDIT_REPORT_DIR:-} ]]; then
   cp "${work}/osv.json" "${AUDIT_REPORT_DIR}/osv-scanner.json"
   jq -n --argjson pnpm "${pnpm_packages}" --argjson osv "${osv_packages}" \
     '{pnpm: $pnpm, osv: $osv}' >"${AUDIT_REPORT_DIR}/summary.json"
-  if [[ -n ${GITHUB_OUTPUT:-} ]]; then
-    echo "reports=true" >>"${GITHUB_OUTPUT}"
-  fi
 fi
 
 {
@@ -107,7 +104,7 @@ jq -r --arg level "${level}" '
   def data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
   .results[]?.packages[]?
   | . as $p
-  | .groups[]
+  | .groups[]?
   | "::\($level) title=osv-scanner::"
     + ("\($p.package.name) \($p.package.version): \(.ids | join(", "))"
        + (if .max_severity != "" then " (CVSS \(.max_severity))" else "" end) | data)
