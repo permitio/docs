@@ -21,6 +21,9 @@ such as `<YOUR_API_KEY>`, never a real key.
   the workflow script tests, the ci-gate needs check, gitleaks, actionlint, zizmor, shellcheck,
   shfmt, typos), as the `prek` job of CI runs them. `_typos.toml` lists words typos must accept. `pnpm run fix` applies oxlint's fixes and oxfmt. oxfmt leaves `.mdx` pages
   and `src/sdks/` alone.
+- C# samples: `pnpm run snippets:dotnet` compiles every C# sample of the docs against the `Permit`
+  package (needs the .NET SDK 10). `scripts/dotnet-snippets/Snippets.csproj` is the one place of the
+  package version, and `extract.mts` beside it says how a sample is read.
 - Dependency audit: `.github/scripts/dependency-audit.sh` (pnpm audit and osv-scanner over
   `pnpm-lock.yaml`). The CI workflow's audit job fails only on a HIGH or CRITICAL advisory that has
   a fixed version (`dependency-gate.sh`); the weekly security workflow reports every finding to
