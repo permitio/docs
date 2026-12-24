@@ -84,7 +84,7 @@ export const homeSdks: readonly SdkItem[] = [
   {
     name: "Java",
     registry: "Maven",
-    pkg: "io.permit:permit-sdk-java",
+    pkg: "io.permit:permit-java",
     href: "/sdk/java/quickstart-java",
   },
   { name: ".NET", registry: "NuGet", pkg: "Permit", href: "/sdk/dotnet/quickstart-dotnet" },
