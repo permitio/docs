@@ -3,9 +3,8 @@ import type { Options as DocsOptions } from "@docusaurus/plugin-content-docs";
 import type { Options as ThemeOptions } from "@docusaurus/theme-classic";
 import type { NavbarItem, UserThemeConfig } from "@docusaurus/theme-common";
 import tailwindcss from "@tailwindcss/postcss";
-// Code block themes from the www.permit.io palette; contrast notes in each file.
-import prismLightTheme from "./src/css/prism/light";
-import prismDarkTheme from "./src/css/prism/dark";
+// Code block theme from the www.permit.io palette; contrast notes in the file.
+import prismTheme from "./src/css/prism/night";
 import siteLinks from "./src/data/site-links";
 import nexusAnnouncement from "./src/data/announcements";
 import redirects from "./redirects.mts";
@@ -111,7 +110,7 @@ const config: Config = {
         ChatButton: {
           baseSettings: {
             apiKey: "446287e718c0fd535135e7e51147a028a61120d17fd74d2f",
-            primaryBrandColor: "#8132D7",
+            primaryBrandColor: "#7b35dc",
             organizationDisplayName: "Permit.io",
           },
         },
@@ -121,7 +120,7 @@ const config: Config = {
           },
           baseSettings: {
             apiKey: "446287e718c0fd535135e7e51147a028a61120d17fd74d2f",
-            primaryBrandColor: "#8132D7",
+            primaryBrandColor: "#7b35dc",
             organizationDisplayName: "Permit.io",
             theme: {
               // The trigger renders in a shadow root, so navbar CSS cannot reach
@@ -137,6 +136,7 @@ const config: Config = {
                     .ikp-search-bar__container button {
                       width: 100%;
                       border-color: var(--pm-border-strong);
+                      border-radius: 6px;
                       background: transparent;
                       color: var(--pm-text-muted);
                     }
@@ -171,8 +171,11 @@ const config: Config = {
   themeConfig: {
     mermaid: {
       options: {
+        // Node, line and label colours come from tokens (src/css/components/_mermaid.scss).
+        fontFamily: '"IBM Plex Sans", system-ui, sans-serif',
         themeVariables: {
-          edgeLabelBackground: "#F9EDE7",
+          // The size .markdown p sets on the labels: Mermaid measures boxes with this one.
+          fontSize: "16px",
         },
       },
     },
@@ -187,8 +190,8 @@ const config: Config = {
       hideOnScroll: false,
       logo: {
         alt: "Permit.io Docs",
-        src: "logo/logo_nav.svg",
-        srcDark: "logo/logo-dark.svg",
+        // The navbar and the footer are dark in both colour modes.
+        src: "logo/logo-dark.svg",
         href: "/",
         target: "_self",
         width: 110,
@@ -260,12 +263,11 @@ const config: Config = {
       ],
     },
     footer: {
-      // No `style: "dark"`: _footer.scss paints it from tokens so it follows
-      // the colour mode (a hard-coded dark footer would clash on the light theme).
+      // No `style: "dark"`: _footer.scss paints it from the night tokens.
       logo: {
         alt: "Permit.io Docs",
-        src: "logo/logo_nav.svg",
-        srcDark: "logo/logo-dark.svg",
+        // The navbar and the footer are dark in both colour modes.
+        src: "logo/logo-dark.svg",
         href: "/",
         width: 110,
         height: 20,
@@ -325,8 +327,8 @@ const config: Config = {
       ].join(""),
     },
     prism: {
-      theme: prismLightTheme,
-      darkTheme: prismDarkTheme,
+      theme: prismTheme,
+      darkTheme: prismTheme,
       additionalLanguages: ["java", "ruby", "csharp", "groovy", "go", "hcl", "php", "bash"],
     },
     colorMode: {
