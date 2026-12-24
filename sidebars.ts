@@ -607,7 +607,7 @@ const sidebars: SidebarsConfig = {
         {
           type: "doc",
           id: "sdk/kotlin/quickstart-kotlin",
-          label: "Kotlin (Beta)",
+          label: "Kotlin",
         },
         {
           type: "doc",
