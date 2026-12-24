@@ -54,3 +54,11 @@ The `ci-gate` job of `ci.yml` (check name `CI`) is the check master's ruleset re
 Netlify's deploy preview. It needs every other job of `ci.yml` and fails unless each succeeded;
 the `ci-needs` hook fails when a job is missing from its `needs`. A new CI job goes into those
 `needs`, not into the ruleset.
+
+The Slack messages of `security.yml` and `ci.yml` are posted by the
+[`permitio/actions/slack-notify`](https://github.com/permitio/actions/tree/main/slack-notify)
+action. To change a message, edit the `config` of its step. To try one on a branch, add
+`dry-run: true` to the step's inputs: the action posts nothing, sets the message as its output
+`payload`, and fails on an error in the config. Never print the `payload` of `security.yml`: its
+findings would be in a public log. Remove `dry-run` before the merge; the workflow script tests
+fail on it.
