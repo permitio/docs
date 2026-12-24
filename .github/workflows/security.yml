@@ -28,8 +28,6 @@ jobs:
     name: Dependency Audit
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    outputs:
-      reports: ${{ steps.audit.outputs.reports }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,14 +61,12 @@ jobs:
 
       # Exit 1 (findings) is a result to report, not a failure; exit 2 is.
       - name: Audit pnpm-lock.yaml
-        id: audit
         env:
           AUDIT_REPORT_DIR: ${{ runner.temp }}/audit
         run: .github/scripts/dependency-audit.sh || [[ $? -eq 1 ]]
 
-      # The reports the notify job builds the Slack message from, so only on the
-      # runs that notify. A scan that did not complete leaves none, and the message
-      # says so.
+      # The reports whose findings the notify job posts. A scan that did not complete
+      # leaves none, and the message says so.
       - name: Keep the audit reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -136,6 +132,8 @@ jobs:
     timeout-minutes: 15
     outputs:
       verified: ${{ steps.scan.outputs.verified }}
+      # How the post of where the verified secrets are ended, for the scan's message.
+      locations_post: ${{ steps.locations.outcome }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -164,28 +162,28 @@ jobs:
         run: .github/scripts/trufflehog-verified.sh
 
       # Where each verified secret is, which the scan left out of the log, goes to
-      # Slack (.github/scripts/security-slack.ts). Weekly and manual runs only, as
-      # for the notify job: it runs when the scan failed, and posts when the scan
-      # wrote a location.
-      - name: Set up Node
-        if: failure()
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .nvmrc
-          package-manager-cache: false
-
+      # Slack from this job, because its outputs and artifacts are public too. The
+      # step runs when the scan failed, and posts when the scan wrote a location.
       - name: Post where the verified secrets are to Slack
+        id: locations
         if: failure()
-        env:
-          SLACK_NOTICE: verified-secrets
-          LOCATIONS_FILE: ${{ runner.temp }}/trufflehog-locations.txt
-          SECURITY_SLACK_WEBHOOK_URL: ${{ secrets.SECURITY_SLACK_WEBHOOK_URL }}
-        run: node .github/scripts/security-slack.ts
+        uses: permitio/actions/slack-notify@6b18f2be28883bd66ee2efdf44cdf98fa789cc4d # v1.0.0
+        with:
+          webhook-url: ${{ secrets.SECURITY_SLACK_WEBHOOK_URL }}
+          if-no-webhook: warn
+          message: verified-secrets
+          steps: ${{ toJSON(steps) }}
+          config: |
+            {
+              "file": "{env.RUNNER_TEMP}/trufflehog-locations.txt",
+              "count": "{steps.scan.outputs.verified}",
+              "when-not-posted": "Run LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh in a clone to see it."
+            }
 
   # Weekly and manual runs only. A scheduled run has no PR to comment on, so Slack
   # is the only channel that reaches a person, which is why the message carries
   # the findings themselves (packages, counts, versions to upgrade to) rather than
-  # just a verdict.
+  # just a verdict. It is posted when all is clear too.
   notify:
     name: Notify Slack
     runs-on: ubuntu-24.04
@@ -201,16 +199,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .nvmrc
-          package-manager-cache: false
-
-      # The audit job's reports. Missing when its scan did not complete, and then
-      # the message says the audit did not complete; when the audit job says it
-      # wrote them (AUDIT_REPORTS), it says they could not be downloaded.
+      # The audit job's reports. They are missing when its scan did not complete or
+      # when this step fails, and the message says which one it was.
       - name: Download the audit reports
+        id: download
+        if: always()
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -221,26 +214,87 @@ jobs:
       # A failure leaves the counts empty and the message says they were not counted.
       - name: Count the Dependabot queue
         id: queue
+        if: always()
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/dependabot-queue.sh
 
-      # .github/scripts/security-slack.ts builds the message and posts it. Without
-      # SECURITY_SLACK_WEBHOOK_URL (a fork, or a repository that has not set it) it
-      # posts nothing and warns, so a missing webhook reads as unconfigured rather
-      # than as a broken weekly audit.
+      # Without SECURITY_SLACK_WEBHOOK_URL (a fork, or a repository that has not set
+      # it) the action posts nothing and warns, so a missing webhook reads as
+      # unconfigured rather than as a broken weekly audit.
       - name: Post the results to Slack
+        id: post
+        if: always()
+        uses: permitio/actions/slack-notify@6b18f2be28883bd66ee2efdf44cdf98fa789cc4d # v1.0.0
+        with:
+          webhook-url: ${{ secrets.SECURITY_SLACK_WEBHOOK_URL }}
+          if-no-webhook: warn
+          message: security-scan
+          needs: ${{ toJSON(needs) }}
+          steps: ${{ toJSON(steps) }}
+          config: |
+            {
+              "title": "Weekly security scan",
+              "post": "always",
+              "list-by": "package",
+              "parts": [
+                {
+                  "type": "report",
+                  "format": "pnpm-audit",
+                  "title": "pnpm audit",
+                  "job": "audit",
+                  "step": "download",
+                  "file": "{env.RUNNER_TEMP}/audit/pnpm-audit.json"
+                },
+                {
+                  "type": "report",
+                  "format": "osv-scanner",
+                  "title": "osv-scanner",
+                  "job": "audit",
+                  "step": "download",
+                  "lockfile": "pnpm-lock.yaml",
+                  "file": "{env.RUNNER_TEMP}/audit/osv-scanner.json"
+                },
+                {
+                  "type": "trufflehog",
+                  "title": "TruffleHog (verified secrets)",
+                  "job": "trufflehog",
+                  "count": "{needs.trufflehog.outputs.verified}",
+                  "locations": "{needs.trufflehog.outputs.locations_post}",
+                  "when-not-posted": "Run `LOCATIONS_FILE=/dev/stdout .github/scripts/trufflehog-verified.sh` in a clone to see it."
+                },
+                {
+                  "type": "gitleaks",
+                  "title": "gitleaks (whole history)",
+                  "job": "gitleaks",
+                  "count": "{needs.gitleaks.outputs.findings}",
+                  "when-found": "They are in [code scanning]({run.repository-url}/security/code-scanning)."
+                },
+                {
+                  "type": "dependabot-queue",
+                  "title": "Dependabot queue",
+                  "step": "queue",
+                  "open": "{steps.queue.outputs.open}",
+                  "oldest-days": "{steps.queue.outputs.oldest_days}"
+                }
+              ]
+            }
+
+      # The action sets its output `outcome` in every run in which it starts, also
+      # when it fails. Without one nothing was posted, so this step posts that. Nothing
+      # escapes TEXT, so it holds no branch, tag or other text from outside. curl reads
+      # the webhook from a pipe, because other processes can read its command line.
+      - name: Post that the message was not posted
+        if: ${{ always() && steps.post.outputs.outcome == '' }}
         env:
-          SLACK_NOTICE: weekly
-          AUDIT_DIR: ${{ runner.temp }}/audit
-          AUDIT_RESULT: ${{ needs.audit.result }}
-          AUDIT_REPORTS: ${{ needs.audit.outputs.reports }}
-          GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
-          GITLEAKS_FINDINGS: ${{ needs.gitleaks.outputs.findings }}
-          TRUFFLEHOG_RESULT: ${{ needs.trufflehog.result }}
-          TRUFFLEHOG_VERIFIED: ${{ needs.trufflehog.outputs.verified }}
-          DEPENDABOT_OPEN: ${{ steps.queue.outputs.open }}
-          DEPENDABOT_OLDEST_DAYS: ${{ steps.queue.outputs.oldest_days }}
-          SECURITY_SLACK_WEBHOOK_URL: ${{ secrets.SECURITY_SLACK_WEBHOOK_URL }}
-        run: node .github/scripts/security-slack.ts
+          WEBHOOK: ${{ secrets.SECURITY_SLACK_WEBHOOK_URL }}
+          TEXT: >-
+            :rotating_light: Security alert: the weekly security scan of ${{ github.repository }}
+            could not post its results, so nothing is known about this scan.
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jq -n --arg text "$TEXT <$RUN|View the run>" '{text: $text}' |
+            curl --fail --silent --show-error --proto '=https' --max-time 10 --retry 2 \
+              --header 'Content-Type: application/json' --data-binary @- \
+              --config <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
