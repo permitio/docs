@@ -1,0 +1,251 @@
+---
+sidebar_position: 10
+title: Bulk operations with the .NET SDK
+sidebar_label: Bulk operations
+description: "Create, replace, or delete users, tenants, roles, resource instances, role assignments, and relationship tuples in bulk with the .NET SDK."
+---
+
+The bulk methods of the .NET SDK create, replace, or delete many objects in one request to the Permit.io API. This reference is for .NET developers who sync application data into Permit, for example during an initial import.
+
+The examples use a client named `permit`. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The types of the requests are in the namespace `PermitSDK.Api`.
+
+## Bulk methods and their limits \{#limits}
+
+| Method | Effect | Maximum items per call |
+|---|---|---|
+| [`permit.Users.BulkCreateAsync`](#bulk-users) | Creates users. | 3,000 |
+| [`permit.Users.BulkReplaceAsync`](#bulk-users) | Creates or updates users. | 3,000 |
+| [`permit.Users.BulkDeleteAsync`](#bulk-users) | Deletes users. | 3,000 |
+| [`permit.Tenants.BulkCreateAsync`](#bulk-tenants) | Creates tenants. | 2,000 |
+| [`permit.Tenants.BulkDeleteAsync`](#bulk-tenants) | Deletes tenants, and all their related data. | 2,000 |
+| [`permit.ResourceInstances.BulkReplaceAsync`](#bulk-resource-instances) | Creates or replaces resource instances. | 3,000 |
+| [`permit.ResourceInstances.BulkDeleteAsync`](#bulk-resource-instances) | Deletes resource instances. | 3,000 |
+| [`permit.RoleAssignments.BulkAssignAsync`](#bulk-role-assignments) | Assigns roles. | 2,000 |
+| [`permit.RoleAssignments.BulkUnassignAsync`](#bulk-role-assignments) | Unassigns roles. | 2,000 |
+| [`permit.RelationshipTuples.BulkCreateAsync`](#bulk-relationship-tuples) | Creates relationship tuples. | 1,000 |
+| [`permit.RelationshipTuples.BulkDeleteAsync`](#bulk-relationship-tuples) | Deletes relationship tuples. | 1,000 |
+| [`permit.Roles.BulkReplaceAsync`](#bulk-roles) | Creates or replaces roles. | 2,000 |
+
+The SDK sends all items of a call in one request and doesn't split them. When a call holds more items than the limit, the Permit API rejects the whole request with HTTP 403, and the call throws a `PermitForbiddenException`. For relationship tuples, the status is 422, and the call throws a `PermitValidationException`. The limits come from [Bulk limits](/how-to/bulk-operations#bulk-limits), and bulk calls count toward the [API rate limits](/api/api-with-cli#rate-limiting).
+
+When the Permit API refuses a bulk call, it changes nothing.
+
+## Split a large set into several calls \{#split-a-large-set}
+
+Use `Chunk` of .NET. This example creates or updates 10,000 users in four requests:
+
+```csharp
+using PermitSDK.Api;
+
+var users = Enumerable.Range(1, 10_000).Select(number => new UserCreate { Key = $"user-{number}" });
+foreach (var chunk in users.Chunk(3000))
+{
+    await permit.Users.BulkReplaceAsync(chunk);
+    Console.WriteLine($"synced {chunk.Length} users");
+}
+```
+
+The example prints `synced 3000 users` three times, and then `synced 1000 users`.
+
+## Bulk users \{#bulk-users}
+
+`Users.BulkReplaceAsync` creates the users that the environment doesn't have and updates the others, as [`Users.SyncAsync`](/sdk/dotnet/user/SyncUser) does for one user. A user keeps the properties that the item leaves out, and keeps all roles. List each key once:
+
+```csharp
+using PermitSDK.Api;
+
+await permit.Users.BulkReplaceAsync([
+    new UserCreate
+    {
+        Key = "john@permit.io",
+        Email = "john@permit.io",
+        RoleAssignments = [new UserRoleCreate { Role = "editor", Tenant = "acme" }],
+    },
+    new UserCreate { Key = "sam@permit.io", FirstName = "Sam" },
+]);
+```
+
+`Users.BulkCreateAsync` takes the same list. When one of the users exists already, it throws a `PermitConflictException` and creates none.
+
+`Users.BulkDeleteAsync` takes the keys or IDs of the users, and skips those that don't exist:
+
+```csharp
+await permit.Users.BulkDeleteAsync(["john@permit.io", "sam@permit.io"]);
+```
+
+## Bulk tenants \{#bulk-tenants}
+
+`Tenants.BulkCreateAsync` takes a list of `TenantCreate`, with the same properties as [`Tenants.CreateAsync`](/sdk/dotnet/tenant/CreateTenant#payload). When one of the tenants exists already, it creates none:
+
+```csharp
+using PermitSDK.Api;
+
+await permit.Tenants.BulkCreateAsync([
+    new TenantCreate { Key = "acme", Name = "Acme" },
+    new TenantCreate { Key = "example-corp", Name = "Example Corp" },
+]);
+```
+
+`Tenants.BulkDeleteAsync` takes the keys or IDs of the tenants. When one of them doesn't exist, it throws a `PermitNotFoundException` and deletes none:
+
+```csharp
+await permit.Tenants.BulkDeleteAsync(["acme", "example-corp"]);
+```
+
+:::warning
+`Tenants.BulkDeleteAsync` removes each tenant and all its related data. The .NET SDK has no method to restore a deleted tenant.
+:::
+
+## Bulk resource instances \{#bulk-resource-instances}
+
+`ResourceInstances.BulkReplaceAsync` creates each instance that the environment doesn't have, and replaces the attributes of each one that exists. An instance loses the attributes that the item leaves out, and stays in its tenant. `Resource` and `Tenant` are keys, not IDs:
+
+```csharp
+using PermitSDK.Api;
+
+await permit.ResourceInstances.BulkReplaceAsync([
+    new ResourceInstanceCreate { Key = "report-7", Resource = "document", Tenant = "acme" },
+    new ResourceInstanceCreate
+    {
+        Key = "roadmap",
+        Resource = "document",
+        Tenant = "acme",
+        Attributes = new Dictionary<string, object?> { ["classification"] = "internal" },
+    },
+]);
+```
+
+`ResourceInstances.BulkDeleteAsync` names each instance as `<resource>:<key>`, and skips those that don't exist. Instance IDs don't work in this call:
+
+```csharp
+await permit.ResourceInstances.BulkDeleteAsync(["document:report-7", "document:roadmap"]);
+```
+
+## Bulk role assignments \{#bulk-role-assignments}
+
+`RoleAssignments.BulkAssignAsync` assigns roles in a tenant or on a resource instance, and returns how many role assignments it created. Assignments that existed already don't count:
+
+```csharp
+using PermitSDK.Api;
+
+var report = await permit.RoleAssignments.BulkAssignAsync(
+    [
+        new RoleAssignmentCreate { User = "john@permit.io", Role = "admin", Tenant = "acme" },
+        new RoleAssignmentCreate
+        {
+            User = "sam@permit.io",
+            Role = "editor",
+            Tenant = "acme",
+            ResourceInstance = "document:report-7",
+        },
+    ],
+    MissingUserPolicy.Create
+);
+Console.WriteLine($"created {report.AssignmentsCreated} role assignments");
+```
+
+The second argument, a `MissingUserPolicy`, says what happens to an assignment whose user doesn't exist:
+
+| Value | Effect |
+|---|---|
+| `MissingUserPolicy.Fail` | The call throws a `PermitNotFoundException` and assigns nothing. This is the default. |
+| `MissingUserPolicy.Ignore` | Permit skips the assignment. |
+| `MissingUserPolicy.Create` | Permit creates the user, and then assigns the role. |
+
+`RoleAssignments.BulkUnassignAsync` takes a list of `RoleAssignmentRemove`, in which `User`, `Role`, and `Tenant` are required. It skips assignments that don't exist:
+
+```csharp
+using PermitSDK.Api;
+
+var report = await permit.RoleAssignments.BulkUnassignAsync([
+    new RoleAssignmentRemove { User = "john@permit.io", Role = "admin", Tenant = "acme" },
+]);
+Console.WriteLine($"removed {report.AssignmentsRemoved} role assignments");
+```
+
+## Bulk relationship tuples \{#bulk-relationship-tuples}
+
+`RelationshipTuples.BulkCreateAsync` links resource instances for relationship-based access control (ReBAC) policies. Tuples that exist already stay as they are:
+
+```csharp
+using PermitSDK.Api;
+
+await permit.RelationshipTuples.BulkCreateAsync([
+    new RelationshipTupleCreate
+    {
+        Subject = "folder:finance",
+        Relation = "parent",
+        ObjectKey = "document:report-7",
+        Tenant = "acme",
+    },
+]);
+```
+
+`RelationshipTuples.BulkDeleteAsync` takes a list of `RelationshipTupleDelete`, with the subject, the relation, and the object of each tuple:
+
+```csharp
+using PermitSDK.Api;
+
+await permit.RelationshipTuples.BulkDeleteAsync([
+    new RelationshipTupleDelete
+    {
+        Subject = "folder:finance",
+        Relation = "parent",
+        ObjectKey = "document:report-7",
+    },
+]);
+```
+
+For when `Tenant` is required, see [Create a relationship tuple](/sdk/dotnet/relationship-tuple#create-a-relationship-tuple).
+
+## Bulk roles \{#bulk-roles}
+
+`Roles.BulkReplaceAsync` creates or replaces roles, for example to apply the roles that you keep in code. An item with a `Resource` is a role of that resource:
+
+```csharp
+using PermitSDK.Api;
+
+var result = await permit.Roles.BulkReplaceAsync([
+    new RoleCreateBulk { Key = "viewer", Name = "Viewer", Permissions = ["document:read"] },
+    new RoleCreateBulk
+    {
+        Key = "owner",
+        Name = "Owner",
+        Resource = "document",
+        Permissions = ["read", "update"],
+    },
+]);
+Console.WriteLine($"created: {string.Join(", ", result.Created)}");
+Console.WriteLine($"replaced: {string.Join(", ", result.Updated)}");
+```
+
+The permissions of a role in a tenant have the form `<resource>:<action>`, and those of a resource role are the keys of the actions alone.
+
+:::warning
+A role that exists loses its description, its attributes, and its permissions when the item leaves them out.
+:::
+
+After a call that creates more roles than one page of a list holds, `permit.Roles.ListAllAsync` can miss a role or return one twice, even when nothing changes. Before you act on a missing role, read it with [`permit.Roles.GetAsync`](/sdk/dotnet/role/GetRole).
+
+## Results and errors of bulk calls \{#results-and-errors}
+
+The bulk methods of users, tenants, resource instances, and relationship tuples return nothing about the items. To confirm what a call changed, read the objects with a [list method](/sdk/dotnet/lists-and-pagination).
+
+| Exception | Cause |
+|---|---|
+| `ArgumentException` | The list is empty. The SDK sends no request. |
+| `PermitForbiddenException` | HTTP 403: the call holds more items than the limit, or the API key has no access to the environment. |
+| `PermitConflictException` | HTTP 409: `Users.BulkCreateAsync` or `Tenants.BulkCreateAsync` got an object that exists, or a role assignment names a resource instance that is in another tenant. |
+| `PermitNotFoundException` | HTTP 404: an item names an object that doesn't exist, such as the role of an assignment. |
+| `PermitValidationException` | HTTP 422: a property isn't valid, or the call holds more than 1,000 relationship tuples. `Errors` lists the properties. |
+
+After a server error or a lost reply, the SDK repeats every bulk call except `Users.BulkCreateAsync` and `Tenants.BulkCreateAsync`. When one of these two throws, the objects might exist already. See [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+
+A policy decision point (PDP) gets bulk changes from Permit after the call returns, so a permission check right after a bulk call can miss them. Bulk methods can't wait for the PDP: called through `WithWaitForSync`, they throw an `InvalidOperationException`.
+
+## Related pages
+
+- [Perform bulk operations with the Permit API](/how-to/bulk-operations)
+- [Lists and pagination in the .NET SDK](/sdk/dotnet/lists-and-pagination)
+- [Sync a user with the .NET SDK](/sdk/dotnet/user/SyncUser)
+- [Administer environments with the .NET SDK](/sdk/dotnet/environment-administration)

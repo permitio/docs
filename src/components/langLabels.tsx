@@ -1,7 +1,7 @@
 export function CSharpLabel() {
   return (
     <span>
-      <img className="langLabelImage" src="/img/languages/csharp.svg" style={{ width: 22 }} /> .Net
+      <img className="langLabelImage" src="/img/languages/csharp.svg" style={{ width: 22 }} /> .NET
     </span>
   );
 }

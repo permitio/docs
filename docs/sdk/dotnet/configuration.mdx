@@ -1,0 +1,332 @@
+---
+sidebar_position: 1.2
+title: Configure the .NET SDK
+sidebar_label: Configuration
+description: "Reference for the .NET SDK client: options, environment variables, PDP and API URLs, API key scope, timeouts, certificates, and logging."
+---
+
+`new Permit(options)` and `Permit.FromEnvironment()` create a Permit.io client from options and environment variables. This reference is for .NET developers who set up the client for development and production. It describes version 2 of the SDK. To install the SDK and make a first check, see [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet).
+
+## Client options \{#options}
+
+Set the properties of `PermitClientOptions`. A property that you leave out comes from its environment variable, when the variable is set and not empty, and otherwise from its default. `Permit.FromEnvironment()` takes no options, so it uses the variables and the defaults.
+
+| Option | Environment variable | Default | Description |
+|---|---|---|---|
+| `ApiKey` | `PERMIT_API_KEY` | None | The Permit API key. The client throws an `ArgumentException` without an API key. |
+| `PdpUrl` | `PERMIT_PDP_URL` | `http://localhost:7766` | The URL of the policy decision point (PDP) that evaluates checks. See [Container PDP and Cloud PDP](#pdp). |
+| `ApiUrl` | `PERMIT_API_URL` | `https://api.permit.io` | The URL of the Permit API. |
+| `Project`, `Environment` | None | The scope of the API key | The project and the environment that the calls act on. Set both or neither. See [API key levels and scope](#scope). |
+| `DefaultTenant` | None | `default` | The tenant of a check whose resource names no tenant. See [Default tenant](#default-tenant). |
+| `Context` | None | None | Values that [custom policy code](/integrations/gitops/custom_policy/) can read in every check. |
+| `Timeout` | None | 30 seconds | The longest that a call may take, including its retries. See [Timeouts](#timeouts). |
+| `ApiTimeout` | None | The value of `Timeout` | The timeout of the calls to the Permit API. |
+| `PdpTimeout` | None | The value of `Timeout` | The timeout of the calls to the PDP, such as checks. |
+| `MaxRetries` | None | `3` | How often a failed request is sent again. See [Retries](/sdk/dotnet/errors-and-retries#retries). |
+| `FactsViaPdp` | None | `false` | Sends writes of users, roles, and other facts through a container PDP. See [Facts through the PDP](#facts-via-pdp). |
+| `WaitForSync` | None | The default of the PDP, 10 seconds | How long the container PDP waits for a write to reach it. Needs `FactsViaPdp`. |
+| `SyncPolicy` | None | The default of the PDP, `Ignore` | What a write does when `WaitForSync` passes. Needs `WaitForSync`. |
+| `ConfigureHandler` | None | None | Changes the proxy, the TLS settings, and the connection pool. See [Proxy, certificates, and connections](#connections). |
+
+The logger isn't an option. Pass an `ILoggerFactory` as the last argument of the constructor or of `Permit.FromEnvironment()`. See [Logging](#logging).
+
+## Create a client \{#create-a-client}
+
+This program reads the API key from the `PERMIT_API_KEY` environment variable and sets the PDP URL and the timeout in code:
+
+```csharp
+using PermitSDK;
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        PdpUrl = new Uri("http://localhost:7766"),
+        Timeout = TimeSpan.FromSeconds(10),
+    }
+);
+
+bool allowed = await permit.CheckAsync("john@permit.io", "read", "document");
+Console.WriteLine(allowed ? "Allowed" : "Denied");
+```
+
+A client is safe for concurrent use and holds the connections. Create one client when your application starts, and use it everywhere. In ASP.NET Core and in a worker service, register the client as a singleton:
+
+```csharp web
+using PermitSDK;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton(services =>
+    Permit.FromEnvironment(services.GetRequiredService<ILoggerFactory>())
+);
+```
+
+The application disposes the client when it stops.
+
+### Checks of the configuration \{#option-checks}
+
+The constructor checks the options and sends no request. For a setting that the SDK can't use, the constructor throws an `ArgumentException` that names the option or the environment variable and never holds the API key. The rules are:
+
+- The API key isn't blank, and holds no space or line break.
+- A URL uses `http://` or `https://`, and has no user name, password, query, or fragment. A path after the host, such as `/permit` in `https://proxy.example.com/permit`, is kept and starts every route.
+- A timeout is at least a millisecond and at most a day.
+- `MaxRetries` isn't negative.
+- `DefaultTenant` isn't blank. It can be `null`.
+- `Project` and `Environment` come together, and not with `FactsViaPdp`.
+- `WaitForSync` comes with `FactsViaPdp`, and `SyncPolicy` with `WaitForSync`.
+
+The client copies the options, so a later change of a `PermitClientOptions` has no effect. To check at startup that the Permit API accepts the API key, call [`permit.GetScopeAsync()`](#check-the-api-key).
+
+## Which URL each call uses \{#urls}
+
+The client sends permission queries to the PDP URL, and everything else to the API URL:
+
+| Calls | URL |
+|---|---|
+| The query methods of `permit`, such as `CheckAsync`, `BulkCheckAsync`, `FilterObjectsAsync`, `GetUserPermissionsAsync`, and `GetAuthorizedUsersAsync`, and the methods of `permit.AuthZen` | PDP URL |
+| The methods of the services, such as `permit.Users`, `permit.Roles`, and `permit.Resources`, and `permit.GetScopeAsync` | API URL |
+| The writes in [Facts through the PDP](#facts-via-pdp) | API URL, or the PDP URL with `FactsViaPdp` |
+
+## Container PDP and Cloud PDP \{#pdp}
+
+Set the PDP URL to the PDP that evaluates your checks:
+
+| PDP | PDP URL | Use it for |
+|---|---|---|
+| Container PDP, which you run | `http://localhost:7766`, or the URL of your container | Every policy model, including attribute-based access control (ABAC), and every call of the SDK |
+| Cloud PDP, which Permit runs | `https://cloudpdp.api.permit.io` | Role-based access control (RBAC) and relationship-based access control (ReBAC) policies |
+
+To start a container, see [Run the PDP](/overview/run-pdp). For the policy models and the limits of the Cloud PDP, see [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+A container PDP evaluates the policy of the environment of its own `PDP_API_KEY`. Start the container with the API key of the environment that your application uses. When the container answers with status 401 or 403, the message of the exception says to compare the two keys.
+
+Only a container PDP serves these calls:
+
+- `permit.CheckInAllTenantsAsync`
+- `permit.CheckUrlAsync`
+- `permit.ListLocalRoleAssignmentsAsync` and `permit.ListAllLocalRoleAssignmentsAsync`
+- The writes that `FactsViaPdp` sends to the PDP
+
+With the Cloud PDP, each of these calls throws a `PermitApiException` whose message says that only the PDP container serves the call. See [Container PDP queries](/sdk/dotnet/container-pdp-queries).
+
+## Default tenant \{#default-tenant}
+
+A check of a resource without a `Tenant` uses the client's default tenant. The default tenant is `default`, the key of the default tenant of every environment. A resource with a `Tenant` keeps its own.
+
+- For an application whose users all work in one tenant, set `DefaultTenant` to the key of that tenant.
+- For an application with several tenants, set `DefaultTenant` to `null`. A check without a tenant then throws an `ArgumentException` before the client sends anything, so a forgotten tenant can't get the answer of another tenant.
+
+This client needs a tenant in every check:
+
+```csharp
+using PermitSDK;
+
+using var permit = new Permit(new PermitClientOptions { DefaultTenant = null });
+
+var report = new Resource("document") { Key = "report-7", Tenant = "acme" };
+bool allowed = await permit.CheckAsync("john@permit.io", "read", report);
+```
+
+## API key levels and scope \{#scope}
+
+A Permit API key belongs to an environment, to a project, or to the organization. An application that checks permissions and syncs users uses an environment API key, and needs no scope setting.
+
+A call such as `permit.Users.ListAsync` acts on one environment. The client takes the project and the environment from the options, or from the API key, which the client looks up once with the first call that needs the scope. What you set depends on the API key:
+
+| API key | What to set |
+|---|---|
+| Environment API key | Nothing. The scope of the key is its project and its environment. |
+| Project API key or organization API key | `Project` and `Environment` for the calls that act on an environment |
+
+`Project` and `Environment` are keys or IDs. When neither the client nor the API key names the project or the environment that a call acts on, the call throws an `InvalidOperationException` that names what is missing.
+
+### Act on another environment \{#with-scope}
+
+`permit.WithScope(project, environment)` returns a client for another scope with the same API key. The two clients share their connections and settings, and the first client doesn't change. This example lists the roles of the `staging` environment:
+
+```csharp
+var staging = permit.WithScope("my-project", "staging");
+await foreach (var role in staging.Roles.ListAllAsync())
+{
+    Console.WriteLine(role.Key);
+}
+```
+
+The API key must have access to the scope, so use a project or an organization API key.
+
+:::warning The scope doesn't change which environment the PDP uses
+`WithScope()`, `Project`, and `Environment` apply to calls to the Permit API only. A check acts on the environment of the PDP's API key and throws nothing for the other scope. To check permissions in another environment, create a client with the API key of that environment and the URL of a PDP that serves it.
+:::
+
+### Check the API key at startup \{#check-the-api-key}
+
+`permit.GetScopeAsync()` returns the project and the environment of the API key. Call it after you create the client to find a wrong API key when your application starts, not with the first request:
+
+```csharp
+using PermitSDK;
+
+try
+{
+    var scope = await permit.GetScopeAsync();
+    Console.WriteLine($"project: {scope.Project}, environment: {scope.Environment}");
+}
+catch (PermitUnauthorizedException error)
+{
+    throw new InvalidOperationException("The Permit API doesn't accept the API key.", error);
+}
+```
+
+A client with `Project` and `Environment`, or from `WithScope()`, returns the scope that you gave and sends no request.
+
+## Timeouts \{#timeouts}
+
+A call takes at most its timeout, from its start to its result, across every request, every retry, and every wait between them. The default is 30 seconds. When the timeout passes, the call throws a `PermitTimeoutException`.
+
+| Calls | Timeout |
+|---|---|
+| Calls to the Permit API, such as `permit.Users.GetAsync` | `ApiTimeout`, or `Timeout` without it |
+| Writes that `FactsViaPdp` sends to the PDP | `ApiTimeout`, or `Timeout` without it. The time of `WaitForSync` comes on top. |
+| Every other call to the PDP, such as `permit.CheckAsync` | `PdpTimeout`, or `Timeout` without it |
+
+To open a connection, the client takes at most 10 seconds of that time, even with a longer timeout. A connection that doesn't open in time counts as a failed connection, so the client tries again. After the last retry, the call throws a `PermitConnectionException`. With the default timeout, the 30 seconds pass first, and the call throws a `PermitTimeoutException`. To change the 10 seconds, set `ConnectTimeout` of the handler in [`ConfigureHandler`](#connections).
+
+This client allows half a second for a permission query and 10 seconds for a call to the Permit API:
+
+```csharp
+using PermitSDK;
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        Timeout = TimeSpan.FromSeconds(10),
+        PdpTimeout = TimeSpan.FromMilliseconds(500),
+    }
+);
+```
+
+To give some calls another timeout, use `permit.WithTimeout()`. See [Timeouts and cancellation](/sdk/dotnet/errors-and-retries#timeouts).
+
+## Facts through the PDP \{#facts-via-pdp}
+
+By default, the client writes users, tenants, role assignments, resource instances, and relationship tuples through the Permit API, and the PDP gets each change from Permit after the write returns. A check right after the write can miss the change.
+
+With `FactsViaPdp`, the client sends the writes that a PDP can wait for through your container PDP. The PDP forwards the write to Permit and waits until it has the change before it answers. `WaitForSync` sets how long the PDP waits:
+
+```csharp
+using PermitSDK;
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        PdpUrl = new Uri("http://localhost:7766"),
+        FactsViaPdp = true,
+        WaitForSync = TimeSpan.FromSeconds(10),
+        SyncPolicy = SyncPolicy.Fail,
+    }
+);
+```
+
+With `SyncPolicy.Fail`, a write whose change doesn't reach the PDP in time throws a `PermitApiException` with status 424, although Permit has the change. With `SyncPolicy.Ignore`, the call returns the result of the write.
+
+The container also limits each such request to 60 seconds by default. If that limit passes first, the PDP answers with status 502, and Permit might have applied the write. For the writes that can wait and a full example, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+
+## Proxy, certificates, and connections \{#connections}
+
+The client creates its own connections with the `SocketsHttpHandler` of .NET. It uses the proxy of the system or of the `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` environment variables, except for a PDP on the same machine. It checks the certificate of each `https` server, and never follows a redirect.
+
+To change the proxy, the TLS settings, or the connection pool, set `ConfigureHandler`. The client calls the function twice when you create it: first for the connections to the Permit API, and then for those to the PDP. This client sends its requests through a proxy:
+
+```csharp
+using System.Net;
+using PermitSDK;
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        ConfigureHandler = handler => handler.Proxy = new WebProxy("http://proxy.example.com:3128"),
+    }
+);
+```
+
+The client has no option to add headers of your own to its requests. If your network needs such a header, for example in front of a PDP, let a proxy or a gateway add it.
+
+### Trust a private certificate authority \{#certificates}
+
+The client trusts the certificate authorities (CAs) that the system trusts. To trust a private CA, such as the CA of a PDP that serves `https`, add the CA to the trust store of the machine or of the container image. When you can't change the trust store, give the client a list with the private CA and the CAs of the system:
+
+```csharp
+using System.Security.Cryptography.X509Certificates;
+using PermitSDK;
+
+var trust = new X509ChainPolicy
+{
+    TrustMode = X509ChainTrustMode.CustomRootTrust,
+    RevocationMode = X509RevocationMode.NoCheck,
+};
+trust.CustomTrustStore.Add(X509CertificateLoader.LoadCertificateFromFile("private-ca.pem"));
+using (var system = new X509Store(StoreName.Root, StoreLocation.LocalMachine, OpenFlags.ReadOnly))
+{
+    trust.CustomTrustStore.AddRange(system.Certificates);
+}
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        PdpUrl = new Uri("https://pdp.example.com"),
+        ConfigureHandler = handler => handler.SslOptions.CertificateChainPolicy = trust,
+    }
+);
+```
+
+`X509RevocationMode.NoCheck` is what .NET uses for a connection without a policy of its own. Leave it out when your private CA publishes revocation lists.
+
+:::warning Keep the certificate check on
+Don't set a `RemoteCertificateValidationCallback` that returns `true`. The client would then send your API key to any server that answers in place of the PDP or the Permit API.
+:::
+
+## Logging \{#logging}
+
+The client logs nothing without a logger factory. Pass an `ILoggerFactory` to turn on logs. In ASP.NET Core, the singleton in [Create a client](#create-a-client) passes the factory of the application. The category of every line is `PermitSDK`, so you can set its level in `appsettings.json`:
+
+```json
+{
+  "Logging": {
+    "LogLevel": {
+      "Default": "Information",
+      "PermitSDK": "Debug"
+    }
+  }
+}
+```
+
+| Level | What the client logs |
+|---|---|
+| `Debug` | One line for each attempt of a request, with the operation, the server, the status, the number of the attempt, and the time in milliseconds. The line never holds a key of your objects, a header, or a body. |
+| `Warning` | A warning when you create the client, if the API URL uses `http://` to another machine, or if `FactsViaPdp` is set with the URL of the Cloud PDP. |
+
+A line for a check looks like this one:
+
+```text
+CheckAsync to the Pdp: status 200, attempt 1, 4 ms
+```
+
+### What the client keeps out of logs and exceptions \{#redaction}
+
+The client replaces your API key, every other Permit API key, and the value of an `Authorization` header with `[REDACTED]` in its log lines and in its exceptions. It does the same with the credentials that a call sends, such as the secret of a proxy config, and with the user name and the password in a URL. When a proxy refuses a connection, for example, the message names the proxy as `http://[REDACTED]@proxy.example.com:3128/`. When the .NET exception behind a failure holds one of these texts, `InnerException` is `null`.
+
+A property that holds a credential in a reply, such as the secret of an API key that you create, has the type `Secret`. A `Secret` prints as `[REDACTED]`. Call its `Reveal()` method to get the value.
+
+The client doesn't replace other data that its calls return, such as the attributes of your users, even an attribute named `password`.
+
+## Dispose the client \{#dispose}
+
+`permit.Dispose()` closes the connections and ends the calls in progress. A call on a disposed client throws an `ObjectDisposedException`. Dispose the client when your application stops, not after each request.
+
+A client from `permit.WithScope()` or `permit.WithTimeout()` shares the connections of the first one. Disposing such a client ends only its own calls, and disposing the first one ends the calls of all of them.
+
+## Next steps
+
+- [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+- [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core).
+- [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production).
+- [PermitClientOptions in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.PermitClientOptions.html).

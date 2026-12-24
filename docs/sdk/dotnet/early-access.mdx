@@ -1,0 +1,216 @@
+---
+sidebar_position: 14
+title: Early access APIs in the .NET SDK
+sidebar_label: Early access APIs
+description: "Use the early access APIs of Permit from .NET: access requests, operation approvals, Permit Elements configurations and logins, and Policy Guards."
+---
+
+The .NET SDK has typed methods for the parts of the Permit.io API that are in early access: access requests, operation approvals, the configurations of Permit Elements, and Policy Guards. This reference is for .NET developers who build approval flows, set up Permit Elements (embeddable UI components) from code, or lock permissions across projects.
+
+The examples use a client named `permit`. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The types of the requests are in the namespace `PermitSDK.Api`. No call on this page needs a policy decision point (PDP).
+
+## What early access means for the .NET API \{#what-early-access-means}
+
+Permit marks some API endpoints as early access (EAP) in the [API reference](https://api.permit.io/v2/redoc). Permit can change these endpoints before they are generally available, and the methods of the SDK can change with them in a minor release. Before you depend on an early access method in production, test it with the SDK version that you deploy, and handle its exceptions.
+
+These parts of the SDK call early access endpoints:
+
+| Part | What it does | API key and identity |
+|---|---|---|
+| [`permit.AccessRequests`](#access-requests) | Creates, lists, and reviews access requests. | An environment API key. Each call names the user that it acts as. |
+| [`permit.Elements`](#elements-login), except `LoginAsUserAsync` | Creates, lists, and reviews access requests and operation approvals as a logged-in user. | The token of the user's login replaces the API key. |
+| [`permit.ElementsConfigs`](#elements-configs) | Manages the configurations of Permit Elements. | An environment API key. |
+| [`permit.PolicyGuards`](#policy-guards) | Manages Policy Guards. | An organization API key. |
+
+Four lists of `permit.Groups` are in early access too. See [Manage groups with the .NET SDK](/sdk/dotnet/groups). The help text of each method in the [.NET SDK reference](https://permitio.github.io/permit-dotnet/) says when it is in early access.
+
+The first three parts act on one environment. With a project or organization API key, [select the environment](/sdk/dotnet/environment-administration#select-an-environment) with `WithScope`.
+
+## Access requests \{#access-requests}
+
+A user who lacks a role can request it. When a reviewer approves the request, Permit assigns the role to the user. The requests belong to an Elements configuration of the type `ElementsType.ApprovalFlow`, which you create in the Permit dashboard or with [`permit.ElementsConfigs`](#elements-configs). For the flow in an application, see [Access Request element](/embeddable-uis/element/access-request).
+
+Each method of `permit.AccessRequests` takes the key of the configuration, the user that the call acts as, and the tenant first. The user must have a role in the tenant. The permission level of that role in the configuration decides what the user can do.
+
+In this example, `john@permit.io` requests the role `editor`, and `sam@permit.io` approves the request. Replace `access-requests` with the key of your configuration:
+
+```csharp
+using PermitSDK;
+using PermitSDK.Api;
+
+const string Config = "access-requests";
+var details = new AccessRequestCreateDetails { Tenant = "acme", Role = "editor" };
+var wanted = new AccessRequestUserCreate { Details = details, Reason = "I edit the reports" };
+var request = await permit.AccessRequests.CreateAsync(Config, "john@permit.io", "acme", wanted);
+
+try
+{
+    var review = new AccessRequestReview { ReviewerComment = "Approved for the launch" };
+    var approved = await permit.AccessRequests.ApproveAsync(
+        Config,
+        "sam@permit.io",
+        "acme",
+        request.Id,
+        review
+    );
+    Console.WriteLine($"{approved.Id} {approved.Status}");
+}
+catch (PermitForbiddenException)
+{
+    Console.WriteLine("sam@permit.io can't review the request");
+}
+```
+
+The example prints the ID of the request and `approved`. `DenyAsync` refuses a request, and `CancelAsync` withdraws it. `ListAsync` and `ListAllAsync` read the requests that the user can see. See [`AccessRequestsService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.AccessRequestsService.html).
+
+:::warning
+`permit.AccessRequests` uses your API key and trusts the user key that you pass. Take the user from the authenticated session of your application, never from the body or the query of a request. Otherwise a user can act as a reviewer.
+:::
+
+## Log a user in to Permit Elements \{#elements-login}
+
+The other methods of `permit.Elements` act as a user who is logged in to Permit Elements. Call `LoginAsUserAsync` with the user and the tenant, and pass the `ElementsToken` of the result to those methods:
+
+```csharp
+using PermitSDK;
+
+var login = await permit.Elements.LoginAsUserAsync("sam@permit.io", "acme");
+if (login.ElementsToken is not { } token)
+{
+    throw new InvalidOperationException($"Elements login failed: {login.ErrorCode} {login.Error}");
+}
+
+var options = new ElementsAccessRequestListOptions { Tenant = "acme" };
+var requests = permit.Elements.ListAllAccessRequestsAsync("access-requests", token, options);
+await foreach (var request in requests)
+{
+    Console.WriteLine($"{request.Id} {request.Status}");
+}
+```
+
+The example prints one line for each access request that the user can see.
+
+- **Check the result of the login.** When Permit refuses a login, `LoginAsUserAsync` doesn't throw. The result has no token, and `Error` and `ErrorCode` say why, for example because the user has no role in the tenant.
+- **Use an environment API key with write or admin access.** For a project or organization API key, the login fails.
+- **Log in again when the token expires.** A call with an expired token throws a `PermitUnauthorizedException`.
+
+The token replaces your API key in each call, so the Permit API enforces what the user can do. `ElementsToken`, `Token`, and `RedirectUrl` have the type `Secret`, which prints `[REDACTED]`.
+
+To log a user in to an element in the browser, see [Log users in to Permit Elements](/embeddable-uis/element-login).
+
+## Operation approvals \{#operation-approvals}
+
+An operation approval lets a user perform one sensitive operation on a resource instance after a reviewer approves it. When the reviewer approves, Permit assigns the role `_Approved_` on the instance to the user, who keeps it until you unassign it. For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+
+The methods need the [token of a login](#elements-login) and a configuration of the type `ElementsType.OperationApproval`. This function requests an approval for the transfer `transfer-1` as one user, makes `sam@permit.io` a reviewer, and approves the request as the reviewer:
+
+```csharp
+using PermitSDK;
+using PermitSDK.Api;
+
+static async Task ApproveTransferAsync(Permit permit, Secret requester, Secret reviewer)
+{
+    const string Config = "transfer-approvals";
+    var details = new OperationApprovalCreateDetails
+    {
+        Tenant = "acme",
+        Resource = "transfer",
+        ResourceInstance = "transfer-1",
+    };
+    var wanted = new OperationApprovalUserCreate { Details = details, Reason = "Pay supplier" };
+    var approval = await permit.Elements.CreateOperationApprovalAsync(Config, requester, wanted);
+    var role = new RoleAssignmentCreate
+    {
+        User = "sam@permit.io",
+        Role = "_Reviewer_",
+        Tenant = "acme",
+        ResourceInstance = "transfer:transfer-1",
+    };
+    await permit.RoleAssignments.AssignAsync(role);
+    var review = new OperationApprovalReview { ReviewerComment = "Checked the invoice" };
+    await permit.Elements.ApproveOperationApprovalAsync(Config, reviewer, approval.Id, review);
+}
+```
+
+`requester` is the token of the user who wants to make the transfer, and `reviewer` is the token of `sam@permit.io`. If the resource instance doesn't exist, `CreateOperationApprovalAsync` creates it.
+
+A reviewer needs the role `_Reviewer_` on the resource instance, and a user can't approve their own request. Otherwise the call throws a `PermitForbiddenException`. `ListAllOperationApprovalsAsync` returns the approvals that the user of the token can review. For every method, see [`ElementsService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.ElementsService.html).
+
+## Elements configurations \{#elements-configs}
+
+An Elements configuration holds the settings of one element: its type, the [permission level](/embeddable-uis/permission-levels) of each role, and its webhook. This example creates a User Management element in which the role `admin` has Level 1, and users with the role `admin` can assign the role `viewer`:
+
+```csharp
+using PermitSDK.Api;
+
+var config = await permit.ElementsConfigs.CreateAsync(
+    new ElementsConfigCreate
+    {
+        Key = "team-members",
+        Name = "Team members",
+        ElementsType = ElementsType.UserManagement,
+        RolesToLevels = new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["LEVEL_1"] = ["admin"],
+            ["LEVEL_4"] = ["viewer"],
+        },
+        Settings = new Dictionary<string, object?>(),
+    }
+);
+Console.WriteLine($"created {config.Key} {config.Id}");
+```
+
+The roles must exist in the environment. The levels are `LEVEL_1`, `LEVEL_2`, `LEVEL_3`, `LEVEL_4`, and `HIDDEN`. The result of `CreateAsync` doesn't have the roles in `RolesToLevels`, so read them with `GetAsync`.
+
+To send the events of the element to your backend, set `Webhook` to a `WebhookCreateWithElements` with the HTTPS `Url` of your endpoint and a `BearerToken`. See [Element webhooks](/embeddable-uis/webhooks). For every method, see [`ElementsConfigsService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.ElementsConfigsService.html).
+
+## Policy Guards \{#policy-guards}
+
+A Policy Guard applies the same permission rules to every environment of several projects and locks those permissions. A scope names the projects, and its rules name the permissions. An organization has at most one scope.
+
+:::warning
+While a project is in a scope, a change to a permission that a rule covers fails with HTTP 403, and you can't delete the project or its environments. For the full list of what Permit locks, see [How Permit applies a Policy Guard](/how-to/policy-guard/policy_guard#how-permit-applies-a-policy-guard).
+:::
+
+`permit.PolicyGuards` needs an organization API key. This example creates a scope for the project `my-project`, and lets the role `viewer` read documents in every environment of the project:
+
+```csharp
+using PermitSDK.Api;
+
+var project = new PolicyGuardScopeDetailCreate { ProjectId = "my-project" };
+var scope = await permit.PolicyGuards.CreateScopeAsync(
+    new PolicyGuardScopeCreate { Key = "baseline", PolicyGuardScopeDetails = [project] }
+);
+var rule = new PolicyGuardRuleCreate
+{
+    ResourceKey = "document",
+    ActionKey = "read",
+    RoleKey = "viewer",
+    IsAllowed = true,
+};
+var wait = TimeSpan.FromSeconds(5);
+var task = await permit.PolicyGuards.CreateRuleAsync(scope.Key, rule, wait);
+Console.WriteLine($"the task that applies the rule: {task.Status}");
+```
+
+Permit applies a rule in a background task. `wait` is the longest time that the call waits for the task, up to 60 seconds. If the task takes longer, `Status` is `TaskResultStatus.Processing`. The SDK has no method that reads the result of a Policy Guard task later, so check the permissions in the guarded environments.
+
+`AssociateProjectAsync` adds a project to a scope, and `DisassociateProjectAsync` removes it. Deleting a rule or a scope doesn't take away the permissions that the rules gave. For every method, see [`PolicyGuardsService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.PolicyGuardsService.html).
+
+## Errors of early access calls \{#errors}
+
+| Exception | Cause |
+|---|---|
+| `PermitUnauthorizedException` | HTTP 401: for `permit.AccessRequests`, the user or the tenant doesn't exist, or the user has no role in the tenant. For a token, it expired or isn't an `ElementsToken`. |
+| `PermitForbiddenException` | HTTP 403: the permission level or the role of the user doesn't allow the action, the request isn't pending, or the API key has the wrong level. |
+| `PermitNotFoundException` | HTTP 404: the configuration, role, request, or scope doesn't exist. |
+| `PermitConflictException` | HTTP 409: the user has an open request with the same details, the configuration key or the rule exists, or the organization has a scope. |
+| `ArgumentException` | A key or an ID in the call is blank or holds a character that a URL path can't hold, such as `/`. The SDK sends no request. |
+
+The SDK doesn't repeat a review after a server error or a lost reply. Read the status of the request before you send the review again. For every exception and the retry rules, see [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+
+## Related pages
+
+- [Permit Elements overview](/embeddable-uis/overview)
+- [Policy Guard API guide](/how-to/policy-guard/policy_guard_api)
+- [Administer an environment with the .NET SDK](/sdk/dotnet/environment-administration)
