@@ -19,7 +19,7 @@ The flow has three parts:
 
 | Part | Where it runs | What it does |
 |---|---|---|
-| Permission check route | Your backend (Next.js API route) | Receives a list of actions and resources, calls `permit.check()` for each one against the policy decision point (PDP), and returns one boolean per item. |
+| Permission check route | Your backend (Next.js API route) | Receives a list of actions and resources, calls `permit.bulkCheck()` once against the policy decision point (PDP), and returns one boolean per item. |
 | `AbilityLoader` | Your frontend (React) | Uses `permit-fe-sdk` to call the permission check route once for all four tiles, and stores the results. |
 | Conditional rendering | Your frontend (React) | Calls the frontend client's `check()` for each tile and renders the tile when the stored result is `true`. |
 
@@ -28,9 +28,17 @@ The flow has three parts:
 - A Permit.io account and an environment API key. See [Get your API key](/overview/get-api-key).
 - A running PDP that your backend can reach at `http://localhost:7766`. See [Run the PDP](/overview/run-pdp).
 - A Next.js (React) app to render the dashboard in.
-- The `permitio` package installed in your backend, which needs Node.js 22.13.0 or later, and the `permit-fe-sdk` and `@casl/ability` packages installed in your frontend.
+- Node.js 22.x from 22.13.0, 24.x, or 26 and later. Use a bundler that supports ESM and package exports.
 - An authentication provider that gives your app the signed-in user's ID. This example uses [Clerk](https://clerk.com/).
 - The signed-in users synced to Permit with the `Viewer` role assigned. See [Sync users](/how-to/sync-users).
+
+Install the browser and server packages in your Next.js project.
+
+```bash
+npm install permit-fe-sdk@2.0.0 permitio@3.1.0
+```
+
+If you upgrade from 1.7.4, swap the last two arguments of four-argument `check()` calls. Use `check(action, resource, resourceAttributes, userAttributes)` in 2.x. Three-argument calls keep resource attributes third. See the [2.x migration guide](https://github.com/permitio/permit-fe-sdk/blob/2.0.0/MIGRATION.md) for changes to headers and service imports.
 
 ## 1. Create a resource for each UI component \{#modeling-basic-roles-and-resources}
 
@@ -73,6 +81,8 @@ Use [Clerk's `getAuth()`](https://clerk.com/docs/reference/nextjs/pages-router/g
 ```js title="pages/api/permit-check.js"
 import { clerkClient, getAuth } from "@clerk/nextjs/server";
 import { Permit } from "permitio";
+
+const resources = ["Products", "Product_Configurators", "Project_Builder", "Topics_for_you"];
 const permit = new Permit({
   token: process.env.PERMIT_API_KEY,
   pdp: process.env.PERMIT_PDP_URL,
@@ -84,18 +94,27 @@ export default async function handler(req, res) {
   if (!userId) return res.status(401).end();
   if (req.query.user !== userId) return res.status(403).end();
   const checks = req.body?.resourcesAndActions;
-  if (!Array.isArray(checks)) return res.status(400).end();
+  if (!Array.isArray(checks) || !checks.length || checks.length > resources.length) {
+    return res.status(400).end();
+  }
+  if (checks.some((item) => item?.action !== "view" || !resources.includes(item.resource))) {
+    return res.status(400).end();
+  }
   const { publicMetadata } = await (await clerkClient()).users.getUser(userId);
   const { country, channel } = publicMetadata;
   const user = { key: userId, attributes: { country, channel } };
-  const permittedList = await Promise.all(checks.map(({ action, resource }) =>
-    permit.check(user, action, { type: resource, tenant: "default" })
-  ));
+  const queries = checks.map(({ action, resource }) => ({
+    user,
+    action,
+    resource: { type: resource, tenant: "default" },
+  }));
+  const permittedList = await permit.bulkCheck(queries);
+  res.setHeader("Cache-Control", "private, no-store");
   return res.status(200).json({ permittedList });
 }
 ```
 
-Set the two environment variables the route reads:
+Set both environment variables on the server. This example uses the `default` tenant. For a multi-tenant app, derive the tenant from the authenticated session. Enforce permissions again on every protected API request.
 
 | Variable | Value |
 |---|---|
@@ -130,65 +149,66 @@ With `view` granted on `Topics_for_you` and not on `Products`, the route respond
 
 ## 4. Load the user's permissions with the AbilityLoader \{#creating-the-abilityloader}
 
-The `AbilityLoader` component runs after the user signs in. It reads the user ID from Clerk, initializes `permit-fe-sdk` with the route from [step 3](#creating-an-api-endpoint-to-handle-permission-checks) as `backendUrl`, and calls `loadLocalStateBulk()` once with every action and resource the dashboard checks. `permit-fe-sdk` stores the results, so later checks don't call the backend. The component also converts the results into CASL rules and shares them through a React context. For the full CASL setup, see [Integrate CASL with Permit](/integrations/feature-flagging/casl).
+The `AbilityLoader` component runs after the user signs in. It reads the user ID from Clerk, initializes `permit-fe-sdk` with the route from [step 3](#creating-an-api-endpoint-to-handle-permission-checks) as `backendUrl`, and calls `loadLocalStateBulk()` once with every action and resource the dashboard checks. `permit-fe-sdk` stores the results, so later checks don't call the backend. The component shares the client through React context.
 
 Use the same key for `loggedInUser`, your Clerk user ID, and the user synced to Permit. Any authentication provider works if it gives your app that key.
 
-The examples use `permit-fe-sdk` 1.7.2. This version shares cached answers across calls to `Permit()` on a page. Mount one loader and call `reset()` before loading a different user's permissions. Otherwise, a second `loadLocalStateBulk()` can return without requesting new decisions.
+In `permit-fe-sdk` 2.x each client has its own cache. Create one client per session. Keep the client that loaded the permissions for subsequent checks.
 
 Add the next three blocks to `components/AbilityLoader.jsx`.
 
 ```jsx title="components/AbilityLoader.jsx"
 import { createContext, useEffect, useState } from "react";
-import { useUser } from "@clerk/nextjs";
-import { Ability } from "@casl/ability";
+import { useAuth } from "@clerk/nextjs";
 import { Permit } from "permit-fe-sdk";
 
 const TILE_RESOURCES = ["Products", "Product_Configurators", "Project_Builder", "Topics_for_you"];
 export const AbilityContext = createContext(null);
 ```
 
-One `loadLocalStateBulk()` call covers all four resource keys from [step 1](#modeling-basic-roles-and-resources). Keep the client that loaded the results.
+One `loadLocalStateBulk()` call covers all four resource keys from [step 1](#modeling-basic-roles-and-resources).
 
 ```js
-async function getAbility(userId, signal) {
-  const permit = Permit({
-    loggedInUser: userId,
-    backendUrl: "/api/permit-check",
-    axiosConfig: { signal },
-  });
-  permit.reset();
-  const checks = TILE_RESOURCES.map((resource) => ({ action: "view", resource }));
-  await permit.loadLocalStateBulk(checks);
-  return { userId, permit, ability: new Ability(permit.getCaslJson()) };
-}
+const checks = TILE_RESOURCES.map((resource) => ({ action: "view", resource }));
 ```
 
-React renders the consumers again when the context changes. Until the request succeeds for the signed-in user, the context is `null`. If the user changes during a request, the cleanup aborts it.
+Set `backendUrl` to the route you created. When the session changes, abort the request and reset the old client. The loader hides the controls until the current session has a result.
+
+If a request fails or the response lacks one boolean per check, the SDK denies the batch and rejects the promise. Keep controls hidden on error. You can retry a failed load. After a successful load, call `reset()` before loading a different list on the same client.
 
 ```jsx
 export function AbilityLoader({ children }) {
-  const { user } = useUser();
-  const userId = user?.id;
+  const { userId, sessionId } = useAuth();
   const [access, setAccess] = useState(null);
 
   useEffect(() => {
     setAccess(null);
-    if (!userId) return;
+    if (!userId || !sessionId) return;
     const controller = new AbortController();
     const { signal } = controller;
+    const permit = Permit({
+      loggedInUser: userId,
+      backendUrl: "/api/permit-check",
+      axiosConfig: { signal, timeout: 5000 },
+    });
 
-    getAbility(userId, signal)
-      .then((result) => {
-        if (!signal.aborted) setAccess(result);
+    permit
+      .loadLocalStateBulk(checks)
+      .then(() => {
+        if (signal.aborted) return;
+        setAccess({ userId, sessionId, permit });
       })
       .catch(() => {
         if (!signal.aborted) console.error("Could not load permissions");
       });
-    return () => controller.abort();
-  }, [userId]);
+    return () => {
+      controller.abort();
+      permit.reset();
+    };
+  }, [userId, sessionId]);
 
-  const value = access?.userId === userId ? access : null;
+  const current = access?.userId === userId && access?.sessionId === sessionId;
+  const value = current ? access : null;
   return <AbilityContext.Provider value={value}>{children}</AbilityContext.Provider>;
 }
 ```
@@ -199,7 +219,7 @@ Wrap the dashboard in `AbilityLoader` inside your `ClerkProvider`. The tiles sta
 
 ## 5. Render tiles based on the stored permissions \{#conditionally-rendering-the-ui}
 
-Read the loaded client from the context. The frontend client's `check()` reads a stored answer without calling the backend. Pass an empty object for the resource attributes because the bulk request doesn't supply any. A missing decision defaults to `false`.
+Read the loaded client from the context. The frontend client's `check()` reads a stored answer without calling the backend. A missing decision defaults to `false`.
 
 ```jsx title="components/Dashboard.jsx"
 import { useContext } from "react";
@@ -212,16 +232,16 @@ export function Dashboard() {
 
   return (
     <div className="flex flex-col">
-      {permit.check("view", "Products", {}) && <div>Products</div>}
-      {permit.check("view", "Product_Configurators", {}) && <div>Product Configurators</div>}
-      {permit.check("view", "Project_Builder", {}) && <div>Project Builder</div>}
-      {permit.check("view", "Topics_for_you", {}) && <div>Topics for you</div>}
+      {permit.check("view", "Products") && <div>Products</div>}
+      {permit.check("view", "Product_Configurators") && <div>Product Configurators</div>}
+      {permit.check("view", "Project_Builder") && <div>Project Builder</div>}
+      {permit.check("view", "Topics_for_you") && <div>Topics for you</div>}
     </div>
   );
 }
 ```
 
-In `permit-fe-sdk` 1.7.2, the TypeScript declaration labels the third argument `userAttributes`, but the implementation uses it for resource attributes. When a bulk request includes resource attributes, pass the same attributes to `check()` or the lookup can miss the stored result.
+If you send attributes in the browser request, pass the same values to `check()`. See [Check ABAC permissions with attributes](/integrations/feature-flagging/casl#working-with-rbac--abac).
 
 ## 6. Verify the dashboard
 
@@ -272,7 +292,7 @@ The `Viewer` role shows the same tiles to every viewer. To show a tile to some v
 The steps for creating a user set and granting permissions to it are in [Building Your First ABAC Policy](/how-to/build-policies/abac/building-abac-policy).
 
 :::note The attribute values live in your identity provider, not in Permit
-Declaring `country` and `channel` as user attributes does not require you to store their values in Permit. The permission check route reads them from Clerk and passes them to `permit.check()` as the user's attributes. The PDP evaluates the policy with the values from the request. See [Pass just-in-time (JIT) attributes](/how-to/enforce-permissions/check#just-in-time-jit-attributes).
+Declaring `country` and `channel` as user attributes does not require you to store their values in Permit. The permission check route reads them from Clerk and passes them to `permit.bulkCheck()` as the user's attributes. The PDP evaluates the policy with the values from the request. See [Pass just-in-time (JIT) attributes](/how-to/enforce-permissions/check#just-in-time-jit-attributes).
 :::
 
 :::warning The Cloud PDP does not evaluate ABAC policies
