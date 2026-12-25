@@ -100,13 +100,20 @@ export const homeSdks: readonly SdkItem[] = [
     pkg: "github.com/permitio/permit-golang/v2",
     href: "/sdk/golang/quickstart-golang",
   },
-  { name: "Ruby", registry: "Bundler (Git)", pkg: "permit-sdk", href: "/sdk/ruby/quickstart-ruby" },
+  { name: "Ruby", registry: "RubyGems", pkg: "permit-sdk", href: "/sdk/ruby/quickstart-ruby" },
   {
     name: "PHP",
     registry: "Composer",
     pkg: "permitio/permit-php",
     href: "/sdk/php/quickstart-php",
   },
+  {
+    name: "Erlang",
+    registry: "Hex",
+    pkg: "permitio",
+    href: "/sdk/erlang/quickstart-erlang",
+  },
+  { name: "C++", registry: "CMake", pkg: "permit-cpp", href: "/sdk/cpp/quickstart-cpp" },
   {
     name: "Terraform",
     registry: "Terraform provider",
