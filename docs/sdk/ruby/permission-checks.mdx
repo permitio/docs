@@ -1,0 +1,179 @@
+---
+sidebar_position: 1.4
+title: Permission checks with the Ruby SDK
+sidebar_label: Permission checks
+description: "Check one object or many, filter a list, list a user's permissions and tenants, find who has access, check URLs, and send AuthZEN evaluations from Ruby."
+---
+
+The Permit.io Ruby SDK sends each permission check to a policy decision point (PDP). This page is for Ruby developers who need more than one `permit.check` call, for example to filter a list or to show who has access. It describes version 1 of the `permit-sdk` gem.
+
+The examples assume an initialized `Permit::Client` named `permit`, as set up in [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby).
+
+| Question | Method | PDP |
+|---|---|---|
+| May the user do this? | [`permit.check`](#check) | Any |
+| Which of these checks pass? | [`permit.bulk_check`](#bulk-check) | Any |
+| Which objects of this list may the user see? | [`permit.filter_objects`](#filter-objects) | Any |
+| What may the user do? | [`permit.get_user_permissions`](#user-permissions) | Any |
+| In which tenants does the user have a role? | [`permit.get_user_tenants`](#user-tenants) | Any |
+| In which tenants may the user do this? | [`permit.check_in_all_tenants`](#all-tenants) | Container PDP only |
+| Who may do this? | [`permit.get_authorized_users`](#authorized-users) | Any |
+| May the user send this HTTP request? | [`permit.check_url`](#check-url) | Container PDP only |
+| Which role assignments does the PDP hold? | [`permit.get_local_role_assignments`](#local-role-assignments) | Container PDP only |
+| An AuthZEN evaluation or search | [`permit.auth_zen`](#authzen) | Any |
+
+Each of these methods raises a `Permit::Error` when it fails. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries#deny-on-failure).
+
+## Check one object \{#check}
+
+A user is a key, or a hash with a key and attributes. A resource is a string or a hash. `context:` holds data about the request that your policy can read:
+
+```ruby
+user = { key: 'john@permit.io', attributes: { department: 'finance' } }
+report = { type: 'document', key: 'report-7', tenant: 'acme-corp' }
+
+if permit.check(user, 'read', report, context: { ip: '192.0.2.7' })
+  puts 'John may read the report'
+end
+```
+
+| Resource | What the check is about |
+|---|---|
+| `'document'` | The resource type, in the default tenant |
+| `'document:report-7'` | One resource instance, in the default tenant |
+| `{ type: 'document', tenant: 'acme-corp' }` | The resource type, in the tenant `acme-corp` |
+| `{ type: 'document', key: 'report-7', tenant: 'acme-corp' }` | One resource instance, in the tenant `acme-corp` |
+
+- **Tenant.** The PDP counts the roles that the user has in the tenant you name, and doesn't check that the object belongs to it. Take the tenant from your own data, and not from the request of the user. See [Default tenant](/sdk/ruby/configuration#default-tenant).
+- **Attributes.** The attributes of a check count for that check only, and don't change what Permit has stored.
+- **Keys.** A key is a string or a symbol. Any other object raises an `ArgumentError`, so write `user.id.to_s` for the ID of a record.
+- **Field names.** A field that doesn't exist raises an `ArgumentError`, so a misspelled `tenant` doesn't become a check in the default tenant.
+- **Braces.** Write the braces around a hash. Without them, Ruby takes its fields for keywords of `check`, and raises an `ArgumentError`.
+
+## Check many permissions in one request \{#bulk-check}
+
+`permit.bulk_check` sends different checks in one request, and returns the answers in the order of the checks:
+
+```ruby
+may_read, may_delete = permit.bulk_check(
+  [
+    { user: 'john@permit.io', action: 'read', resource: 'document:report-7' },
+    { user: 'john@permit.io', action: 'delete', resource: 'document:report-7' }
+  ]
+)
+```
+
+If the PDP can't answer one of the checks, the whole call raises. `permit.bulk_check([])` returns an empty array, and `[].all?` is `true` in Ruby, so handle an empty list before you call `all?` on the result.
+
+## Filter a list of objects \{#filter-objects}
+
+`permit.filter_objects` returns the entries of a list that the user may act on, with one request. The block returns the resource for each entry:
+
+```ruby
+reports = [{ id: 7, title: 'Budget' }, { id: 8, title: 'Salaries' }]
+
+readable = permit.filter_objects('john@permit.io', 'read', reports) do |report|
+  { type: 'document', key: "report-#{report[:id]}", tenant: 'acme-corp' }
+end
+
+puts readable.map { |report| report[:title] }
+```
+
+The PDP limits the size of a request. Split a list with thousands of entries, for example with `each_slice`.
+
+## List what a user may do \{#user-permissions}
+
+`permit.get_user_permissions` returns a hash with the permissions by object. A key such as `__tenant:acme-corp` stands for a whole tenant:
+
+```ruby
+found = permit.get_user_permissions('john@permit.io', tenants: ['acme-corp'])
+
+found.each do |object, entry|
+  puts "#{object}: #{entry.permissions.join(', ')}"
+end
+```
+
+The filters `tenants:`, `resources:`, and `resource_types:` narrow the result. Leave a filter out to ask for everything. `nil` and an empty array raise an `ArgumentError`. If your list of tenants is empty because the user may see none, don't call the method.
+
+The result holds the permissions from roles. For the permissions that attribute-based access control (ABAC) rules grant, use a container PDP, pass `context: { enable_abac_user_permissions: true }`, and name the types in `resource_types:`, together with `__tenant`. See [Get all permissions of a user](/how-to/enforce-permissions/user-permissions).
+
+## List the tenants of a user \{#user-tenants}
+
+`permit.get_user_tenants` returns the tenants in which the user has a role:
+
+```ruby
+permit.get_user_tenants('john@permit.io').each { |tenant| puts tenant.key }
+```
+
+## Find the tenants in which a user may act \{#all-tenants}
+
+`permit.check_in_all_tenants` returns the tenants in which the PDP allows the action. It needs a container PDP:
+
+```ruby
+tenants = permit.check_in_all_tenants('john@permit.io', 'read', 'document')
+
+puts tenants.map(&:key)
+```
+
+An empty array means that the PDP allows the action in no tenant.
+
+## Find who may act on an object \{#authorized-users}
+
+`permit.get_authorized_users` returns the users who may do an action on a resource. `users` is a hash with the user keys as its keys:
+
+```ruby
+report = { type: 'document', key: 'report-7', tenant: 'acme-corp' }
+
+permit.get_authorized_users('read', report).users.each_key { |user| puts user }
+```
+
+## Check an HTTP request \{#check-url}
+
+`permit.check_url` asks whether a user may send an HTTP request. The [URL mapping rules](/how-to/enforce-permissions/url-mapping/url-mapping-check) of your environment turn the method and the URL into an action and a resource. The PDP denies a URL that no rule matches. The method needs a container PDP:
+
+```ruby
+url = 'https://app.example.com/documents/report-7'
+
+puts 'No access' unless permit.check_url('john@permit.io', 'GET', url, tenant: 'acme-corp')
+```
+
+## Read the role assignments of the PDP \{#local-role-assignments}
+
+`permit.get_local_role_assignments` reads one page of the role assignments that a container PDP holds, and `permit.get_all_local_role_assignments` reads all of them:
+
+```ruby
+permit.get_all_local_role_assignments(tenant: 'acme-corp').each do |assignment|
+  puts "#{assignment.user}: #{assignment.role}"
+end
+```
+
+A role assignment is data and not a decision. To allow an action, call `permit.check`.
+
+## Send AuthZEN evaluations \{#authzen}
+
+`permit.auth_zen` asks the PDP for decisions in the [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/). Use it if your application already works with AuthZEN's subjects, resources, and actions:
+
+```ruby
+decision = permit.auth_zen.evaluation(
+  subject: { type: 'user', id: 'john@permit.io' },
+  action: 'read',
+  resource: { type: 'document', id: 'report-7', tenant: 'acme-corp' }
+)
+
+puts 'John may read the report' if decision.allowed?
+```
+
+:::warning Ask allowed? for the decision
+`evaluation` returns an object, because the reply can also hold a context. In Ruby, an object is always true, so `if decision` runs when the PDP denies the action. Write `if decision.allowed?`, and `all?(&:allowed?)` for the list that `evaluations` returns.
+:::
+
+Name the tenant of each resource, because these calls don't use the default tenant of the client. Without a tenant, a container PDP ignores the roles that the user has in a tenant, and the Cloud PDP checks the resource in the tenant `default`.
+
+`permit.auth_zen` also has `evaluations` for many checks in one request, and the searches `search_subjects`, `search_resources`, and `search_actions`. A result of a search isn't a decision. Send it to `evaluations` before you allow an action.
+
+## Next steps
+
+- [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+- [Manage users and roles with the Ruby SDK](/sdk/ruby/users-and-roles).
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+- [Ruby SDK API reference](https://permitio.github.io/permit-ruby/): every method and its arguments.

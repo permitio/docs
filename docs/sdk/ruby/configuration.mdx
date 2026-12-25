@@ -1,0 +1,187 @@
+---
+sidebar_position: 1.2
+title: Configure the Ruby SDK
+sidebar_label: Configuration
+description: "Reference for the Ruby SDK client: options, environment variables, PDP and API URLs, API key scope, timeouts, proxies, certificates, and logging."
+---
+
+`Permit::Client.new` creates a Permit.io client from keyword arguments and environment variables. This reference is for Ruby developers who set up the client for development and production. It describes version 1 of the `permit-sdk` gem. To install the gem and make a first check, see [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby).
+
+## Client settings \{#options}
+
+Pass these settings to `Permit::Client.new`. A setting that you leave out comes from its environment variable, when the variable is set and not empty, and otherwise from its default.
+
+| Setting | Environment variable | Default | Description |
+|---|---|---|---|
+| `api_key:` | `PERMIT_API_KEY` | None | The Permit API key. `Permit::Client.new` raises an `ArgumentError` without an API key. |
+| `pdp_url:` | `PERMIT_PDP_URL` | `http://localhost:7766` | The URL of the policy decision point (PDP) that evaluates checks. See [Container PDP and Cloud PDP](#pdp). |
+| `api_url:` | `PERMIT_API_URL` | `https://api.permit.io` | The URL of the Permit API. |
+| `timeout:` | None | `30` | The longest that a call may take, in seconds, including its retries. See [Timeouts](#timeouts). |
+| `api_timeout:` | None | The value of `timeout:` | The timeout of the calls to the Permit API, and of the calls that `facts_via_pdp:` sends to the PDP. |
+| `pdp_timeout:` | None | The value of `timeout:` | The timeout of the permission checks. |
+| `max_retries:` | None | `3` | How often a failed request is sent again. See [Retries](/sdk/ruby/errors-and-retries#retries). |
+| `max_backoff:` | None | `5` | The longest wait between two attempts, in seconds. |
+| `project:` and `environment:` | None | The scope of the API key | The project and the environment that the calls to the Permit API act on. See [API key levels and scope](#scope). |
+| `default_tenant:` | None | `'default'` | The tenant of a check whose resource names no tenant. See [Default tenant](#default-tenant). |
+| `context:` | None | Empty | A context that the client sends with every permission check. The client merges it with the context of the call. |
+| `facts_via_pdp:` | None | `false` | Sends the calls for users, tenants, role assignments, resource instances, and relationship tuples through a container PDP. See [Facts through the PDP](#facts-via-pdp). |
+| `wait_for_sync:` and `sync_policy:` | None | The settings of the PDP | How many seconds the container PDP waits for a write to reach it, and what happens after that. Both need `facts_via_pdp: true`. |
+| `ca_file:` | None | The certificates of the system | A PEM file with more certificate authorities to trust. See [Proxies and certificates](#proxies). |
+| `logger:` | None | None | Where the client logs. See [Logging](#logging). |
+
+`nil` for `api_key:`, `pdp_url:`, or `api_url:` raises an `ArgumentError`, so a missing setting doesn't go unnoticed.
+
+## Create a client \{#create-a-client}
+
+This client reads the API key from the `PERMIT_API_KEY` environment variable and sets two values in code:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(pdp_url: 'http://localhost:7766', timeout: 10)
+```
+
+Create one client when your application starts, and share it between threads. The client keeps its connections open for the next call, and works after a `fork`, for example in the workers of Puma. `Permit::Client.new` sends no request.
+
+A client can't change after you create it. `permit.with_timeout` and `permit.with_scope` return another client on the same connections. Call `permit.close` only if your program creates a client and stops using it before the program ends.
+
+In a Rails application, create the client in `config/initializers/permit.rb`. See [Add permission checks to a Ruby on Rails app](/quick-start/rails).
+
+## Container PDP and Cloud PDP \{#pdp}
+
+Set `pdp_url:` to the PDP that evaluates your checks:
+
+| PDP | PDP URL | Use it for |
+|---|---|---|
+| Container PDP, which you run | `http://localhost:7766`, or the URL of your container | Every policy model, including attribute-based access control (ABAC), and every call of the SDK |
+| Cloud PDP, which Permit runs | `https://cloudpdp.api.permit.io` | Role-based access control (RBAC) and relationship-based access control (ReBAC) policies |
+
+To start a container, see [Run the PDP](/overview/run-pdp). For the policy models and the limits of the Cloud PDP, see [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+A container PDP accepts only the API key that it runs with. A check with another API key raises a `Permit::ForbiddenError`. Use HTTPS for a PDP on another machine, because each request holds the API key.
+
+Only a container PDP serves `permit.check_in_all_tenants`, `permit.check_url`, `permit.get_local_role_assignments`, `permit.get_all_local_role_assignments`, and the calls that `facts_via_pdp: true` sends to the PDP. With the Cloud PDP, the checks in this list raise a `Permit::NotFoundError` whose message says that the call needs a container PDP.
+
+:::warning The Cloud PDP ignores ABAC rules
+On the Cloud PDP, a check that only an ABAC rule allows returns `false` without an error. Use a container PDP to evaluate ABAC rules.
+:::
+
+## Default tenant \{#default-tenant}
+
+A check of a resource without a `tenant` uses the client's default tenant. The default tenant is `default`, the key of the tenant that every environment starts with.
+
+In an application with several tenants, create the client with `default_tenant: nil`:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(default_tenant: nil)
+```
+
+A check, a bulk check, a filter, or a query for authorized users whose resource names no tenant then raises an `ArgumentError` and sends no request, so you find a tenant that you forgot.
+
+## API key levels and scope \{#scope}
+
+A Permit API key belongs to an environment, to a project, or to the organization. An application that checks permissions and syncs users uses an environment API key, and needs no scope setting.
+
+With a project or an organization API key, name the project and the environment:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(project: 'my-project', environment: 'staging')
+```
+
+`permit.with_scope('my-project', 'staging')` returns a client for another scope with the same API key and connections. `permit.get_scope` returns the project and the environment of the client. Without the two settings, it asks the Permit API, so call it at startup to find a wrong API key.
+
+:::warning The scope doesn't change which environment the PDP uses
+The scope applies to calls to the Permit API only. A check acts on the environment of the PDP's API key. To check permissions in another environment, create a client with the URL of a PDP that serves it.
+
+With `facts_via_pdp: true`, the calls for facts act on the environment of the PDP too. On a client from `with_scope`, they raise a `Permit::StateError`. For the facts of another environment, use a client without `facts_via_pdp:`.
+:::
+
+## Timeouts \{#timeouts}
+
+A call takes at most its timeout, from its start to its result, across every request, every retry, and every wait between them. The default is 30 seconds.
+
+If a PDP accepts a request and doesn't answer, a check waits for the whole timeout. This client allows two seconds for permission checks and 10 seconds for calls to the Permit API. The last line sets a shorter timeout for one check:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(api_timeout: 10, pdp_timeout: 2)
+
+permitted = permit.with_timeout(0.5).check('john@permit.io', 'read', 'document')
+```
+
+A call that runs out of time raises a `Permit::TimeoutError`.
+
+## Facts through the PDP \{#facts-via-pdp}
+
+By default, the client writes users, tenants, role assignments, resource instances, and relationship tuples through the Permit API, and the PDP gets each change from Permit after the write returns. A check right after the write can miss the change.
+
+`facts_via_pdp: true` sends these calls through a container PDP, which forwards each call to Permit and can wait until a write reaches it before it answers:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(facts_via_pdp: true, wait_for_sync: 5, sync_policy: :fail)
+
+permit.users.assign_role('john@permit.io', role: 'admin', tenant: 'default')
+permitted = permit.check('john@permit.io', 'create', 'document')
+```
+
+With `sync_policy: :fail`, a write that doesn't reach the PDP in time raises a `Permit::ApiError` with status 424, although Permit made the change. With `sync_policy: :ignore`, the call returns as usual.
+
+- **Timeout.** These calls use `api_timeout:`. For a write that can wait, the client adds the seconds of `wait_for_sync:` to it.
+- **Another wait for one call.** `permit.users.wait_for_sync(10)` returns the same service with another wait.
+- **Assigned roles.** `permit.users.get_assigned_roles` always asks the Permit API.
+- **Other PDPs.** Leave `facts_via_pdp:` off if the environment has PDPs with another PDP configuration. Of the writes that can wait, Permit sends them only the removal of a role, so they can use the old data until they read all their data again.
+
+For the writes that can wait, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+
+## Proxies and certificates \{#proxies}
+
+For an `https` URL, the client uses the proxy in the environment variable `https_proxy` or `HTTPS_PROXY`, except for the hosts in `no_proxy` or `NO_PROXY`:
+
+```bash
+export https_proxy=http://proxy.example.com:8080
+export no_proxy=pdp.example.com
+```
+
+The client reaches an `http` URL and your own machine directly, without a proxy. It doesn't follow redirects, so set `pdp_url:` and `api_url:` to the final address.
+
+To trust a private certificate authority, set `ca_file:` to a PEM file with its certificate. The client then trusts it together with the authorities of the system. This is the setting for a PDP behind an internal certificate:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(
+  pdp_url: 'https://pdp.example.com',
+  ca_file: '/etc/ssl/private-ca.pem'
+)
+```
+
+The client always checks the certificate of the server, and has no setting to turn that off.
+
+## Logging \{#logging}
+
+The client logs nothing by default. `logger:` takes a Ruby `Logger`, or any object with the methods `debug?`, `debug`, and `warn`:
+
+```ruby
+require 'logger'
+require 'permit-sdk'
+
+permit = Permit::Client.new(logger: Logger.new($stdout, level: :debug))
+```
+
+At the debug level, the client writes one line for each request, with the operation, the status, the attempt, and the duration. No line has an API key, a header, or a body. Settings that look wrong write a warning. In a Rails application, pass `Rails.logger`.
+
+From Ruby 4.0 on, `logger` is a separate gem. If Bundler doesn't find it, add `gem 'logger'` to your `Gemfile`.
+
+## Next steps
+
+- [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+- [Permission checks with the Ruby SDK](/sdk/ruby/permission-checks).
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production).
+- [Ruby SDK API reference](https://permitio.github.io/permit-ruby/): every setting of the client.

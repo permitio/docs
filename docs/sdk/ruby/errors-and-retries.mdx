@@ -1,0 +1,123 @@
+---
+sidebar_position: 1.3
+title: Handle errors and retries in the Ruby SDK
+sidebar_label: Errors and retries
+description: "Tell a failed check from a denial in the Ruby SDK, deny access when a check raises, read Permit::Error and its subclasses, and control retries."
+---
+
+Every call of the Permit.io Ruby SDK that fails raises an error. This page is for Ruby developers who decide what their application does when a permission check or a write fails. It describes version 1 of the `permit-sdk` gem.
+
+The examples assume an initialized `Permit::Client` named `permit`, as set up in [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby).
+
+## Deny access when a check fails \{#deny-on-failure}
+
+`permit.check` has three outcomes:
+
+| Outcome | Meaning | What to do |
+|---|---|---|
+| `true` | The PDP allows the action. | Continue. |
+| `false` | The PDP denies the action. | Deny the action, for example with HTTP status 403. |
+| A `Permit::Error` | There is no decision, because the check failed. | Don't allow the action. Log the error, and answer with a server error, for example HTTP status 503. |
+
+If you rescue the error, return `false` or stop the request. This method treats a failed check as a denial:
+
+```ruby
+def may_read?(permit, user, document)
+  permit.check(user, 'read', document)
+rescue Permit::Error => e
+  warn "No access, because the check failed: #{e.message}"
+  false
+end
+```
+
+`permit.bulk_check`, `permit.filter_objects`, and the other permission checks follow the same rule: a failed request raises, and never returns an empty result.
+
+In a Rails controller, one `rescue_from Permit::Error` handles the failed checks of every action. See [Create the Permit controller](/quick-start/rails#creating-a-controller).
+
+## Error classes \{#exceptions}
+
+All errors of a failed call inherit from `Permit::Error`, which inherits from `StandardError`:
+
+| Error | HTTP status | What failed |
+|---|---|---|
+| `Permit::Error` | Any | Any failed call. `operation` names the call. |
+| `Permit::ApiError` | Any error status | The Permit API or the PDP answered with an error. The errors in the next seven rows inherit from it. |
+| `Permit::UnauthorizedError` | 401 | The Permit API or the PDP doesn't accept the API key. |
+| `Permit::ForbiddenError` | 403 | The API key isn't allowed to do what the request asks, or the PDP runs with another API key than the client. |
+| `Permit::NotFoundError` | 404 | The object doesn't exist, or the call needs a container PDP and the client uses the Cloud PDP. |
+| `Permit::ConflictError` | 409 | The object exists already, or the request conflicts with another object. |
+| `Permit::ValidationError` | 422 | A field of the request isn't valid. `errors` lists the fields. |
+| `Permit::RateLimitedError` | 429 | Too many requests, after the retries. `retry_after` returns the seconds to wait, or `nil` when the reply doesn't say. |
+| `Permit::ServerError` | 500 to 599 | The Permit API or the PDP failed. |
+| `Permit::ConnectionError` | No reply | The server can't be reached, or the connection was lost. The server may still have carried out the request. |
+| `Permit::TimeoutError` | No reply in time | The call took longer than its timeout. It inherits from `Permit::ConnectionError`. |
+| `Permit::UnexpectedResponseError` | 200 to 399 | The SDK can't use the reply, for example because it holds no decision or is a redirect. |
+
+A mistake in the call itself raises an `ArgumentError`, for example for a blank key or a field that doesn't exist. A call that the client can't make, such as one after `permit.close`, raises a `Permit::StateError`. Neither inherits from `Permit::Error`, so a `rescue Permit::Error` doesn't handle them. Check the values that come from a request, such as a key, before you use them.
+
+### Read an error of the Permit API \{#permit-api-exception}
+
+A `Permit::ApiError` has the HTTP status in `status`, the error code of the Permit API in `code`, the description in `detail`, and the ID of the request in `request_id`. Quote the request ID to Permit support. Don't compare the text of the message in your code, because it can change.
+
+This method treats a missing user as a normal result, and logs the request ID of every other error of the API:
+
+```ruby
+def find_user(permit, key)
+  permit.users.get(key)
+rescue Permit::NotFoundError
+  nil
+rescue Permit::ApiError => e
+  warn "Permit answered with status #{e.status}, request #{e.request_id}"
+  raise
+end
+```
+
+A `Permit::ValidationError` names each field that the API didn't accept:
+
+```ruby
+begin
+  permit.users.create(key: 'john@permit.io', email: 'not-an-email')
+rescue Permit::ValidationError => e
+  e.errors.each { |error| puts "#{error.location}: #{error.message}" }
+end
+```
+
+## Retries \{#retries}
+
+The client sends a failed request again, up to 3 times by default. What the client retries depends on whether a second request is safe:
+
+| Failure | Which calls are retried |
+|---|---|
+| Status 429 (too many requests) | Every call, except rotating the secret of an API key |
+| Status 500, 502, 503, or 504, or no complete reply, such as a lost connection | Permission checks and other reads, deletes, `permit.users.sync`, assigning and unassigning a role, creating a relationship tuple, and the other calls that are safe to do twice |
+| Status 409 (conflict) | `permit.users.sync`, and the calls of the previous row after a failure of the same call |
+| Any other status, such as 400, 401, 403, or 404 | None |
+
+After a server error or a lost connection, the client doesn't send any other create, or an update, again, because the server may have carried it out. Read the object to find out.
+
+With a `Retry-After` header in the reply, the client waits as long as the header says. If the header asks for more than a minute, the client doesn't retry. Without the header, the client waits a random time, up to 0.2 seconds before the first retry. The limit doubles with each retry, up to 5 seconds.
+
+The waits count toward the [timeout](/sdk/ruby/configuration#timeouts) of the call. If the next wait doesn't fit into the time that is left, the call raises the error of the last attempt. A call that ran out of time isn't sent again.
+
+### Change the retries \{#retry-policy}
+
+`max_retries:` is the number of retries, and `max_backoff:` the longest wait without a `Retry-After` header, in seconds. `max_retries: 0` sends each request once:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(max_retries: 1, max_backoff: 1)
+```
+
+## Delete an object that doesn't exist \{#delete-missing}
+
+A method that deletes an object by its key, such as `permit.users.delete`, raises a `Permit::NotFoundError` when the object doesn't exist. If the first request gets a server error or no reply, and the retry finds no object, the delete succeeds, because the first request can have deleted it. The client can't tell this from a wrong key.
+
+`permit.users.unassign_role` raises a `Permit::NotFoundError` when the user doesn't have the role, also when the first request of the same call removed it.
+
+## Next steps
+
+- [Configure the Ruby SDK](/sdk/ruby/configuration): timeouts, proxies, certificates, and logging.
+- [Permission checks with the Ruby SDK](/sdk/ruby/permission-checks).
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+- [Ruby SDK API reference](https://permitio.github.io/permit-ruby/): the errors of each method.

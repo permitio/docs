@@ -13,7 +13,7 @@ import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 |---|---|
 | Question this page answers | How do I externalize authorization in Ruby on Rails so policy changes don't need a redeploy? |
 | Where the check runs | the `posts` action in `PermitController`, which calls `PERMIT.check()`. |
-| SDK | The [Ruby SDK](/sdk/ruby/quickstart-ruby) from Git. Use the `Permit` client for checks and the bundled `OpenapiClient::RoleAssignmentsApi` for role assignments. |
+| SDK | The [Ruby SDK](/sdk/ruby/quickstart-ruby), the `permit-sdk` gem in version 1. One `Permit::Client` checks permissions, syncs users, and assigns roles. |
 | PDP | A container PDP at `http://localhost:7766` for the template's ABAC rule. See [PDP overview](/concepts/pdp/overview). |
 | Models used | RBAC for the **Author** and **Reader** roles. ReBAC and ABAC are also supported. |
 | Policy changes | You change roles and permissions in the Permit dashboard. The application code and the deployment stay the same. |
@@ -35,7 +35,7 @@ When you finish, your Rails app has two endpoints:
 ## Prerequisites
 
 - A Permit.io account. See [Create a Permit.io account](/quickstart).
-- [Ruby](https://www.ruby-lang.org/) 3.3.14 or later, Git, Bundler, and a [Rails](https://rubyonrails.org/) app created without the `--api` flag. The controller in this tutorial skips the `verify_authenticity_token` callback, which API-only Rails apps don't define.
+- [Ruby](https://www.ruby-lang.org/) 3.3 or later, Bundler, and a [Rails](https://rubyonrails.org/) app created without the `--api` flag. The controller in this tutorial skips the `verify_authenticity_token` callback, which API-only Rails apps don't define.
 - [Node.js](https://nodejs.org/en) 24 or later and npm to install the Permit CLI.
 - [Docker](https://www.docker.com/), to run the policy decision point (PDP) container.
 
@@ -138,11 +138,10 @@ The Free Post resource set is an ABAC rule, and the Cloud PDP doesn't evaluate A
 
 ### Install the Ruby SDK \{#installing-the-ruby-sdk}
 
-Add the Git revision from the [Ruby quickstart](/sdk/ruby/quickstart-ruby) to your `Gemfile`. This revision includes the runtime dependencies missing from the RubyGems 0.0.4 release.
+Add the `permit-sdk` gem to your `Gemfile`:
 
 ```ruby
-gem 'permit-sdk', git: 'https://github.com/permitio/permit-ruby.git',
-                  ref: 'cadcc45672ac6178f0873b44b500397de0569118'
+gem 'permit-sdk', '~> 1.0'
 ```
 
 Install the gem:
@@ -160,23 +159,17 @@ Create `config/initializers/permit.rb` with the following code:
 
 ```ruby
 # config/initializers/permit.rb
-require 'permit'
-
-raise "PERMIT_API_KEY is not set" unless ENV['PERMIT_API_KEY']
-raise "PDP_URL is not set" unless ENV['PDP_URL']
-
-PERMIT = Permit.new(
-  ENV['PERMIT_API_KEY'],
-  ENV['PDP_URL']
-)
+PERMIT = Permit::Client.new(logger: Rails.logger)
 ```
 
-Rails runs the initializer at startup and stores the client in the `PERMIT` constant. The initializer raises an error, and the app doesn't start, when either environment variable is missing:
+Rails runs the initializer at startup and stores the client in the `PERMIT` constant. All threads and workers of the app can use this client. The client reads two environment variables:
 
 | Variable | Value |
 |---|---|
-| `PERMIT_API_KEY` | Your environment API key from [2. Get your API key](#2-get-your-api-key) |
-| `PDP_URL` | The PDP address from [3. Run the PDP](#setting-up-the-pdp-server): `http://localhost:7766` |
+| `PERMIT_API_KEY` | Your environment API key from [2. Get your API key](#2-get-your-api-key). Without it, the initializer raises an `ArgumentError`, and the app doesn't start. |
+| `PERMIT_PDP_URL` | The PDP address from [3. Run the PDP](#setting-up-the-pdp-server). The default is `http://localhost:7766`. |
+
+If a build step such as `assets:precompile` loads the app, set `PERMIT_API_KEY` to any value in that step. The client sends no request when the app starts.
 
 </TimelineStep>
 <TimelineStep>
@@ -189,49 +182,38 @@ Create `app/controllers/permit_controller.rb` with the following code:
 # app/controllers/permit_controller.rb
 class PermitController < ApplicationController
   skip_before_action :verify_authenticity_token
+  rescue_from Permit::Error, with: :permit_call_failed
 
   def register
-    user = PERMIT.api.users.sync_user(
-      key: params[:email],
-      email: params[:email],
+    email = params.require(:email)
+    result = PERMIT.users.sync(
+      key: email,
+      email: email,
       first_name: params[:first_name],
       last_name: params[:last_name]
     )
-    assignment = assign_role(user.key)
+    assignment = PERMIT.users.assign_role(email, role: 'Reader', tenant: 'default')
     render json: {
       message: 'User registered and role assigned',
-      user: user.to_hash,
-      role_assignment: assignment.to_hash
+      user: result.user.to_h,
+      role_assignment: assignment.to_h
     }, status: :created
-  rescue OpenapiClient::ApiError
-    render json: { error: "Registration failed" }, status: :internal_server_error
   end
 
   def posts
-    permitted = PERMIT.check(
-      params[:user],
-      'create',
-      { type: 'Post', tenant: 'default' }
-    )
-    if permitted
-      render json: { message: "User is permitted" }
+    user = params.require(:user)
+    if PERMIT.check(user, 'create', { type: 'Post', tenant: 'default' })
+      render json: { message: 'User is permitted' }
     else
-      render json: { message: "User is not permitted" }, status: :forbidden
+      render json: { message: 'User is not permitted' }, status: :forbidden
     end
-  rescue StandardError
-    render json: { error: "Permission check failed" }, status: :internal_server_error
   end
 
   private
 
-  def assign_role(user_key)
-    client = PERMIT.api.client
-    scope = OpenapiClient::APIKeysApi.new(client).get_api_key_scope
-    assignment = OpenapiClient::RoleAssignmentCreate.new(
-      user: user_key, role: 'Reader', tenant: 'default'
-    )
-    roles = OpenapiClient::RoleAssignmentsApi.new(client)
-    roles.assign_role(scope.project_id, scope.environment_id, assignment)
+  def permit_call_failed(error)
+    logger.error("A call to Permit failed: #{error.message}")
+    render json: { error: 'The call to Permit failed' }, status: :service_unavailable
   end
 end
 ```
@@ -240,10 +222,10 @@ The controller has two actions:
 
 | Action | What it does |
 |---|---|
-| `register` | Syncs the user to Permit.io with the email address as the user key, then assigns the **Reader** role in the `default` tenant with the [lower-level role assignments client](https://github.com/permitio/permit-ruby/blob/cadcc45672ac6178f0873b44b500397de0569118/docs/RoleAssignmentsApi.md). Returns `201` with the user and the role assignment. |
+| `register` | Syncs the user to Permit.io with the email address as the user key, then assigns the **Reader** role in the `default` tenant. Returns `201` with the user and the role assignment. |
 | `posts` | Asks the PDP whether the user key in `params[:user]` can `create` a `Post`. Returns `"User is permitted"`, or `403` with `"User is not permitted"`. |
 
-If the Permit API rejects a registration or the PDP check raises an exception, the action returns `500` without exposing the error details.
+If the Permit API rejects a registration or the permission check fails, the SDK raises a `Permit::Error`. The `rescue_from` line then logs the error and returns `503` without its details, so a failed check never allows the action. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
 
 :::warning Use this controller only for local tests
 The example skips the Rails authenticity check and accepts a user key from the request so you can test with `curl`. Anyone who can reach these endpoints can impersonate a user. In production, keep request forgery protection enabled and derive the user key from the authenticated session.
@@ -273,7 +255,7 @@ Set the environment variables and start the server, replacing `<YOUR_API_KEY>` w
 
 ```bash
 export PERMIT_API_KEY='<YOUR_API_KEY>'
-export PDP_URL=http://localhost:7766
+export PERMIT_PDP_URL=http://localhost:7766
 bin/rails server
 ```
 
@@ -382,7 +364,7 @@ When a small set of fixed roles lives in one application and changes only with a
 
 ### Which Permit SDK does this tutorial use?
 
-The tutorial uses the Git revision of `permit-sdk` in [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby). The `Permit` client checks permissions and syncs users. The lower-level `OpenapiClient::RoleAssignmentsApi` class in the same bundle assigns roles.
+The tutorial uses version 1 of the `permit-sdk` gem, which [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby) describes. One `Permit::Client` checks permissions, syncs users, and assigns roles.
 
 ### What does the free tier include?
 
