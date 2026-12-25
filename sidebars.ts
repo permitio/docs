@@ -520,6 +520,23 @@ const sidebars: SidebarsConfig = {
           ],
         },
         {
+          // Both guides live in other sidebars; linked here, not listed twice.
+          type: "category",
+          label: "JavaScript in the Browser",
+          items: [
+            {
+              type: "link",
+              label: "Elements SDK",
+              href: "/embeddable-uis/embedding-elements",
+            },
+            {
+              type: "link",
+              label: "UI Permissions SDK",
+              href: "/integrations/feature-flagging/casl",
+            },
+          ],
+        },
+        {
           type: "category",
           label: "Python",
           link: {
