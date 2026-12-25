@@ -1,0 +1,245 @@
+---
+sidebar_position: 1.2
+title: Configure the Erlang SDK
+sidebar_label: Configuration
+description: "Reference for the Erlang SDK client: options, environment variables, supervisors, Elixir, PDP and API URLs, API key scope, timeouts, certificates, and logging."
+---
+
+`permitio:start_link/1` starts a Permit.io client from a map of options and environment variables. This reference is for Erlang and Elixir developers who set up the client for development and production. It describes version 1 of the `permitio` package. To install the package and make a first check, see [Check permissions with the Erlang SDK](/sdk/erlang/quickstart-erlang).
+
+## Client settings \{#options}
+
+`permitio:start_link/1` and `permitio:child_spec/1` take the same options. An option that you leave out comes from its environment variable, when the variable is set and not empty, and otherwise from its default. All times are in milliseconds.
+
+| Option | Environment variable | Default | Description |
+|---|---|---|---|
+| `api_key` | `PERMIT_API_KEY` | None | The Permit API key, or a function that returns it. Without an API key, the client doesn't start. |
+| `pdp_url` | `PERMIT_PDP_URL` | `http://localhost:7766` | The URL of the policy decision point (PDP) that evaluates checks. See [Container PDP and Cloud PDP](#pdp). |
+| `api_url` | `PERMIT_API_URL` | `https://api.permit.io` | The URL of the Permit API. |
+| `name` | None | None | Registers the client under this name. |
+| `timeout` | None | `30000` | The longest that a call may take, including its retries. See [Timeouts](#timeouts). |
+| `api_timeout` | None | The value of `timeout` | The timeout of the calls to the Permit API, and of the calls that `facts_via_pdp` sends to the PDP. |
+| `pdp_timeout` | None | The value of `timeout` | The timeout of the permission checks. |
+| `max_retries` | None | `3` | How often a failed request is sent again. See [Retries](/sdk/erlang/errors-and-retries#retries). |
+| `max_backoff` | None | `5000` | The longest wait before a retry when the reply has no `Retry-After` header. |
+| `scope` | None | The scope of the API key | The project and the environment that the calls to the Permit API act on. See [API key levels and scope](#scope). |
+| `facts_via_pdp` | None | `false` | Sends the calls for users, tenants, role assignments, resource instances, and relationship tuples through a container PDP. See [Facts through the PDP](#facts-via-pdp). |
+| `wait_for_sync` | None | The settings of the PDP | How long the container PDP waits for a write to reach it. Needs `facts_via_pdp`. |
+| `default_tenant` | None | `~"default"` | The tenant of a check whose resource names no tenant. See [Default tenant](#default-tenant). |
+| `context` | None | Empty | A context that the client sends with every permission check. The client merges it with the context of the call. |
+| `ca_file` | None | The certificates of the system | A PEM file with the certificate authorities to trust. See [Proxies and certificates](#proxies). |
+| `api_proxy`, `pdp_proxy` | None | None | An HTTP proxy for the Permit API or the PDP. See [Proxies and certificates](#proxies). |
+| `logger` | None | None | A function that gets a report for each request. See [Logging](#logging). |
+
+A key that you read from a file often ends with a line break, which is an error. Remove it with `string:trim/1`.
+
+## Use the client in your application \{#create-a-client}
+
+Start one client in a supervisor of your application, before the processes that use it, and give it a name:
+
+```erlang
+-module(my_app_sup).
+-behaviour(supervisor).
+
+-export([start_link/0, init/1]).
+
+start_link() ->
+    supervisor:start_link(?MODULE, []).
+
+init([]) ->
+    {ok, {#{strategy => one_for_one}, [permitio:child_spec(#{name => my_permit})]}}.
+```
+
+Every process of your application can then use the name:
+
+```erlang
+{ok, IsAllowed} = permitio:check(my_permit, ~"john@permit.io", ~"read", ~"document").
+```
+
+- **One client is enough.** Each call runs in the process that makes it, on a connection of its own. The client process holds the settings and hands out the connections.
+- **A wrong option** stops the start of the supervisor with an error of the kind `invalid_config`. The start sends no request, so it doesn't find an API key that Permit refuses. Call `permitio:get_scope/1` to test the API key.
+- **An API key from a secret store** can come from a function, such as `api_key => fun() -> my_secrets:read(permit) end`. The client calls the function when it starts, so a restart reads a changed key.
+- **In a script**, start the client with `permitio:start_link/1`, and stop it with `permitio:stop/1`.
+
+A client can't change after it starts. `permitio:with_timeout/2`, `permitio:with_scope/3`, and `permitio:wait_for_sync/2` return a view of the client with another setting. A view is a value and not a process. Every function takes a view in place of the client.
+
+## Use the SDK from Elixir \{#elixir}
+
+Add the package to `mix.exs`:
+
+```elixir
+defp deps do
+  [{:permitio, "~> 1.0"}]
+end
+```
+
+Start the client in the supervision tree of your application:
+
+```elixir
+children = [{:permitio, %{name: :my_permit}}]
+Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+The modules and functions have the same names as in Erlang, and take Elixir strings:
+
+```elixir
+def may_read?(user_id, report_id) do
+  report = %{type: "document", key: report_id, tenant: "acme-corp"}
+
+  case :permitio.check(:my_permit, user_id, "read", report) do
+    {:ok, decision} ->
+      decision
+
+    {:error, %{message: message}} ->
+      Logger.error("Access denied, because the check failed: #{message}")
+      false
+  end
+end
+```
+
+:::warning Don't write `if :permitio.check(...)`
+The result of a check is a tuple, and a tuple counts as true in an `if`, also when the PDP denies the action. Match `{:ok, true}`, or use the value as in the sample.
+:::
+
+- **Names.** Maps need atoms as names, such as `%{type: "document"}`. A map such as `%{"type" => "document"}` is an error. The names in attributes and in a context can be atoms or strings.
+- **Missing values.** A field without a value in a reply is `:null`, which counts as true in an `if`. `nil` in a request is an error.
+- **Personal data.** Call a hidden value with a dot, such as `user.email.()`. `:permitio.reveal(user)` opens all of them.
+
+## Container PDP and Cloud PDP \{#pdp}
+
+Set `pdp_url` to the PDP that evaluates your checks:
+
+| PDP | PDP URL | Use it for |
+|---|---|---|
+| Container PDP, which you run | `http://localhost:7766`, or the URL of your container | Every policy model, including attribute-based access control (ABAC), and every call of the SDK |
+| Cloud PDP, which Permit runs | `https://cloudpdp.api.permit.io` | Role-based access control (RBAC) and relationship-based access control (ReBAC) policies |
+
+To start a container, see [Run the PDP](/overview/run-pdp). For the policy models and the limits of the Cloud PDP, see [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+A container PDP accepts only the API key that it runs with. A check with another API key returns an error of the kind `forbidden`. Use HTTPS for a PDP on another machine, because each request holds the API key.
+
+Only a container PDP serves `permitio:check_in_all_tenants/4`, `permitio:check_url/4`, `permitio:get_local_role_assignments/2`, `permitio:get_all_local_role_assignments/2`, and the calls that `facts_via_pdp` sends to the PDP. With the Cloud PDP, the checks in this list return an error of the kind `not_found` whose message says that the call needs a container PDP.
+
+:::warning The Cloud PDP ignores ABAC rules
+On the Cloud PDP, a check that only an ABAC rule allows returns `{ok, false}` and not an error. Use a container PDP to evaluate ABAC rules.
+:::
+
+## Default tenant \{#default-tenant}
+
+A check of a resource without a tenant uses the client's default tenant. The default tenant is `default`, the key of the tenant that every environment starts with.
+
+In an application with several tenants, start the client with `default_tenant => none`:
+
+```erlang
+{ok, _} = permitio:start_link(#{name => my_permit, default_tenant => none}).
+```
+
+A check, a bulk check, a filter, or a query for authorized users whose resource names no tenant then returns an error of the kind `invalid_argument` and sends no request, so you find a tenant that you forgot.
+
+## API key levels and scope \{#scope}
+
+A Permit API key belongs to an environment, to a project, or to the organization. An application that checks permissions and syncs users uses an environment API key, and needs no scope setting.
+
+With a project or an organization API key, name the project and the environment:
+
+```erlang
+Scope = #{project => ~"my-project", environment => ~"staging"},
+{ok, _} = permitio:start_link(#{name => my_permit, scope => Scope}).
+```
+
+`permitio:with_scope(my_permit, ~"my-project", ~"staging")` returns a view of the client for another scope, on the same connections. `permitio:get_scope/1` returns the project and the environment of the client. Without the option `scope`, the client asks the Permit API for them before the first call that needs them, which is one more request.
+
+:::warning The scope doesn't change which environment the PDP uses
+The scope applies to calls to the Permit API only. A check acts on the environment of the PDP's API key. To check permissions in another environment, start a second client with the URL of a PDP that serves it.
+
+With `facts_via_pdp`, the calls for facts act on the environment of the PDP too. With a view from `permitio:with_scope/3`, they return an error. For the facts of another environment, use a client without `facts_via_pdp`.
+:::
+
+## Timeouts \{#timeouts}
+
+A call takes at most its timeout, from its start to its result, across every request, every retry, and every wait between them. The default is 30 seconds.
+
+If a PDP accepts a request and doesn't answer, a check waits for the whole timeout. This client allows two seconds for permission checks and 10 seconds for calls to the Permit API. The last lines set a shorter timeout for one check:
+
+```erlang
+{ok, Permit} = permitio:start_link(#{api_timeout => 10_000, pdp_timeout => 2_000}),
+
+Quick = permitio:with_timeout(Permit, 500),
+{ok, IsAllowed} = permitio:check(Quick, ~"john@permit.io", ~"read", ~"document").
+```
+
+A call that runs out of time returns an error of the kind `timeout`.
+
+## Facts through the PDP \{#facts-via-pdp}
+
+By default, the client writes users, tenants, role assignments, resource instances, and relationship tuples through the Permit API, and the PDP gets each change from Permit after the write returns. A check right after the write can miss the change.
+
+`facts_via_pdp => true` sends these calls through a container PDP, which forwards each call to Permit and can wait until a write reaches it before it answers:
+
+```erlang
+{ok, Permit} = permitio:start_link(#{facts_via_pdp => true, wait_for_sync => {5_000, fail}}),
+
+Admin = #{role => ~"admin", tenant => ~"default"},
+{ok, _} = permitio_users:assign_role(Permit, ~"john@permit.io", Admin),
+{ok, IsAllowed} = permitio:check(Permit, ~"john@permit.io", ~"create", ~"document").
+```
+
+With `fail`, a write that doesn't reach the PDP in time returns an error with status 424, although Permit made the change. With `ignore`, the call returns as usual.
+
+- **Timeout.** These calls use `api_timeout`. For a write that can wait, the client adds the time of `wait_for_sync` to it.
+- **Another wait for one call.** `permitio:wait_for_sync(Permit, 10_000)` returns a view with another wait.
+- **Assigned roles.** `permitio_users:get_assigned_roles/2` always asks the Permit API.
+- **Other PDPs.** Leave `facts_via_pdp` off if the environment has PDPs with another PDP configuration. Of the writes that can wait, Permit sends them only the removal of a role, so they can use the old data until they read all their data again.
+
+For the writes that can wait, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+
+## Proxies and certificates \{#proxies}
+
+The client uses an HTTP proxy only when you name one, and doesn't read the environment variables `https_proxy` and `no_proxy`. This client reaches the Permit API through a proxy and the PDP directly:
+
+```erlang
+{ok, _} = permitio:start_link(#{
+    name => my_permit,
+    pdp_url => ~"https://pdp.example.com",
+    api_proxy => ~"http://proxy.example.com:3128"
+}).
+```
+
+A proxy URL has the form `http://host:port`. The SDK doesn't support a proxy that asks for a login. `api_proxy` needs an HTTPS `api_url`, and `pdp_proxy` needs an HTTPS `pdp_url` with a host name. The client doesn't follow redirects, so set `pdp_url` and `api_url` to the final address.
+
+To trust a private certificate authority, set `ca_file` to a PEM file:
+
+```erlang
+{ok, _} = permitio:start_link(#{
+    name => my_permit,
+    pdp_url => ~"https://pdp.example.com",
+    ca_file => ~"/etc/ssl/permit-certificates.pem"
+}).
+```
+
+The file takes the place of the certificates of the system, for the Permit API too. Put your own certificate authority and the public ones into it. On Debian and Ubuntu, this command makes such a file:
+
+```bash
+cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > permit-certificates.pem
+```
+
+The client reads the file when it starts. It always checks the certificate of the server, and has no setting to turn that off.
+
+## Logging \{#logging}
+
+The client logs nothing by default. `logger` takes a function of a level and a report. This client passes each report to the Erlang logger:
+
+```erlang
+{ok, _} = permitio:start_link(#{name => my_permit, logger => fun logger:log/2}).
+```
+
+At the level `debug`, the client writes one report for each request, with the method, the route, the status, the attempt, and the duration. No report has an API key, a header, or a body. Options that don't go together well write a `warning` when the client starts.
+
+Erlang doesn't show the level `debug` by default. To see the reports of this client only, choose the level in your function: `fun(_Level, Report) -> logger:notice(Report) end`.
+
+## Next steps
+
+- [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+- [Permission checks with the Erlang SDK](/sdk/erlang/permission-checks).
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production).
+- [Erlang SDK API reference](https://permitio.hexdocs.pm/permitio.html): every option of the client.

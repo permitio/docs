@@ -1,0 +1,160 @@
+---
+sidebar_position: 1.5
+title: Manage users and roles with the Erlang SDK
+sidebar_label: Users and roles
+description: "Create tenants, users, roles, and resources from Erlang code, assign roles, read lists page by page, and clear or keep a stored value."
+---
+
+The Permit.io Erlang SDK has a module for each part of the Permit API, such as `permitio_users` and `permitio_roles`. This page is for Erlang and Elixir developers who create users, tenants, roles, and resources from code. It describes version 1 of the `permitio` package.
+
+The examples assume a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client). A request is a map with atoms as names, and so is a reply. The module [`permitio_models`](https://permitio.hexdocs.pm/permitio_models.html) has the types of both.
+
+## Sync a user when they sign in \{#sync-a-user}
+
+`permitio_users:sync/2` creates the user, or updates the user with this key. Call it when a user signs up or signs in:
+
+```erlang
+{ok, #{user := #{key := Key}, created := IsNew}} = permitio_users:sync(my_permit, #{
+    key => ~"john@permit.io",
+    email => ~"john@permit.io",
+    first_name => ~"John",
+    attributes => #{department => ~"finance"}
+}),
+io:format("~ts: ~p~n", [Key, IsNew]).
+```
+
+A field that you leave out keeps its stored value. `permitio_users:sync/2` never removes a role. The client sends the request again after a lost reply, and `created` can then be `false` for a user that the first request created. Don't use `created` alone to decide whether to assign a role.
+
+## Assign roles in a tenant \{#roles-in-a-tenant}
+
+Create the tenant once, for example when a customer signs up. Then assign a role in the tenant:
+
+```erlang
+{ok, _} = permitio_tenants:create(my_permit, #{key => ~"acme-corp", name => ~"Acme Corp"}),
+
+Viewer = #{role => ~"viewer", tenant => ~"acme-corp"},
+{ok, _} = permitio_users:assign_role(my_permit, ~"john@permit.io", Viewer),
+
+Iterator = permitio_users:get_assigned_roles(my_permit, ~"john@permit.io"),
+{ok, Assignments} = permitio_pages:to_list(Iterator),
+[io:format("~ts in ~ts~n", [Role, Tenant]) || #{role := Role, tenant := Tenant} <- Assignments].
+```
+
+`permitio_tenants:create/2` returns an error of the kind `conflict` if the tenant exists. `permitio_users:assign_role/3` succeeds when the user already has the role.
+
+Remove the role when the user leaves the tenant:
+
+```erlang
+Viewer = #{role => ~"viewer", tenant => ~"acme-corp"},
+ok = permitio_users:unassign_role(my_permit, ~"john@permit.io", Viewer).
+```
+
+To assign or remove many roles in one request, use `permitio_role_assignments:bulk_assign/2` and `permitio_role_assignments:bulk_unassign/2`.
+
+## Create resources and roles \{#resources-and-roles}
+
+You can create resources and roles in the Policy Editor of the Permit dashboard or in code. A permission of a role is a resource and one of its actions:
+
+```erlang
+{ok, _} = permitio_resources:create(my_permit, #{
+    key => ~"invoice",
+    name => ~"Invoice",
+    actions => #{read => #{}, pay => #{}}
+}),
+{ok, _} = permitio_roles:create(my_permit, #{
+    key => ~"accountant",
+    name => ~"Accountant",
+    permissions => [~"invoice:read"]
+}),
+{ok, _} = permitio_roles:assign_permissions(my_permit, ~"accountant", [~"invoice:pay"]).
+```
+
+`permitio_roles:assign_permissions/3` and `permitio_roles:remove_permissions/3` change some permissions of a role. `permitio_roles:update/3` with `permissions` replaces all of them.
+
+For roles on resource instances, relationships, and condition sets, see the [example programs](https://github.com/permitio/permit-erlang/tree/main/examples) in the SDK repository. Each module has one.
+
+## Update, clear, or keep a value \{#clear-a-value}
+
+In an update, a field that you leave out keeps its stored value, and `null` clears it:
+
+```erlang
+%% changes the first name, clears the last name, and keeps the email
+Changes = #{first_name => ~"Johnny", last_name => null},
+{ok, _} = permitio_users:update(my_permit, ~"john@permit.io", Changes).
+```
+
+`undefined` is an error in every request. If a value can be missing, remove its name from the map before the call:
+
+```erlang
+User = #{key => ~"john@permit.io", email => undefined},
+IsSet = fun(_Name, Value) -> Value =/= undefined end,
+{ok, _} = permitio_users:sync(my_permit, maps:filter(IsSet, User)).
+```
+
+## Attributes \{#attributes}
+
+Attributes are a map. A value is a binary, a number, `true`, `false`, `null`, a list, or another map:
+
+```erlang
+{ok, _} = permitio_users:sync(my_permit, #{
+    key => ~"john@permit.io",
+    attributes => #{level => 3, teams => [~"finance", ~"audit"]}
+}),
+
+{ok, #{attributes := Attributes}} = permitio_users:get(my_permit, ~"john@permit.io"),
+Level = maps:get(~"level", Attributes(), undefined).
+```
+
+The names of attributes in a reply are binaries, such as `~"level"`. The attributes are a hidden value, so the sample calls `Attributes()`. See [Personal data and secrets in logs](#hidden-values).
+
+New attributes in a sync or an update replace all stored attributes, so send every attribute that has to stay. Erlang can't tell a string from a list of numbers, so the SDK sends `"NL"` as `[78,76]`. Write `~"NL"`.
+
+## Read lists \{#lists}
+
+`list` reads one page. `all` returns an iterator over every page, which the module `permitio_pages` reads:
+
+```erlang
+Options = #{role => ~"viewer", page => 1, per_page => 50},
+{ok, #{items := Users, total_count := Total}} = permitio_users:list(my_permit, Options),
+io:format("~b of ~b~n", [length(Users), Total]),
+
+Print = fun(#{key := Key}, Count) -> io:format("~ts~n", [Key]), Count + 1 end,
+{ok, Count} = permitio_pages:fold(Print, 0, permitio_users:all(my_permit)).
+```
+
+A page has 30 items unless you set `per_page`, up to 100. The iterator asks for the next page when the fold gets there. If one page fails, `permitio_pages:fold/3` and `permitio_pages:to_list/1` return the error. To keep the pages that you have read, or to stop early, read one page at a time with `permitio_pages:next/1`.
+
+If your code deletes the items of an iterator, read the whole list first with `permitio_pages:to_list/1`. Otherwise the later items move to pages that the iterator has read already.
+
+`null`, `undefined`, and an empty list as a filter are errors, because they would list everything. If a filter is optional, leave its name out of the map.
+
+## Personal data and secrets in logs \{#hidden-values}
+
+Personal data and secrets in a reply are functions, so that a print, a log, or a crash report doesn't show them. Call the function to read the value, or open a whole reply with `permitio:reveal/1`:
+
+```erlang
+{ok, User} = permitio_users:get(my_permit, ~"john@permit.io"),
+#{email := Email, first_name := FirstName} = permitio:reveal(User),
+io:format("~ts ~ts~n", [FirstName, Email]).
+```
+
+A field without a value is `null` and not a function. Names, emails, attributes, and credentials are hidden. Keys aren't hidden, so use keys that say nothing about a person. A hidden value can go into a request as it is. Don't store it and don't send it to another node.
+
+The login to [Permit Elements](/embeddable-uis/overview) has a hidden URL:
+
+```erlang
+case permitio_elements:login_as(my_permit, ~"john@permit.io", ~"default") of
+    {ok, #{error := null, redirect_url := LoginUrl}} -> {redirect, LoginUrl()};
+    {ok, #{error := Reason}} -> {refused, Reason};
+    {error, #{message := Message}} -> {error, Message}
+end.
+```
+
+Redirect only the user who signed in to this URL, because it signs them in to Permit Elements.
+
+## Next steps
+
+- [Permission checks with the Erlang SDK](/sdk/erlang/permission-checks).
+- [Facts through the PDP](/sdk/erlang/configuration#facts-via-pdp), to see a change in the next check.
+- [Sync users](/how-to/sync-users).
+- [Erlang SDK API reference](https://permitio.hexdocs.pm/): every module and its functions.

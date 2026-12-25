@@ -1,0 +1,174 @@
+### Install and initialize the Erlang SDK \{#get-the-erlang-sdk}
+
+Install the `permitio` package, start a client that connects to your PDP, and sync a user. The SDK needs Erlang/OTP 27.3.4 or later. From Elixir, see [Use the SDK from Elixir](/sdk/erlang/configuration#elixir).
+
+1. Add the package from [Hex](https://hex.pm/packages/permitio) to the `rebar.config` file of your application. To start from an empty application, run `rebar3 new app my_app` first.
+
+   ```erlang
+   {deps, [{permitio, "~> 1.0"}]}.
+   ```
+
+   If your application uses the `openapi` application from the `permit-erlang` repository, see [Upgrade the Erlang SDK to version 1](/sdk/erlang/upgrade-to-v1).
+
+2. Add `permitio` to `applications` in the `.app.src` file of your application, so that the SDK starts before your application:
+
+   ```erlang
+   {applications, [kernel, stdlib, permitio]}
+   ```
+
+3. Set the `PERMIT_API_KEY` environment variable to your environment API key, and run `rebar3 shell` in the folder of your application. Start a client in the shell:
+
+   ```erlang
+   %% reads the API key from the PERMIT_API_KEY environment variable
+   {ok, Permit} = permitio:start_link(#{pdp_url => ~"http://localhost:7766"}).
+   ```
+
+   The client is linked to the process that starts it. In a shell, an error in a later line ends that process and the client, so start the client again after an error. In your application, start one client in a supervisor. See [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+   | Option | Description |
+   |---|---|
+   | `api_key` | Your environment API key. Without this option, the client reads `PERMIT_API_KEY`. If both are missing, `permitio:start_link/1` returns an error of the kind `invalid_config`. |
+   | `pdp_url` | The URL of the PDP that evaluates checks: `http://localhost:7766` for the container PDP, or `https://cloudpdp.api.permit.io` for the Cloud PDP. Without this option, the client reads `PERMIT_PDP_URL`, and then uses `http://localhost:7766`. |
+
+   For timeouts, retries, and the other settings, see [Configure the Erlang SDK](/sdk/erlang/configuration).
+
+4. Sync a test user and assign a role. Use a test environment with a `document` resource that has a `create` action, and an `admin` role that grants `document:create`. Replace `john@permit.io` with the test user's key.
+
+   ```erlang
+   %% creates the user, or updates the user with this key
+   {ok, #{created := IsNew}} = permitio_users:sync(Permit, #{
+       key => ~"john@permit.io",
+       email => ~"john@permit.io", % optional
+       first_name => ~"John", % optional
+       last_name => ~"Smith", % optional
+       %% optional: ABAC policies can use the attributes in each check
+       attributes => #{age => 20, subscription => ~"pro"}
+   }).
+
+   %% assigns the `admin` role to the user in the `default` tenant
+   {ok, _} = permitio_users:assign_role(
+       Permit, ~"john@permit.io", #{role => ~"admin", tenant => ~"default"}
+   ).
+   ```
+
+   In your application, call `permitio_users:sync/2` after you authenticate the user. Assign roles only from trusted application logic.
+
+The SDK takes texts as binaries. `~"john"` is the short form of `<<"john"/utf8>>`. A string such as `"john"` is an error.
+
+### Check permissions with the Erlang SDK
+
+Call `permitio:check(Client, User, Action, Resource)`. The check returns `{ok, true}` for an allowed action and `{ok, false}` for a denied action. If the check fails, for example because the PDP can't be reached, it returns `{error, Error}`.
+
+| Argument | Description |
+|---|---|
+| `Client` | The client that `permitio:start_link/1` returned, or its name. |
+| `User` | The user key, or a map with the key as `key` and optional `attributes`. The user key is typically the user ID from your authentication provider. |
+| `Action` | The action key, for example `~"create"`. |
+| `Resource` | A resource type such as `~"document"`, a resource instance such as `~"document:report-7"`, or a map with the `type` and optional `key`, `tenant`, and `attributes`. |
+
+A fifth argument takes options, such as `#{context => #{ip => ~"192.0.2.7"}}` with data about the request.
+
+This example checks whether the user you synced can `create` a `document` in the `default` tenant:
+
+```erlang
+Document = #{type => ~"document", tenant => ~"default"},
+case permitio:check(Permit, ~"john@permit.io", ~"create", Document) of
+    {ok, true} -> io:format("John is PERMITTED to create a document~n");
+    {ok, false} -> io:format("John is NOT PERMITTED to create a document~n");
+    {error, #{message := Message}} -> io:format("The check failed: ~ts~n", [Message])
+end.
+```
+
+After the PDP receives the role assignment, the example prints `John is PERMITTED to create a document`. If you see `John is NOT PERMITTED to create a document`, verify the role and tenant keys, and retry after the PDP syncs.
+
+:::warning Allow the action only for `{ok, true}`
+A match such as `{ok, _} = permitio:check(...)` also succeeds when the PDP denies the action. Match `{ok, true}`, and deny the action for every other result. See [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries#deny-on-failure).
+:::
+
+In a multi-tenant application, pass the tenant key as `tenant` of the resource. To read the keys of your tenants, call `permitio_pages:to_list(permitio_tenants:all(Permit))`.
+
+:::note Where checks run and where user data is stored
+`permitio:check/4` sends each check to the PDP URL you configure. A container PDP evaluates checks on your machine, using policy and data that the PDP loads from Permit. Users, roles, and attributes that you sync with `permitio_users:sync/2` are stored in the Permit control plane.
+:::
+
+### Check ABAC permissions with the Erlang SDK
+
+An attribute-based access control (ABAC) policy grants permissions based on user and resource attributes, grouped into user sets and resource sets. See [ABAC policy components](/how-to/build-policies/abac/components). ABAC checks need a container PDP.
+
+To check an ABAC policy, pass maps with `attributes`. This example assumes that your policy uses the user attribute `department` and the resource attribute `approved`:
+
+```erlang
+User = #{key => ~"john@permit.io", attributes => #{department => ~"finance"}},
+Document = #{type => ~"document", tenant => ~"default", attributes => #{approved => true}},
+
+{ok, IsPermitted} = permitio:check(Permit, User, ~"create", Document).
+```
+
+The attributes count for this check only, and don't change what Permit has stored.
+
+### Run a full Erlang example app
+
+This module answers each web request with the result of a permission check, on the web server of Erlang/OTP.
+
+1. Save the following code as `src/permit_web.erl` in your application. Set `PERMIT_API_KEY` in your environment, and replace `john@permit.io` with the key of a user in that environment. In production, take the user key from the authenticated session.
+
+   ```erlang
+   -module(permit_web).
+   -include_lib("inets/include/httpd.hrl").
+   -include_lib("kernel/include/logger.hrl").
+
+   -export([start/0, do/1]).
+
+   start() ->
+       {ok, _} = application:ensure_all_started([inets, permitio]),
+       {ok, _} = permitio:start_link(#{name => my_permit, pdp_url => ~"http://localhost:7766"}),
+       {ok, _} = inets:start(httpd, [
+           {bind_address, {127, 0, 0, 1}},
+           {port, 4000},
+           {server_name, "localhost"},
+           {server_root, "."},
+           {document_root, "."},
+           {modules, [?MODULE]}
+       ]),
+       ok.
+
+   %% the web server calls this function for each request
+   do(#mod{}) ->
+       Document = #{type => ~"document", tenant => ~"default"},
+       case permitio:check(my_permit, ~"john@permit.io", ~"create", Document) of
+           {ok, true} ->
+               answer(200, #{user => ~"john@permit.io", permitted => true});
+           {ok, false} ->
+               answer(403, #{user => ~"john@permit.io", permitted => false});
+           {error, #{message := Message}} ->
+               ?LOG_ERROR("~ts", [Message]),
+               answer(503, #{error => ~"The permission check failed"})
+       end.
+
+   answer(Status, Json) ->
+       Body = iolist_to_binary(json:encode(Json)),
+       Head = [
+           {code, Status},
+           {content_type, "application/json"},
+           {content_length, integer_to_list(byte_size(Body))}
+       ],
+       {break, [{response, {response, Head, [Body]}}]}.
+   ```
+
+2. Add `inets` to `applications` in the `.app.src` file of your application, and start the web server in the shell:
+
+   ```bash
+   rebar3 shell --eval "permit_web:start()."
+   ```
+
+3. Open `http://127.0.0.1:4000` in a browser.
+
+If the user's role grants `create` on `document`, the page returns HTTP `200` with this body:
+
+```json
+{"user":"john@permit.io","permitted":true}
+```
+
+Otherwise, the page returns HTTP `403` with `"permitted":false`. If you expect an allow, check that the user has a role that grants `create` on `document`, and that the container PDP runs with an API key of the same environment.
+
+For more check options, see [Permission checks with the Erlang SDK](/sdk/erlang/permission-checks).
