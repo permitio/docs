@@ -741,6 +741,7 @@ const sidebars: SidebarsConfig = {
             "embeddable-uis/embedding-elements",
             "embeddable-uis/element-login",
             "embeddable-uis/troubleshooting",
+            "embeddable-uis/upgrade-from-v0",
             "embeddable-uis/webhooks",
             "integrations/policy-engines/overview",
             {
