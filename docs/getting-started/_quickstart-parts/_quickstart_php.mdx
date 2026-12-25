@@ -1,0 +1,166 @@
+### Install and initialize the PHP SDK \{#install-the-php-sdk}
+
+Install the `permitio/permit-php` package, create a `Permit` client that connects to your PDP, and sync a user. The SDK needs PHP 8.3 or later in a 64-bit build, with the extensions `curl` and `json`.
+
+1. Install the package with [Composer](https://getcomposer.org/):
+
+   ```bash
+   composer require permitio/permit-php
+   ```
+
+   If your application uses the `dev-main` branch of the SDK, see [Upgrade the PHP SDK to version 1](/sdk/php/upgrade-to-v1).
+
+2. Set the `PERMIT_API_KEY` environment variable to your environment API key, and create a client. Save this file as `check.php`, next to the `vendor` folder:
+
+   ```php
+   <?php
+
+   declare(strict_types=1);
+
+   use Permit\Permit;
+
+   require __DIR__ . '/vendor/autoload.php';
+
+   // reads the API key from the PERMIT_API_KEY environment variable
+   $permit = new Permit(pdpUrl: 'http://localhost:7766');
+   ```
+
+   Create one client for your application. In Laravel or Symfony, register the client as a service. See [Use the client in Laravel and Symfony](/sdk/php/configuration#frameworks).
+
+   | Argument | Description |
+   |---|---|
+   | `apiKey` | Your environment API key. Without this argument, the client reads `PERMIT_API_KEY`. If both are missing, `new Permit()` throws an `\InvalidArgumentException`. |
+   | `pdpUrl` | The URL of the PDP that evaluates checks: `http://localhost:7766` for the container PDP, or `https://cloudpdp.api.permit.io` for the Cloud PDP. Without this argument, the client reads `PERMIT_PDP_URL`, and then uses `http://localhost:7766`. |
+
+   For timeouts, retries, and the other settings, see [Configure the PHP SDK](/sdk/php/configuration).
+
+3. Sync a test user and assign a role. Use a test environment with a `document` resource that has a `create` action, and an `admin` role that grants `document:create`. Replace `john@permit.io` with the test user's key.
+
+   ```php
+   use Permit\Model\UserCreate;
+   use Permit\Model\UserRoleCreate;
+
+   // creates the user, or updates the user with this key
+   $result = $permit->users()->sync(new UserCreate(
+       'john@permit.io',
+       email: 'john@permit.io', // optional
+       firstName: 'John', // optional
+       lastName: 'Smith', // optional
+       // optional: ABAC policies can use the attributes in each check
+       attributes: ['age' => 20, 'subscription' => 'pro'],
+   ));
+   echo $result->created ? 'Created the user' : 'Updated the user', "\n";
+
+   // assigns the `admin` role to the user in the `default` tenant
+   $permit->users()->assignRole('john@permit.io', new UserRoleCreate('admin', tenant: 'default'));
+   ```
+
+   In your application, call `$permit->users()->sync()` after you authenticate the user. Assign roles only from trusted application logic.
+
+### Check permissions with the PHP SDK
+
+Call `$permit->check($user, $action, $resource)`. The check returns `true` for an allowed action and `false` for a denied action. If the check fails, for example because the PDP can't be reached, it throws a `PermitException`.
+
+| Argument | Description |
+|---|---|
+| `user` | The user key as a string, or a `CheckUser` with the key and optional `attributes`. The user key is typically the user ID from your authentication provider. |
+| `action` | The action key as a string, for example `'create'`. |
+| `resource` | A resource type such as `'document'`, a resource instance such as `'document:report-7'`, or a `CheckResource` with the type and optional `key`, `tenant`, and `attributes`. |
+| `context` | An optional array with data about the request, such as an IP address. |
+
+This example checks whether the user you synced can `create` a `document` in the `default` tenant:
+
+```php
+use Permit\CheckResource;
+
+$document = new CheckResource('document', tenant: 'default');
+$permitted = $permit->check('john@permit.io', 'create', $document);
+
+if ($permitted) {
+    echo "John is PERMITTED to create a document\n";
+} else {
+    echo "John is NOT PERMITTED to create a document\n";
+}
+```
+
+After the PDP receives the role assignment, the example prints `John is PERMITTED to create a document`. If you see `John is NOT PERMITTED to create a document`, verify the role and tenant keys, and retry after the PDP syncs.
+
+:::warning Deny access when a check throws
+Allow the action only when the check returns `true`. If you catch a `PermitException`, deny the action. See [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries#deny-on-failure).
+:::
+
+In a multi-tenant application, pass the tenant key as `tenant` of the `CheckResource`. To read the keys of your tenants, call `$permit->tenants()->all()`.
+
+:::note Where checks run and where user data is stored
+`$permit->check()` sends each check to the PDP URL you configure. A container PDP evaluates checks on your machine, using policy and data that the PDP loads from Permit. Users, roles, and attributes that you sync with `$permit->users()->sync()` are stored in the Permit control plane.
+:::
+
+### Check ABAC permissions with the PHP SDK
+
+An attribute-based access control (ABAC) policy grants permissions based on user and resource attributes, grouped into user sets and resource sets. See [ABAC policy components](/how-to/build-policies/abac/components). ABAC checks need a container PDP.
+
+To check an ABAC policy, pass a `CheckUser` and a `CheckResource` with `attributes`. This example assumes that your policy uses the user attribute `department` and the resource attribute `approved`:
+
+```php
+use Permit\CheckResource;
+use Permit\CheckUser;
+
+$user = new CheckUser('john@permit.io', attributes: ['department' => 'finance']);
+$document = new CheckResource('document', tenant: 'default', attributes: ['approved' => true]);
+
+$permitted = $permit->check($user, 'create', $document);
+```
+
+The attributes count for this check only, and don't change what Permit has stored.
+
+### Run a full PHP example app
+
+This script answers each web request with the result of a permission check, on the built-in web server of PHP.
+
+1. Save the following code as `app.php`, next to the `vendor` folder. Set `PERMIT_API_KEY` in your environment, and replace `john@permit.io` with the key of a user in that environment. In production, take the user key from the authenticated session.
+
+   ```php
+   <?php
+
+   declare(strict_types=1);
+
+   use Permit\CheckResource;
+   use Permit\Exception\PermitException;
+   use Permit\Permit;
+
+   require __DIR__ . '/vendor/autoload.php';
+
+   $permit = new Permit(pdpUrl: 'http://localhost:7766');
+   $document = new CheckResource('document', tenant: 'default');
+
+   try {
+       $permitted = $permit->check('john@permit.io', 'create', $document);
+       http_response_code($permitted ? 200 : 403);
+       $answer = ['user' => 'john@permit.io', 'permitted' => $permitted];
+   } catch (PermitException $e) {
+       error_log($e->getMessage());
+       http_response_code(503);
+       $answer = ['error' => 'The permission check failed'];
+   }
+
+   header('Content-Type: application/json');
+   echo json_encode($answer, JSON_THROW_ON_ERROR);
+   ```
+
+2. Run the app:
+
+   ```bash
+   php -S 127.0.0.1:4000 app.php
+   ```
+
+3. Open `http://127.0.0.1:4000` in a browser.
+
+If the user's role grants `create` on `document`, the page returns HTTP `200` with this body:
+
+```json
+{"user":"john@permit.io","permitted":true}
+```
+
+Otherwise, the page returns HTTP `403` with `"permitted":false`. If you expect an allow, check that the user has a role that grants `create` on `document`, and that the container PDP runs with an API key of the same environment.
+
+For more check options, see [Permission checks with the PHP SDK](/sdk/php/permission-checks).

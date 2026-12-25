@@ -1,0 +1,121 @@
+---
+sidebar_position: 1.1
+title: Upgrade the PHP SDK to version 1
+sidebar_label: Upgrade to version 1
+description: "Move a PHP application from the dev-main branch to version 1 of permit-php: the package, the changes PHP doesn't report, and a table of the common calls."
+---
+
+Version 1.0.0 is the first release of the Permit.io PHP SDK on Packagist. This page is for PHP developers whose application uses the `dev-main` branch of the `permit-php` repository. It covers the steps of the upgrade, the changes that PHP doesn't report, and the replacement of the common calls. The [migration guide](https://github.com/permitio/permit-php/blob/main/MIGRATION.md) in the SDK repository describes each change with code before and after, and lists the classes and methods of the generated client.
+
+| | `dev-main` before version 1 | Version 1 |
+|---|---|---|
+| Installation | A VCS repository in `composer.json` | `permitio/permit-php` from Packagist |
+| Client | `OpenAPI\Client\Permit` for checks, and one class for each part of the API | `Permit\Permit` for checks and the API |
+| Models | `OpenAPI\Client\Model`, with getters and setters | `Permit\Model`, with read-only properties |
+| Exceptions | `OpenAPI\Client\ApiException` and classes of PHP | `Permit\Exception\PermitException` and its subclasses |
+| HTTP library | Guzzle | The PHP extension `curl` |
+
+## Upgrade an application \{#upgrade}
+
+1. Run your application on PHP 8.3 or later, in a 64-bit build. Make sure that its tests cover each call to Permit, and commit that state.
+2. Read [Changes that PHP doesn't report](#silent-changes).
+3. In `composer.json`, delete the entry for `permit-php` from `repositories`, and remove the requirement on `dev-main`.
+4. Run `composer require permitio/permit-php`. If your own code uses Guzzle, declare it with `composer require guzzlehttp/guzzle`.
+5. Change the calls with [Earlier calls and their version 1 replacements](#calls), in the same step as the package. An application can't have both versions, because the package has the same name.
+6. Search your code for `OpenAPI\Client`. A static analyzer such as PHPStan finds old names without running the code.
+7. Run your tests with a user who is allowed, a user who is denied, and a PDP that can't be reached. The last one must not give access.
+
+To let a coding agent do the upgrade, give it the [migration skill](https://github.com/permitio/permit-php/tree/main/.agents/skills/permit-php-migrate) from the SDK repository.
+
+## Changes that PHP doesn't report \{#silent-changes}
+
+Code can still run after the upgrade and behave differently. Check each of these changes:
+
+| Subject | Version 1 | What to change |
+|---|---|---|
+| Failed calls | Throw a `PermitException`. PHP doesn't check the class name in a `catch`, so a block with an old name stays and never runs. | Catch `Permit\Exception\PermitException` or a subclass. See [Exceptions](/sdk/php/errors-and-retries#exceptions). |
+| Text such as `document:doc-1` | Names one resource instance, the document `doc-1`. | Pass a type alone to check the type. Use a `CheckResource` for an instance in a tenant. |
+| PDP URL | Without `pdpUrl` and `PERMIT_PDP_URL`, the client asks the PDP at `http://localhost:7766`. | To use the Cloud PDP, pass `https://cloudpdp.api.permit.io`. |
+| Environment variables | The client reads `PERMIT_API_KEY`, `PERMIT_PDP_URL`, and `PERMIT_API_URL` with `getenv()` for arguments that you leave out. | Check that the variables hold the right values where the application runs. See [Use the client in Laravel and Symfony](/sdk/php/configuration#frameworks). |
+| Timeout and retries | A call takes at most 30 seconds, including up to 3 retries. | If your own code repeats a failed call, use `RetryPolicy::none()` or remove your retries. See [Timeouts](/sdk/php/configuration#timeouts). |
+| Resource without a tenant | The client sends the tenant `default`. | Name the tenant of each resource. See [Default tenant](/sdk/php/configuration#default-tenant). |
+| Length of a list | `list()` returns one `Page` with 30 items. | To read every item, use `all()`. A page is an object, so replace `empty($page)` with `count($page) === 0`. |
+| `null` in an update | Clears the stored value. | Pass `NotSet::Value` when there is nothing to change. |
+| Attributes in a result | Arrays at every depth. | Read `$attributes['address']['city']` and not a property. |
+| Enum values in a result | Strings, such as `'number'`. | Compare with the `value` of the case, such as `AttributeType::Number->value`. |
+| Text form of a result | Hides personal data and is not JSON. | Use `json_encode($user)`. Read a secret with `reveal()`. |
+| Extra arguments | The calls take no project and no environment. PHP drops arguments that a method doesn't have, so an old call can act on the wrong key. | Remove both arguments in the same step in which you change the method name. |
+| Dates | `\DateTimeImmutable`. `modify()` returns a new date. | Use the returned value. |
+
+## Earlier calls and their version 1 replacements \{#calls}
+
+### Client and permission checks \{#calls-client}
+
+| `dev-main` before version 1 | Version 1 |
+|---|---|
+| `new OpenAPI\Client\Permit($apiKey, $pdpUrl)` | `new Permit\Permit($apiKey, $pdpUrl)` |
+| `check($user, $action, $type)` | `$permit->check($user, $action, $type)` |
+| `check($user, $action, $type, $tenant)` | `$permit->check($user, $action, new CheckResource($type, tenant: $tenant))` |
+| `isAllowedAllowedPost($query)->getAllow()` | `$permit->check($user, $action, $resource, context: $context)` |
+| `isAllowedBulkAllowedBulkPost($queries)` | `$permit->bulkCheck($checks)` with a list of `CheckRequest` |
+| `getUserPermissionsUserPermissionsPost($query)` | `$permit->getUserPermissions($user, tenants: $tenants)` |
+| `getUserTenantsUserTenantsPost($query)` | `$permit->getUserTenants($user)` |
+| `authorizedUsersAuthorizedUsersPost($query)` | `$permit->getAuthorizedUsers($action, $resource)` |
+
+### Generated API classes \{#calls-api}
+
+Each class `OpenAPI\Client\Api\*Api` is a method of the client. The client looks up the project and the environment of the API key, so the calls don't take them:
+
+| `dev-main` before version 1 | Version 1 |
+|---|---|
+| `UsersApi::createUser($project, $environment, $user)` | `$permit->users()->create($user)` |
+| `UsersApi::replaceUser($project, $environment, $key, $user)` | `$permit->users()->sync($user)`. The result has `user` and `created`. |
+| `UsersApi::listUsers($project, $environment)` | `$permit->users()->list()` for one page, or `$permit->users()->all()` for every page |
+| `UsersApi::assignRoleToUser(...)` | `$permit->users()->assignRole($user, new UserRoleCreate($role, tenant: $tenant))` |
+| `RolesApi::assignPermissionsToRole(...)` | `$permit->roles()->assignPermissions($role, $permissions)` |
+| `TenantsApi::createTenant(...)` | `$permit->tenants()->create(new TenantCreate($key, $name))` |
+| `AuthenticationApi::elementsLoginAs(...)` | `$permit->elements()->loginAs($user, $tenant)` |
+| `$user->getEmail()` | `$user->email` |
+| `ApiException::getResponseBody()` | `$errorCode`, `$detail`, `$requestId`, and `$additionalInfo` of an `ApiException` |
+
+For another project or environment, use [`$permit->withScope()`](/sdk/php/configuration#scope).
+
+## Before and after \{#before-and-after}
+
+Both samples check whether a user can read documents in a tenant, and deny access when the check fails. Before version 1:
+
+```php
+use OpenAPI\Client\Permit;
+
+$permit = new Permit($apiKey, 'http://localhost:7766');
+
+try {
+    $allowed = $permit->check('john@permit.io', 'read', 'document', 'acme-corp');
+} catch (Throwable) {
+    $allowed = false;
+}
+```
+
+Version 1:
+
+```php
+use Permit\CheckResource;
+use Permit\Exception\PermitException;
+use Permit\Permit;
+
+$permit = new Permit($apiKey, 'http://localhost:7766');
+
+try {
+    $document = new CheckResource('document', tenant: 'acme-corp');
+    $allowed = $permit->check('john@permit.io', 'read', $document);
+} catch (PermitException) {
+    $allowed = false;
+}
+```
+
+## Next steps
+
+- [Configure the PHP SDK](/sdk/php/configuration).
+- [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+- [Migration guide in the SDK repository](https://github.com/permitio/permit-php/blob/main/MIGRATION.md).
+- [PHP SDK API reference](https://permitio.github.io/permit-php/).

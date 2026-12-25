@@ -1,0 +1,274 @@
+---
+sidebar_position: 1.2
+title: Configure the PHP SDK
+sidebar_label: Configuration
+description: "Reference for the PHP SDK client: options, environment variables, Laravel and Symfony, PDP and API URLs, API key scope, timeouts, certificates, and logging."
+---
+
+`new Permit()` creates a Permit.io client from arguments and environment variables. This reference is for PHP developers who set up the client for development and production. It describes version 1 of the `permitio/permit-php` package. To install the package and make a first check, see [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+
+## Client settings \{#options}
+
+`new Permit()` takes the API key, the URLs, and a `ClientOptions` object. An argument that you leave out comes from its environment variable, when the variable is set and not empty, and otherwise from its default.
+
+| Argument of `Permit` | Environment variable | Default | Description |
+|---|---|---|---|
+| `apiKey` | `PERMIT_API_KEY` | None | The Permit API key. `new Permit()` throws an `\InvalidArgumentException` without an API key. |
+| `pdpUrl` | `PERMIT_PDP_URL` | `http://localhost:7766` | The URL of the policy decision point (PDP) that evaluates checks. See [Container PDP and Cloud PDP](#pdp). |
+| `apiUrl` | `PERMIT_API_URL` | `https://api.permit.io` | The URL of the Permit API. |
+| `options` | None | `new ClientOptions()` | The settings in the next table. |
+
+Pass the arguments of `ClientOptions` by name:
+
+| Argument of `ClientOptions` | Default | Description |
+|---|---|---|
+| `timeout` | `30.0` | The longest that a call may take, in seconds, including its retries. See [Timeouts](#timeouts). |
+| `apiTimeout` | The value of `timeout` | The timeout of the calls to the Permit API, and of the calls that `factsViaPdp` sends to the PDP. |
+| `pdpTimeout` | The value of `timeout` | The timeout of the permission checks. |
+| `retry` | Up to 3 retries | How often a failed request is sent again. See [Retries](/sdk/php/errors-and-retries#retries). |
+| `scope` | The scope of the API key | The project and the environment that the calls to the Permit API act on. See [API key levels and scope](#scope). |
+| `factsViaPdp` | `false` | Sends the calls for users, tenants, role assignments, resource instances, and relationship tuples through a container PDP. See [Facts through the PDP](#facts-via-pdp). |
+| `waitForSync` | The settings of the PDP | How long the container PDP waits for a write to reach it. Needs `factsViaPdp`. |
+| `defaultTenant` | `'default'` | The tenant of a check whose resource names no tenant. See [Default tenant](#default-tenant). |
+| `context` | Empty | A context that the client sends with every permission check. The client merges it with the context of the call. |
+| `logger` | None | A function that gets an event for each request. See [Logging](#logging). |
+| `caFile` | The certificates of the system | A PEM file with the certificate authorities to trust. See [Proxies and certificates](#proxies). |
+
+## Create a client \{#create-a-client}
+
+This client reads the API key from the `PERMIT_API_KEY` environment variable and sets two values in code:
+
+```php
+use Permit\ClientOptions;
+use Permit\Permit;
+
+$permit = new Permit(
+    pdpUrl: 'http://localhost:7766',
+    options: new ClientOptions(timeout: 10.0),
+);
+```
+
+Create one client for your application, because the client keeps its connections open for the next call. `new Permit()` sends no request. A client can't change after you create it. `$permit->withTimeout()` and `$permit->withScope()` return another client on the same connections.
+
+The client reads the environment variables with `getenv()`. It doesn't see a value that a `.env` loader puts only into `$_ENV` or `$_SERVER`.
+
+## Use the client in Laravel and Symfony \{#frameworks}
+
+Pass the API key and the PDP URL from the configuration of your framework, and let the framework share one client.
+
+### Laravel \{#laravel}
+
+Add the settings to the array in `config/services.php`:
+
+```php
+return [
+    'permit' => [
+        'key' => env('PERMIT_API_KEY'),
+        'pdp_url' => env('PERMIT_PDP_URL'),
+    ],
+];
+```
+
+Register the client in `app/Providers/AppServiceProvider.php`:
+
+```php
+<?php
+
+namespace App\Providers;
+
+use Illuminate\Support\ServiceProvider;
+use Permit\Permit;
+
+class AppServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->app->singleton(Permit::class, static fn(): Permit => new Permit(
+            config('services.permit.key'),
+            config('services.permit.pdp_url'),
+        ));
+    }
+}
+```
+
+To keep the client between requests in Laravel Octane, add `Permit::class` to the list `warm` in `config/octane.php`.
+
+### Symfony \{#symfony}
+
+Add the service to `config/services.yaml`, and set both environment variables:
+
+```yaml
+services:
+    Permit\Permit:
+        arguments:
+            $apiKey: '%env(PERMIT_API_KEY)%'
+            $pdpUrl: '%env(PERMIT_PDP_URL)%'
+```
+
+In both frameworks, name `Permit` as the type of a constructor argument, and the framework passes the client.
+
+### PHP-FPM and workers \{#workers}
+
+- **PHP-FPM** starts each web request without objects, so a client and its connections live for one web request. If a web request calls the Permit API, set `scope`, which saves the client one request. By default, PHP-FPM hides the environment variables of its container from your code. Name the variables in the settings of the pool, for example `env[PERMIT_PDP_URL] = $PERMIT_PDP_URL`.
+- **Workers**, such as RoadRunner, FrankenPHP in worker mode, or a queue worker, keep the client and its connections.
+- **Queued jobs.** A client can't be serialized. Get the client where the job runs, and don't put it into the data of the job.
+
+## Container PDP and Cloud PDP \{#pdp}
+
+Set `pdpUrl` to the PDP that evaluates your checks:
+
+| PDP | PDP URL | Use it for |
+|---|---|---|
+| Container PDP, which you run | `http://localhost:7766`, or the URL of your container | Every policy model, including attribute-based access control (ABAC), and every call of the SDK |
+| Cloud PDP, which Permit runs | `https://cloudpdp.api.permit.io` | Role-based access control (RBAC) and relationship-based access control (ReBAC) policies |
+
+To start a container, see [Run the PDP](/overview/run-pdp). For the policy models and the limits of the Cloud PDP, see [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+A container PDP accepts only the API key that it runs with. A check with another API key throws a `ForbiddenException`. Use HTTPS for a PDP on another machine, because each request holds the API key.
+
+Only a container PDP serves `$permit->checkInAllTenants()`, `$permit->checkUrl()`, `$permit->getLocalRoleAssignments()`, `$permit->getAllLocalRoleAssignments()`, and the calls that `factsViaPdp` sends to the PDP. With the Cloud PDP, the checks in this list throw a `NotFoundException` whose message says that the call needs a container PDP.
+
+:::warning The Cloud PDP ignores ABAC rules
+On the Cloud PDP, a check that only an ABAC rule allows returns `false` without an exception. Use a container PDP to evaluate ABAC rules.
+:::
+
+## Default tenant \{#default-tenant}
+
+A check of a resource without a tenant uses the client's default tenant. The default tenant is `default`, the key of the tenant that every environment starts with.
+
+In an application with several tenants, create the client with `defaultTenant: null`:
+
+```php
+use Permit\ClientOptions;
+use Permit\Permit;
+
+$permit = new Permit(options: new ClientOptions(defaultTenant: null));
+```
+
+A check, a bulk check, a filter, or a query for authorized users whose resource names no tenant then throws an `\InvalidArgumentException` and sends no request, so you find a tenant that you forgot.
+
+## API key levels and scope \{#scope}
+
+A Permit API key belongs to an environment, to a project, or to the organization. An application that checks permissions and syncs users uses an environment API key, and needs no scope setting.
+
+With a project or an organization API key, name the project and the environment:
+
+```php
+use Permit\ClientOptions;
+use Permit\Permit;
+use Permit\Scope;
+
+$permit = new Permit(options: new ClientOptions(scope: new Scope('my-project', 'staging')));
+```
+
+`$permit->withScope('my-project', 'staging')` returns a client for another scope with the same API key and connections. `$permit->getScope()` returns the project and the environment of the client. Without the option `scope`, it asks the Permit API, so call it in a health check to find a wrong API key.
+
+:::warning The scope doesn't change which environment the PDP uses
+The scope applies to calls to the Permit API only. A check acts on the environment of the PDP's API key. To check permissions in another environment, create a client with the URL of a PDP that serves it.
+
+With `factsViaPdp`, the calls for facts act on the environment of the PDP too. On a client from `withScope()`, they throw a `\LogicException`. For the facts of another environment, use a client without `factsViaPdp`.
+:::
+
+## Timeouts \{#timeouts}
+
+A call takes at most its timeout, from its start to its result, across every request, every retry, and every wait between them. The default is 30 seconds.
+
+If a PDP accepts a request and doesn't answer, a check waits for the whole timeout. This client allows two seconds for permission checks and 10 seconds for calls to the Permit API. The last line sets a shorter timeout for one check:
+
+```php
+use Permit\ClientOptions;
+use Permit\Permit;
+
+$permit = new Permit(options: new ClientOptions(apiTimeout: 10.0, pdpTimeout: 2.0));
+
+$permitted = $permit->withTimeout(0.5)->check('john@permit.io', 'read', 'document');
+```
+
+A call that runs out of time throws a `TimeoutException`.
+
+## Facts through the PDP \{#facts-via-pdp}
+
+By default, the client writes users, tenants, role assignments, resource instances, and relationship tuples through the Permit API, and the PDP gets each change from Permit after the write returns. A check right after the write can miss the change.
+
+`factsViaPdp: true` sends these calls through a container PDP, which forwards each call to Permit and can wait until a write reaches it before it answers:
+
+```php
+use Permit\ClientOptions;
+use Permit\Model\UserRoleCreate;
+use Permit\Permit;
+use Permit\SyncPolicy;
+use Permit\SyncWait;
+
+$permit = new Permit(options: new ClientOptions(
+    factsViaPdp: true,
+    waitForSync: new SyncWait(5.0, SyncPolicy::Fail),
+));
+
+$permit->users()->assignRole('john@permit.io', new UserRoleCreate('admin', tenant: 'default'));
+$permitted = $permit->check('john@permit.io', 'create', 'document');
+```
+
+With `SyncPolicy::Fail`, a write that doesn't reach the PDP in time throws an `ApiException` with status 424, although Permit made the change. With `SyncPolicy::Ignore`, the call returns as usual.
+
+- **Timeout.** These calls use `apiTimeout`. For a write that can wait, the client adds the seconds of `waitForSync` to it.
+- **Another wait for one call.** `$permit->users()->waitForSync(10.0)` returns the same service with another wait.
+- **Assigned roles.** `$permit->users()->getAssignedRoles()` always asks the Permit API.
+- **Other PDPs.** Leave `factsViaPdp` off if the environment has PDPs with another PDP configuration. Of the writes that can wait, Permit sends them only the removal of a role, so they can use the old data until they read all their data again.
+
+For the writes that can wait, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+
+## Proxies and certificates \{#proxies}
+
+For an `https` URL, the client uses the proxy in the environment variable `https_proxy`, except for the hosts in `no_proxy`:
+
+```bash
+export https_proxy=http://proxy.example.com:8080
+export no_proxy=pdp.example.com
+```
+
+The client reaches an `http` URL and your own machine directly, without a proxy. It doesn't follow redirects, so set `pdpUrl` and `apiUrl` to the final address. In PHP-FPM, set the variables in the pool, as in [PHP-FPM and workers](#workers).
+
+To trust a private certificate authority, set `caFile` to a PEM file:
+
+```php
+use Permit\ClientOptions;
+use Permit\Permit;
+
+$permit = new Permit(
+    pdpUrl: 'https://pdp.example.com',
+    options: new ClientOptions(caFile: '/etc/ssl/permit-certificates.pem'),
+);
+```
+
+The file takes the place of the certificates of the system, for the Permit API too. Put your own certificate authority and the public ones into it. On Debian and Ubuntu, this command makes such a file:
+
+```bash
+cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > permit-certificates.pem
+```
+
+The client always checks the certificate of the server, and has no setting to turn that off.
+
+## Logging \{#logging}
+
+The client logs nothing by default. `logger` takes a function, which gets a `LogEvent` with a level, a message, and a context. This sample passes each event to `$logger`, a PSR-3 logger such as Monolog:
+
+```php
+use Permit\ClientOptions;
+use Permit\LogEvent;
+use Permit\Permit;
+
+$permit = new Permit(options: new ClientOptions(
+    logger: static function (LogEvent $event) use ($logger): void {
+        $logger->log($event->level, $event->message, $event->context);
+    },
+));
+```
+
+At the level `debug`, the client writes one event for each request, with the route, the status, the attempt, and the duration. No event has an API key, a header, or a body. Settings that look wrong write a `warning`.
+
+## Next steps
+
+- [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+- [Permission checks with the PHP SDK](/sdk/php/permission-checks).
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production).
+- [PHP SDK API reference](https://permitio.github.io/permit-php/): every setting of the client.

@@ -1,0 +1,166 @@
+---
+sidebar_position: 1.5
+title: Manage users and roles with the PHP SDK
+sidebar_label: Users and roles
+description: "Create tenants, users, roles, and resources from PHP code, assign roles, read lists page by page, and clear or keep a stored value."
+---
+
+The Permit.io PHP SDK has a service for each part of the Permit API, such as `$permit->users()` and `$permit->roles()`. This page is for PHP developers who create users, tenants, roles, and resources from code. It describes version 1 of the `permitio/permit-php` package.
+
+The examples assume an initialized `Permit` client in `$permit`, as set up in [Check permissions with the PHP SDK](/sdk/php/quickstart-php). The classes that the calls take and return are in the namespace `Permit\Model`.
+
+## Sync a user when they sign in \{#sync-a-user}
+
+`$permit->users()->sync()` creates the user, or updates the user with this key. Call it when a user signs up or signs in:
+
+```php
+use Permit\Model\UserCreate;
+
+$result = $permit->users()->sync(new UserCreate(
+    'john@permit.io',
+    email: 'john@permit.io',
+    firstName: 'John',
+    attributes: ['department' => 'finance'],
+));
+
+echo $result->user->key, $result->created ? " is a new user\n" : " was updated\n";
+```
+
+A field that you leave out keeps its stored value. `sync()` never removes a role. The client sends the request again after a lost reply, and `$result->created` can then be `false` for a user that the first request created. Don't use `created` alone to decide whether to assign a role.
+
+## Assign roles in a tenant \{#roles-in-a-tenant}
+
+Create the tenant once, for example when a customer signs up. Then assign a role in the tenant:
+
+```php
+use Permit\Model\TenantCreate;
+use Permit\Model\UserRoleCreate;
+
+$permit->tenants()->create(new TenantCreate('acme-corp', 'Acme Corp'));
+
+$viewer = new UserRoleCreate('viewer', tenant: 'acme-corp');
+$permit->users()->assignRole('john@permit.io', $viewer);
+
+foreach ($permit->users()->getAssignedRoles('john@permit.io') as $assignment) {
+    echo $assignment->role, ' in ', $assignment->tenant, "\n";
+}
+```
+
+`$permit->tenants()->create()` throws a `ConflictException` if the tenant exists. `$permit->users()->assignRole()` succeeds when the user already has the role.
+
+Remove the role when the user leaves the tenant:
+
+```php
+use Permit\Model\UserRoleRemove;
+
+$permit->users()->unassignRole('john@permit.io', new UserRoleRemove('viewer', 'acme-corp'));
+```
+
+To assign or remove many roles in one request, use `$permit->roleAssignments()->bulkAssign()` and `$permit->roleAssignments()->bulkUnassign()`.
+
+## Create resources and roles \{#resources-and-roles}
+
+You can create resources and roles in the Policy Editor of the Permit dashboard or in code. A permission of a role is a resource and one of its actions:
+
+```php
+use Permit\Model\ActionBlockEditable;
+use Permit\Model\ResourceCreate;
+use Permit\Model\RoleCreate;
+
+$permit->resources()->create(new ResourceCreate('invoice', 'Invoice', [
+    'read' => new ActionBlockEditable(),
+    'pay' => new ActionBlockEditable(),
+]));
+
+$permit->roles()->create(
+    new RoleCreate('accountant', 'Accountant', permissions: ['invoice:read']),
+);
+$permit->roles()->assignPermissions('accountant', ['invoice:pay']);
+```
+
+`assignPermissions()` and `removePermissions()` change some permissions of a role. `$permit->roles()->update()` with `permissions` replaces all of them.
+
+For roles on resource instances, relationships, and condition sets, see the [example programs](https://github.com/permitio/permit-php/tree/main/examples) in the SDK repository. Each service has one.
+
+## Update, clear, or keep a value \{#clear-a-value}
+
+In an update, a field that you leave out keeps its stored value, and `null` clears it:
+
+```php
+use Permit\Model\UserUpdate;
+
+// changes the first name, clears the last name, and keeps the email
+$permit->users()->update('john@permit.io', new UserUpdate(firstName: 'Johnny', lastName: null));
+```
+
+If a variable is null when there is nothing to change, pass `$email ?? NotSet::Value` with `Permit\NotSet`. In a create or a sync, `null` leaves the field out.
+
+## Attributes \{#attributes}
+
+Attributes are arrays with names. A value is a string, a number, a boolean, null, a list, or another array with names:
+
+```php
+use Permit\Model\UserCreate;
+
+$permit->users()->sync(new UserCreate('john@permit.io', attributes: [
+    'level' => 3,
+    'teams' => ['finance', 'audit'],
+]));
+
+$level = $permit->users()->get('john@permit.io')->attributes['level'];
+```
+
+New attributes in a `sync()` or an `update()` replace all stored attributes, so send every attribute that has to stay. An empty array is an empty list. For an empty object, write `new \stdClass()`.
+
+## Read lists \{#lists}
+
+`list()` returns one page, and `all()` reads every page. `all()` asks for the next page when your loop gets there, so any step of the loop can throw a `PermitException`:
+
+```php
+use Permit\Filter\UserFilter;
+
+$page = $permit->users()->list(new UserFilter(role: 'viewer'), page: 1, perPage: 50);
+echo count($page), ' of ', $page->totalCount, "\n";
+
+foreach ($permit->users()->all() as $user) {
+    echo $user->key, ': ', $user->email ?? 'no email', "\n";
+}
+```
+
+A page has 30 items unless you set `perPage`, up to 100. A page is an object, so `empty($page)` is always `false`. Use `count($page)`.
+
+If your loop deletes the items that `all()` returns, read the whole list first with `iterator_to_array()`. Otherwise the later items move to pages that the loop has read already.
+
+Null as a filter throws a `\TypeError`, because it would list everything. If a filter is optional, pass `NotSet::Value`:
+
+```php
+use Permit\Filter\UserFilter;
+use Permit\NotSet;
+
+$role = $_GET['role'] ?? '';
+$users = $permit->users()->list(new UserFilter(role: $role === '' ? NotSet::Value : $role));
+```
+
+## Personal data and secrets in logs \{#hidden-values}
+
+The text form of a result, `var_dump()`, and `print_r()` show `[REDACTED]` for names, emails, and attributes. `json_encode()`, `var_export()`, and `dd()` show every value, so log single fields.
+
+A credential in a result, such as the secret of an API key or a login URL, is a `Permit\Secret`. Read it with `reveal()`:
+
+```php
+$login = $permit->elements()->loginAs('john@permit.io', 'default');
+
+if ($login->error !== null) {
+    throw new RuntimeException("Permit refused the login: {$login->error}");
+}
+$loginUrl = $login->redirectUrl->reveal();
+```
+
+Redirect only the user who signed in to this URL, because it signs them in to [Permit Elements](/embeddable-uis/overview).
+
+## Next steps
+
+- [Permission checks with the PHP SDK](/sdk/php/permission-checks).
+- [Facts through the PDP](/sdk/php/configuration#facts-via-pdp), to see a change in the next check.
+- [Sync users](/how-to/sync-users).
+- [PHP SDK API reference](https://permitio.github.io/permit-php/): every service and its methods.

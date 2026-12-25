@@ -1,0 +1,210 @@
+---
+sidebar_position: 1.4
+title: Permission checks with the PHP SDK
+sidebar_label: Permission checks
+description: "Check one object or many, filter a list, list a user's permissions and tenants, find who has access, check URLs, and send AuthZEN evaluations from PHP."
+---
+
+The Permit.io PHP SDK sends each permission check to a policy decision point (PDP). This page is for PHP developers who need more than one `$permit->check()` call, for example to filter a list or to show who has access. It describes version 1 of the `permitio/permit-php` package.
+
+The examples assume an initialized `Permit` client in `$permit`, as set up in [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+
+| Question | Method | PDP |
+|---|---|---|
+| May the user do this? | [`$permit->check()`](#check) | Any |
+| Which of these checks pass? | [`$permit->bulkCheck()`](#bulk-check) | Any |
+| Which objects of this list may the user see? | [`$permit->filterObjects()`](#filter-objects) | Any |
+| What may the user do? | [`$permit->getUserPermissions()`](#user-permissions) | Any |
+| In which tenants does the user have a role? | [`$permit->getUserTenants()`](#user-tenants) | Any |
+| In which tenants may the user do this? | [`$permit->checkInAllTenants()`](#all-tenants) | Container PDP only |
+| Who may do this? | [`$permit->getAuthorizedUsers()`](#authorized-users) | Any |
+| May the user send this HTTP request? | [`$permit->checkUrl()`](#check-url) | Container PDP only |
+| Which role assignments does the PDP hold? | [`$permit->getLocalRoleAssignments()`](#local-role-assignments) | Container PDP only |
+| An AuthZEN evaluation or search | [`$permit->authZen()`](#authzen) | Any |
+
+Each of these methods throws a `PermitException` when it fails. See [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries#deny-on-failure).
+
+## Check one object \{#check}
+
+A user is a key or a `CheckUser`. A resource is a string or a `CheckResource`. `context` holds data about the request that your policy can read:
+
+```php
+use Permit\CheckResource;
+use Permit\CheckUser;
+
+$user = new CheckUser('john@permit.io', attributes: ['department' => 'finance']);
+$report = new CheckResource('document', 'report-7', tenant: 'acme-corp');
+
+if ($permit->check($user, 'read', $report, context: ['ip' => '192.0.2.7'])) {
+    echo "John may read the report\n";
+}
+```
+
+| Resource | What the check is about |
+|---|---|
+| `'document'` | The resource type, in the default tenant |
+| `'document:report-7'` | One resource instance, in the default tenant |
+| `new CheckResource('document', tenant: 'acme-corp')` | The resource type, in the tenant `acme-corp` |
+| `new CheckResource('document', 'report-7', tenant: 'acme-corp')` | One resource instance, in the tenant `acme-corp` |
+
+- **Tenant.** The PDP counts the roles that the user has in the tenant you name, and doesn't check that the object belongs to it. Take the tenant from your own data, and not from the request of the user. See [Default tenant](/sdk/php/configuration#default-tenant).
+- **Attributes.** The attributes of a check count for that check only, and don't change what Permit has stored.
+- **Keys.** A blank key throws an `\InvalidArgumentException`, and null throws a `\TypeError`, so a missing key doesn't become a check of the whole type.
+- **Named arguments.** Pass the optional arguments by name, such as `tenant:` and `context:`. Their order can change.
+
+## Check many permissions in one request \{#bulk-check}
+
+`$permit->bulkCheck()` sends different checks in one request, and returns the answers in the order of the checks:
+
+```php
+use Permit\CheckRequest;
+
+[$mayRead, $mayDelete] = $permit->bulkCheck([
+    new CheckRequest('john@permit.io', 'read', 'document:report-7'),
+    new CheckRequest('john@permit.io', 'delete', 'document:report-7'),
+]);
+```
+
+If the PDP can't answer one of the checks, the whole call throws. An empty list returns an empty array.
+
+## Filter a list of objects \{#filter-objects}
+
+`$permit->filterObjects()` returns the entries of a list that the user may act on, with one request. The function returns the resource for each entry:
+
+```php
+use Permit\CheckResource;
+
+$reports = [
+    ['id' => 'report-7', 'title' => 'Budget'],
+    ['id' => 'report-8', 'title' => 'Salaries'],
+];
+
+$readable = $permit->filterObjects(
+    'john@permit.io',
+    'read',
+    $reports,
+    static fn(array $report): CheckResource
+        => new CheckResource('document', $report['id'], tenant: 'acme-corp'),
+);
+
+echo implode(', ', array_column($readable, 'title')), "\n";
+```
+
+The PDP limits the size of a request. Split a list with thousands of entries, for example with `array_chunk`.
+
+## List what a user may do \{#user-permissions}
+
+`$permit->getUserPermissions()` returns the permissions by object. A key such as `__tenant:acme-corp` stands for a whole tenant:
+
+```php
+$found = $permit->getUserPermissions('john@permit.io', tenants: ['acme-corp']);
+
+foreach ($found as $object => $allowed) {
+    echo $object, ': ', implode(', ', $allowed->permissions), "\n";
+}
+```
+
+The filters `tenants`, `resources`, and `resourceTypes` narrow the result. Leave a filter out to ask for everything. An empty list throws an `\InvalidArgumentException`. If your list of tenants is empty because the user may see none, don't call the method.
+
+The result holds the permissions from roles. For the permissions that attribute-based access control (ABAC) rules grant, use a container PDP, pass `context: ['enable_abac_user_permissions' => true]`, and name the types in `resourceTypes`, together with `__tenant`. See [Get all permissions of a user](/how-to/enforce-permissions/user-permissions).
+
+## List the tenants of a user \{#user-tenants}
+
+`$permit->getUserTenants()` returns the tenants in which the user has a role:
+
+```php
+foreach ($permit->getUserTenants('john@permit.io') as $tenant) {
+    echo $tenant->key, "\n";
+}
+```
+
+## Find the tenants in which a user may act \{#all-tenants}
+
+`$permit->checkInAllTenants()` returns the tenants in which the PDP allows the action. It needs a container PDP:
+
+```php
+foreach ($permit->checkInAllTenants('john@permit.io', 'read', 'document') as $tenant) {
+    echo $tenant->key, "\n";
+}
+```
+
+An empty array means that the PDP allows the action in no tenant.
+
+## Find who may act on an object \{#authorized-users}
+
+`$permit->getAuthorizedUsers()` returns the users who may do an action on a resource:
+
+```php
+use Permit\CheckResource;
+
+$report = new CheckResource('document', 'report-7', tenant: 'acme-corp');
+
+foreach ($permit->getAuthorizedUsers('read', $report)->users as $user) {
+    echo $user->key, "\n";
+}
+```
+
+## Check an HTTP request \{#check-url}
+
+`$permit->checkUrl()` asks whether a user may send an HTTP request. The [URL mapping rules](/how-to/enforce-permissions/url-mapping/url-mapping-check) of your environment turn the method and the URL into an action and a resource. The PDP denies a URL that no rule matches. The method needs a container PDP:
+
+```php
+$url = 'https://app.example.com/documents/report-7';
+
+if (!$permit->checkUrl('john@permit.io', 'GET', $url, tenant: 'acme-corp')) {
+    http_response_code(403);
+}
+```
+
+## Read the role assignments of the PDP \{#local-role-assignments}
+
+`$permit->getLocalRoleAssignments()` reads one page of the role assignments that a container PDP holds, and `$permit->getAllLocalRoleAssignments()` reads all of them:
+
+```php
+use Permit\Filter\LocalRoleAssignmentFilter;
+
+$inTenant = new LocalRoleAssignmentFilter(tenant: 'acme-corp');
+
+foreach ($permit->getAllLocalRoleAssignments($inTenant) as $assignment) {
+    echo $assignment->user, ': ', $assignment->role, "\n";
+}
+```
+
+A role assignment is data and not a decision. To allow an action, call `$permit->check()`.
+
+## Send AuthZEN evaluations \{#authzen}
+
+`$permit->authZen()` asks the PDP for decisions in the [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/). Use it if your application already works with AuthZEN's subjects, resources, and actions:
+
+```php
+use Permit\AuthZen\AuthZenEvaluation;
+use Permit\AuthZen\AuthZenResource;
+use Permit\AuthZen\AuthZenSubject;
+
+$john = new AuthZenSubject('user', 'john@permit.io');
+$report = new AuthZenResource('document', 'report-7', tenant: 'acme-corp');
+
+[$read, $write] = $permit->authZen()->evaluations([
+    new AuthZenEvaluation($john, 'read', $report),
+    new AuthZenEvaluation($john, 'write', $report),
+]);
+
+if ($read->allowed) {
+    echo "John may read the report\n";
+}
+```
+
+:::warning Read $allowed for the decision
+An AuthZEN decision is an object, because the reply can also hold a context. In PHP, an object is always true, so `if ($read)` runs when the PDP denies the action. Write `if ($read->allowed)`.
+:::
+
+Name the tenant of each resource, because these calls don't use the default tenant of the client. Without a tenant, a container PDP ignores the roles that the user has in a tenant, and the Cloud PDP checks the resource in the tenant `default`.
+
+`$permit->authZen()` also has `evaluation()` for one check, and the searches `searchSubjects()`, `searchResources()`, and `searchActions()`. A result of a search isn't a decision. Send it to `evaluations()` before you allow an action.
+
+## Next steps
+
+- [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+- [Manage users and roles with the PHP SDK](/sdk/php/users-and-roles).
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+- [PHP SDK API reference](https://permitio.github.io/permit-php/): every method and its arguments.
