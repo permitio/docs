@@ -31,7 +31,7 @@ A user can change code that runs in the browser. Use frontend checks to decide w
 - Your environment API key. See [Get your API key](/overview/get-api-key).
 - Node.js 22.x from 22.13.0, 24.x, or 26 and later. Use a bundler that supports ESM and package exports.
 - A running PDP. The example backend route connects to a PDP container at `http://localhost:7766`. See [Run the PDP](/overview/run-pdp).
-- A React or Next.js app with an authentication provider. The example uses [Clerk](https://clerk.com/). Any authentication provider works if it gives you the ID of the signed-in user.
+- A React or Next.js app that uses TypeScript and has an authentication provider. The example uses [Clerk](https://clerk.com/). Any authentication provider works if it gives you the ID of the signed-in user.
 
 ## Add CASL and Permit to a React or Next.js app \{#reactnextjs-implementation}
 
@@ -64,9 +64,12 @@ When you upgrade from 1.x, import `Permit` from the package root and move `custo
 
 Use [Clerk's `getAuth()`](https://clerk.com/docs/reference/nextjs/pages-router/get-auth) in a Next.js Pages Router app with Clerk middleware configured. The SDK sends `user` in the query string, but anyone can edit it. The route checks that value against the session and loads the user's attributes from Clerk.
 
-```js title="pages/api/permissions.js"
+```ts title="pages/api/permissions.ts"
+import type { NextApiRequest, NextApiResponse } from "next";
 import { clerkClient, getAuth } from "@clerk/nextjs/server";
 import { Permit } from "permitio";
+
+type Check = { action: string; resource: string };
 
 const resources = ["document", "files_for_poland_employees"];
 const permit = new Permit({
@@ -74,16 +77,19 @@ const permit = new Permit({
   pdp: process.env.PERMIT_PDP_URL,
 });
 
-export default async function handler(req, res) {
+const valid = (item: Partial<Check> | null): item is Check =>
+  item?.action === "view" && resources.includes(item.resource ?? "");
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== "POST") return res.status(405).end();
   const { userId } = getAuth(req);
   if (!userId) return res.status(401).end();
   if (req.query.user !== userId) return res.status(403).end();
-  const checks = req.body?.resourcesAndActions;
+  const checks: unknown = req.body?.resourcesAndActions;
   if (!Array.isArray(checks) || !checks.length || checks.length > resources.length) {
     return res.status(400).end();
   }
-  if (checks.some((item) => item?.action !== "view" || !resources.includes(item.resource))) {
+  if (!checks.every(valid)) {
     return res.status(400).end();
   }
   const { publicMetadata } = await (await clerkClient()).users.getUser(userId);
@@ -111,27 +117,34 @@ export default async function handler(req, res) {
 
 ### 3. Create the AbilityLoader component \{#creating-the-abilityloader-component}
 
-Add the next three blocks to `utils/AbilityLoader.jsx`. In `permit-fe-sdk` 2.x each client has its own cache. Create one client per session and keep it for subsequent checks.
+Add the next three blocks to `utils/AbilityLoader.tsx`. In `permit-fe-sdk` 2.x each client has its own cache. Create one client per session and keep it for subsequent checks.
 
 #### Share the abilities with a React context \{#creating-a-context}
 
 Create a context to share the loaded client and CASL ability with child components.
 
-```jsx title="utils/AbilityLoader.jsx"
-import { createContext, useEffect, useState } from "react";
+```tsx title="utils/AbilityLoader.tsx"
+import { createContext, useEffect, useState, type ReactNode } from "react";
 import { useAuth } from "@clerk/nextjs";
 import { Ability } from "@casl/ability";
-import { Permit } from "permit-fe-sdk";
+import { Permit, type ActionResourceSchema, type PermitCheckSchema } from "permit-fe-sdk";
 
-export const AbilityContext = createContext(null);
+type Access = {
+  userId: string;
+  sessionId: string;
+  permit: PermitCheckSchema;
+  ability: Ability;
+};
+
+export const AbilityContext = createContext<Access | null>(null);
 ```
 
 #### Choose the permissions to load \{#getting-abilities}
 
 List the checks to send in one request. Keep the resource keys in sync with the route. The document tile uses a CASL rule. The files tile also needs the country attribute described in [Check ABAC permissions with attributes](#working-with-rbac--abac).
 
-```js
-const checks = [
+```ts
+const checks: ActionResourceSchema[] = [
   { action: "view", resource: "document" },
   {
     action: "view",
@@ -147,10 +160,10 @@ Set `backendUrl` to the route you created. When the session changes, abort the r
 
 If a request fails or the response lacks one boolean per check, the SDK denies the batch and rejects the promise. Keep controls hidden on error. You can retry a failed load. After a successful load, call `reset()` before loading a different list on the same client.
 
-```jsx
-export function AbilityLoader({ children }) {
+```tsx
+export function AbilityLoader({ children }: { children: ReactNode }) {
   const { userId, sessionId } = useAuth();
-  const [access, setAccess] = useState(null);
+  const [access, setAccess] = useState<Access | null>(null);
 
   useEffect(() => {
     setAccess(null);
@@ -187,14 +200,15 @@ export function AbilityLoader({ children }) {
 
 ### 4. Wrap your app with AbilityLoader \{#wrapping-our-app-with-the-abilityloader}
 
-Wrap your app in `<AbilityLoader>` so that permissions load when a user signs in. In a Next.js app with the Pages Router, wrap the page component in `pages/_app.js`. Place `AbilityLoader` inside `ClerkProvider` so it can call `useAuth()`.
+Wrap your app in `<AbilityLoader>` so that permissions load when a user signs in. In a Next.js app with the Pages Router, wrap the page component in `pages/_app.tsx`. Place `AbilityLoader` inside `ClerkProvider` so it can call `useAuth()`.
 
-```js
+```tsx
+import type { AppProps } from "next/app";
 import { ClerkProvider } from "@clerk/nextjs";
 import { AbilityLoader } from "../utils/AbilityLoader";
 import "../styles/global.css";
 
-function MyApp({ Component, pageProps }) {
+function MyApp({ Component, pageProps }: AppProps) {
   return (
     <ClerkProvider {...pageProps}>
       <AbilityLoader>
@@ -213,7 +227,7 @@ In a component under `AbilityLoader`, read the client and the CASL ability with 
 
 #### Render based on an RBAC permission \{#conditional-render-for-rbac}
 
-```jsx
+```tsx
 import { useContext } from "react";
 import { AbilityContext } from "../utils/AbilityLoader";
 
@@ -227,7 +241,7 @@ export function DocumentTile() {
 
 The CASL rules omit attributes. To distinguish resources by their attributes, call the frontend client's `check()` with the same action, resource, and resource attributes used in the bulk request. It reads the cached answer and defaults to `false` when no answer matches.
 
-```jsx
+```tsx
 import { useContext } from "react";
 import { AbilityContext } from "../utils/AbilityLoader";
 
