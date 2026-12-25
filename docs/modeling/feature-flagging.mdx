@@ -27,7 +27,7 @@ The flow has three parts:
 
 - A Permit.io account and an environment API key. See [Get your API key](/overview/get-api-key).
 - A running PDP that your backend can reach at `http://localhost:7766`. See [Run the PDP](/overview/run-pdp).
-- A Next.js (React) app to render the dashboard in.
+- A Next.js (React) app that uses TypeScript, to render the dashboard in.
 - Node.js 22.x from 22.13.0, 24.x, or 26 and later. Use a bundler that supports ESM and package exports.
 - An authentication provider that gives your app the signed-in user's ID. This example uses [Clerk](https://clerk.com/).
 - The signed-in users synced to Permit with the `Viewer` role assigned. See [Sync users](/how-to/sync-users).
@@ -74,13 +74,16 @@ Check `view` on all four resources to show every tile:
 
 `permit-fe-sdk` doesn't call Permit directly, because that would put your environment API key in the browser. The frontend sends its checks to a route in your backend, and the route calls the PDP. When the frontend loads permissions in bulk, `permit-fe-sdk` sends a `POST` request to the route with the user ID in the `user` query parameter and a `resourcesAndActions` array in the body. The route must respond with a `permittedList` array holding one boolean per item, in the same order as the request.
 
-The following route handles that request. Save it at `pages/api/permit-check.js`, which Next.js serves at `/api/permit-check`. Any path works as long as you pass the same path as `backendUrl` in the `AbilityLoader` in [step 4](#creating-the-abilityloader).
+The following route handles that request. Save it at `pages/api/permit-check.ts`, which Next.js serves at `/api/permit-check`. Any path works as long as you pass the same path as `backendUrl` in the `AbilityLoader` in [step 4](#creating-the-abilityloader).
 
 Use [Clerk's `getAuth()`](https://clerk.com/docs/reference/nextjs/pages-router/get-auth) in a Next.js Pages Router app with Clerk middleware configured. The SDK sends `user` in the query string, but anyone can edit it. The route checks that value against the session and loads the user's attributes from Clerk.
 
-```js title="pages/api/permit-check.js"
+```ts title="pages/api/permit-check.ts"
+import type { NextApiRequest, NextApiResponse } from "next";
 import { clerkClient, getAuth } from "@clerk/nextjs/server";
 import { Permit } from "permitio";
+
+type Check = { action: string; resource: string };
 
 const resources = ["Products", "Product_Configurators", "Project_Builder", "Topics_for_you"];
 const permit = new Permit({
@@ -88,16 +91,19 @@ const permit = new Permit({
   pdp: process.env.PERMIT_PDP_URL,
 });
 
-export default async function handler(req, res) {
+const valid = (item: Partial<Check> | null): item is Check =>
+  item?.action === "view" && resources.includes(item.resource ?? "");
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== "POST") return res.status(405).end();
   const { userId } = getAuth(req);
   if (!userId) return res.status(401).end();
   if (req.query.user !== userId) return res.status(403).end();
-  const checks = req.body?.resourcesAndActions;
+  const checks: unknown = req.body?.resourcesAndActions;
   if (!Array.isArray(checks) || !checks.length || checks.length > resources.length) {
     return res.status(400).end();
   }
-  if (checks.some((item) => item?.action !== "view" || !resources.includes(item.resource))) {
+  if (!checks.every(valid)) {
     return res.status(400).end();
   }
   const { publicMetadata } = await (await clerkClient()).users.getUser(userId);
@@ -155,31 +161,41 @@ Use the same key for `loggedInUser`, your Clerk user ID, and the user synced to 
 
 In `permit-fe-sdk` 2.x each client has its own cache. Create one client per session. Keep the client that loaded the permissions for subsequent checks.
 
-Add the next three blocks to `components/AbilityLoader.jsx`.
+Add the next three blocks to `components/AbilityLoader.tsx`.
 
-```jsx title="components/AbilityLoader.jsx"
-import { createContext, useEffect, useState } from "react";
+```tsx title="components/AbilityLoader.tsx"
+import { createContext, useEffect, useState, type ReactNode } from "react";
 import { useAuth } from "@clerk/nextjs";
-import { Permit } from "permit-fe-sdk";
+import { Permit, type ActionResourceSchema, type PermitCheckSchema } from "permit-fe-sdk";
 
 const TILE_RESOURCES = ["Products", "Product_Configurators", "Project_Builder", "Topics_for_you"];
-export const AbilityContext = createContext(null);
+
+type Access = {
+  userId: string;
+  sessionId: string;
+  permit: PermitCheckSchema;
+};
+
+export const AbilityContext = createContext<Access | null>(null);
 ```
 
 One `loadLocalStateBulk()` call covers all four resource keys from [step 1](#modeling-basic-roles-and-resources).
 
-```js
-const checks = TILE_RESOURCES.map((resource) => ({ action: "view", resource }));
+```ts
+const checks: ActionResourceSchema[] = TILE_RESOURCES.map((resource) => ({
+  action: "view",
+  resource,
+}));
 ```
 
 Set `backendUrl` to the route you created. When the session changes, abort the request and reset the old client. The loader hides the controls until the current session has a result.
 
 If a request fails or the response lacks one boolean per check, the SDK denies the batch and rejects the promise. Keep controls hidden on error. You can retry a failed load. After a successful load, call `reset()` before loading a different list on the same client.
 
-```jsx
-export function AbilityLoader({ children }) {
+```tsx
+export function AbilityLoader({ children }: { children: ReactNode }) {
   const { userId, sessionId } = useAuth();
-  const [access, setAccess] = useState(null);
+  const [access, setAccess] = useState<Access | null>(null);
 
   useEffect(() => {
     setAccess(null);
@@ -221,7 +237,7 @@ Wrap the dashboard in `AbilityLoader` inside your `ClerkProvider`. The tiles sta
 
 Read the loaded client from the context. The frontend client's `check()` reads a stored answer without calling the backend. A missing decision defaults to `false`.
 
-```jsx title="components/Dashboard.jsx"
+```tsx title="components/Dashboard.tsx"
 import { useContext } from "react";
 import { AbilityContext } from "./AbilityLoader";
 
