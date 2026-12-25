@@ -1,0 +1,145 @@
+---
+sidebar_position: 1.5
+title: Manage users and roles with the C++ SDK
+sidebar_label: Users and roles
+description: "Create tenants, users, roles, and resources from C++ code, assign roles, read lists page by page, and clear or keep a stored value."
+---
+
+The Permit.io C++ SDK has a service for each part of the Permit API, such as `client.users()` and `client.roles()`. This page is for C++ developers who create users, tenants, roles, and resources from code. It describes version 1 of the SDK.
+
+The examples assume an initialized `permit::Client` in `client`, as set up in [Check permissions with the C++ SDK](/sdk/cpp/quickstart-cpp). A request is a struct whose constructor takes the required values. Set the other members by name.
+
+## Sync a user when they sign in \{#sync-a-user}
+
+`client.users().sync()` creates the user, or updates the user with this key. Call it when a user signs up or signs in:
+
+```cpp
+permit::UserCreate user("john@permit.io");
+user.email = "john@permit.io";
+user.first_name = "John";
+user.attributes = {{"department", "finance"}};
+
+const permit::UserSyncResult result = client.users().sync(user);
+std::cout << result.user.key << (result.created ? " is a new user\n" : " was updated\n");
+```
+
+A member that you leave out keeps its stored value. `sync()` never removes a role. The client sends the request again after a lost reply, and `result.created` can then be `false` for a user that the first request created. Don't use `created` alone to decide whether to assign a role.
+
+## Assign roles in a tenant \{#roles-in-a-tenant}
+
+Create the tenant once, for example when a customer signs up. Then assign a role in the tenant:
+
+```cpp
+client.tenants().create(permit::TenantCreate("acme-corp", "Acme Corp"));
+
+permit::UserRoleCreate viewer("viewer");
+viewer.tenant = "acme-corp";
+client.users().assign_role("john@permit.io", viewer);
+
+for (const permit::RoleAssignmentRead& assignment :
+     client.users().get_assigned_roles("john@permit.io")) {
+  std::cout << assignment.role << " in " << assignment.tenant.value_or("no tenant") << '\n';
+}
+```
+
+`client.tenants().create()` throws a `permit::ConflictError` if the tenant exists. `client.users().assign_role()` succeeds when the user already has the role.
+
+Remove the role when the user leaves the tenant:
+
+```cpp
+client.users().unassign_role("john@permit.io", permit::UserRoleRemove("viewer", "acme-corp"));
+```
+
+To assign or remove many roles in one request, use `client.role_assignments().bulk_assign()` and `client.role_assignments().bulk_unassign()`.
+
+## Create resources and roles \{#resources-and-roles}
+
+You can create resources and roles in the Policy Editor of the Permit dashboard or in code. A permission of a role is a resource and one of its actions:
+
+```cpp
+const std::map<std::string, permit::ActionBlockEditable> actions = {{"read", {}}, {"pay", {}}};
+client.resources().create(permit::ResourceCreate("invoice", "Invoice", actions));
+
+permit::RoleCreate accountant("accountant", "Accountant");
+accountant.permissions = std::vector<std::string>{"invoice:read"};
+client.roles().create(accountant);
+client.roles().assign_permissions("accountant", {"invoice:pay"});
+```
+
+`assign_permissions()` and `remove_permissions()` change some permissions of a role. `client.roles().update()` with `permissions` replaces all of them.
+
+For roles on resource instances, relationships, and condition sets, see the [example programs](https://github.com/permitio/permit-cpp/tree/main/examples) in the SDK repository. Each service has one.
+
+## Update, clear, or keep a value \{#clear-a-value}
+
+In an update, a member that you leave out keeps its stored value, and `nullptr` clears it:
+
+```cpp
+permit::UserUpdate changes;
+changes.first_name = "Johnny";  // changes the first name
+changes.last_name = nullptr;    // clears the last name, and the email stays as it is
+client.users().update("john@permit.io", changes);
+```
+
+`nullptr` compiles only for a member that the API can clear. An empty list in an update is sent and replaces the stored list. To take a member back before the call, use `reset()`, such as `changes.first_name.reset()`.
+
+## Attributes \{#attributes}
+
+Attributes are a `permit::JsonObject`. A value is a text, a number, a boolean, `nullptr`, a list, or another object. A list and an object inside another value need their type names:
+
+```cpp
+permit::UserCreate user("john@permit.io");
+user.attributes = {{"level", 3}, {"teams", permit::JsonArray{"finance", "audit"}}};
+client.users().sync(user);
+
+const permit::UserRead stored = client.users().get("john@permit.io");
+const auto found = stored.attributes.find("level");
+const std::int64_t level = found == stored.attributes.end() ? 0 : found->second.as_int64();
+```
+
+New attributes in a sync or an update replace all stored attributes, so send every attribute that has to stay. A method such as `as_int64()` throws a `std::logic_error` when the value has another type.
+
+## Read lists \{#lists}
+
+`list()` returns one page, and `all()` reads every page. `all()` asks for the next page when your loop gets there, so any step of the loop can throw a `permit::Error`:
+
+```cpp
+permit::UserListOptions options;
+options.role = "viewer";
+options.per_page = 50;
+
+const permit::Page<permit::UserRead> page = client.users().list(options);
+std::cout << page.items.size() << " of " << page.total_count.value_or(0) << '\n';
+
+for (const permit::UserRead& user : client.users().all()) {
+  std::cout << user.key << ": " << user.email.value_or("no email") << '\n';
+}
+```
+
+A page has 30 items unless you set `per_page`, up to 100.
+
+If your loop deletes the items that `all()` returns, copy the keys into a `std::vector` first. Otherwise the later items move to pages that the loop has read already.
+
+A filter for several values, such as `users` of `permit::RoleAssignmentListOptions`, throws a `std::invalid_argument` when its list is empty, because it would list everything. Leave the member out to read every item.
+
+## Personal data and secrets in logs \{#hidden-values}
+
+`<<` prints a result with `[REDACTED]` in place of names, emails, and attributes, so `std::cout << user` is safe in a log. The members, such as `user.email`, hold the values.
+
+A credential in a result, such as the secret of an API key or a login URL, is a `permit::Secret`. Read it with `reveal()`:
+
+```cpp
+const permit::ElementsLogin login = client.elements().login_as("john@permit.io", "default");
+if (login.error) throw std::runtime_error("Permit refused the login: " + *login.error);
+
+const std::string login_url = login.redirect_url.reveal();
+```
+
+Redirect only the user who signed in to this URL, because it signs them in to [Permit Elements](/embeddable-uis/overview).
+
+## Next steps
+
+- [Permission checks with the C++ SDK](/sdk/cpp/permission-checks).
+- [Facts through the PDP](/sdk/cpp/configuration#facts-via-pdp), to see a change in the next check.
+- [Sync users](/how-to/sync-users).
+- [C++ SDK API reference](https://permitio.github.io/permit-cpp/): every service and its methods.

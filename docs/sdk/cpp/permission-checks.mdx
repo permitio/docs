@@ -1,0 +1,203 @@
+---
+sidebar_position: 1.4
+title: Permission checks with the C++ SDK
+sidebar_label: Permission checks
+description: "Check one object or many, filter a list, list a user's permissions and tenants, find who has access, check URLs, and send AuthZEN evaluations from C++."
+---
+
+The Permit.io C++ SDK sends each permission check to a policy decision point (PDP). This page is for C++ developers who need more than one `client.check()` call, for example to filter a list or to show who has access. It describes version 1 of the SDK.
+
+The examples assume an initialized `permit::Client` in `client`, as set up in [Check permissions with the C++ SDK](/sdk/cpp/quickstart-cpp).
+
+| Question | Method | PDP |
+|---|---|---|
+| May the user do this? | [`client.check()`](#check) | Any |
+| Which of these checks pass? | [`client.bulk_check()`](#bulk-check) | Any |
+| Which objects of this list may the user see? | [`client.filter_objects()`](#filter-objects) | Any |
+| What may the user do? | [`client.get_user_permissions()`](#user-permissions) | Any |
+| In which tenants does the user have a role? | [`client.get_user_tenants()`](#user-tenants) | Any |
+| In which tenants may the user do this? | [`client.check_in_all_tenants()`](#all-tenants) | Container PDP only |
+| Who may do this? | [`client.get_authorized_users()`](#authorized-users) | Any |
+| May the user send this HTTP request? | [`client.check_url()`](#check-url) | Container PDP only |
+| Which role assignments does the PDP hold? | [`client.get_local_role_assignments()`](#local-role-assignments) | Container PDP only |
+| An AuthZEN evaluation or search | [`client.auth_zen()`](#authzen) | Any |
+
+Each of these methods throws a `permit::Error` when it fails. See [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries#deny-on-failure).
+
+## Check one object \{#check}
+
+A user is a key or a `permit::User`. A resource is a text or a `permit::Resource`. The last argument is the context, which holds data about the request that your policy can read:
+
+```cpp
+permit::User user("john@permit.io");
+user.attributes = {{"department", "finance"}};
+
+permit::Resource report("document", "report-7");
+report.tenant = "acme-corp";
+
+if (client.check(user, "read", report, {{"ip", "192.0.2.7"}})) {
+  std::cout << "John may read the report\n";
+}
+```
+
+| Resource | What the check is about |
+|---|---|
+| `"document"` | The resource type, in the default tenant |
+| `"document:report-7"` | One resource instance, in the default tenant |
+| `permit::Resource("document")` with `tenant` | The resource type, in that tenant |
+| `permit::Resource("document", "report-7")` with `tenant` | One resource instance, in that tenant |
+
+- **Tenant.** The PDP counts the roles that the user has in the tenant you name, and doesn't check that the object belongs to it. Take the tenant from your own data, and not from the request of the user. See [Default tenant](/sdk/cpp/configuration#default-tenant).
+- **Attributes.** The attributes of a check count for that check only, and don't change what Permit has stored.
+- **Keys.** A blank key throws a `std::invalid_argument`, so a missing key doesn't become a check of the whole type.
+- **Nested values.** A list or an object inside attributes or a context needs its type name, such as `permit::JsonArray{"a", "b"}` or `permit::JsonObject{{"city", "Oslo"}}`.
+
+## Check many permissions in one request \{#bulk-check}
+
+`client.bulk_check()` sends different checks in one request, and returns the answers in the order of the checks:
+
+```cpp
+const std::vector<permit::Decision> decisions = client.bulk_check({
+    permit::CheckRequest("john@permit.io", "read", "document:report-7"),
+    permit::CheckRequest("john@permit.io", "delete", "document:report-7"),
+});
+const bool may_read = decisions[0].allowed;
+const bool may_delete = decisions[1].allowed;
+```
+
+If the PDP can't answer one of the checks, the whole call throws. An empty list returns an empty list.
+
+## Filter a list of objects \{#filter-objects}
+
+`client.filter_objects()` returns the entries of a list that the user may act on, with one request. The function returns the resource for each entry:
+
+```cpp
+struct Report {
+  std::string id;
+  std::string title;
+};
+const std::vector<Report> reports = {{"report-7", "Budget"}, {"report-8", "Salaries"}};
+
+const auto resource_of = [](const Report& report) {
+  permit::Resource resource("document", report.id);
+  resource.tenant = "acme-corp";
+  return resource;
+};
+
+for (const Report& report :
+     client.filter_objects("john@permit.io", "read", reports, resource_of)) {
+  std::cout << report.title << '\n';
+}
+```
+
+The PDP limits the size of a request. Split a list with thousands of entries.
+
+## List what a user may do \{#user-permissions}
+
+`client.get_user_permissions()` returns the permissions by object. A key such as `__tenant:acme-corp` stands for a whole tenant:
+
+```cpp
+permit::UserPermissionsQuery query("john@permit.io");
+query.tenants = {"acme-corp"};
+
+for (const auto& [object, allowed] : client.get_user_permissions(query)) {
+  for (const std::string& permission : allowed.permissions) {
+    std::cout << object << ": " << permission << '\n';
+  }
+}
+```
+
+The members `tenants`, `resources`, and `resource_types` narrow the result. Leave a member out to ask for everything. An empty list throws a `std::invalid_argument`. If your list of tenants is empty because the user may see none, don't call the method.
+
+The result holds the permissions from roles. For the permissions that attribute-based access control (ABAC) rules grant, use a container PDP, set `query.context = {{"enable_abac_user_permissions", true}}`, and name the types in `resource_types`, together with `__tenant`. See [Get all permissions of a user](/how-to/enforce-permissions/user-permissions).
+
+## List the tenants of a user \{#user-tenants}
+
+`client.get_user_tenants()` returns the tenants in which the user has a role:
+
+```cpp
+for (const permit::TenantDetails& tenant : client.get_user_tenants("john@permit.io")) {
+  std::cout << tenant.key << '\n';
+}
+```
+
+## Find the tenants in which a user may act \{#all-tenants}
+
+`client.check_in_all_tenants()` returns the tenants in which the PDP allows the action. It needs a container PDP:
+
+```cpp
+for (const permit::TenantDetails& tenant :
+     client.check_in_all_tenants("john@permit.io", "read", "document")) {
+  std::cout << tenant.key << '\n';
+}
+```
+
+An empty list means that the PDP allows the action in no tenant.
+
+## Find who may act on an object \{#authorized-users}
+
+`client.get_authorized_users()` returns the users who may do an action on a resource. The keys of the map `users` are the user keys:
+
+```cpp
+permit::Resource report("document", "report-7");
+report.tenant = "acme-corp";
+
+const permit::AuthorizedUsers found = client.get_authorized_users("read", report);
+for (const auto& [user, assignments] : found.users) {
+  std::cout << user << ": " << assignments.size() << " assignments\n";
+}
+```
+
+## Check an HTTP request \{#check-url}
+
+`client.check_url()` asks whether a user may send an HTTP request. The [URL mapping rules](/how-to/enforce-permissions/url-mapping/url-mapping-check) of your environment turn the method and the URL into an action and a resource. The PDP denies a URL that no rule matches. The method needs a container PDP:
+
+```cpp
+const std::string url = "https://app.example.com/documents/report-7";
+const bool permitted = client.check_url("john@permit.io", "GET", url, "acme-corp");
+```
+
+## Read the role assignments of the PDP \{#local-role-assignments}
+
+`client.get_local_role_assignments()` reads one page of the role assignments that a container PDP holds, and `client.get_all_local_role_assignments()` reads all of them:
+
+```cpp
+permit::LocalRoleAssignmentListOptions in_tenant;
+in_tenant.tenant = "acme-corp";
+
+for (const permit::LocalRoleAssignment& assignment :
+     client.get_all_local_role_assignments(in_tenant)) {
+  std::cout << assignment.user << ": " << assignment.role << '\n';
+}
+```
+
+A role assignment is data and not a decision. To allow an action, call `client.check()`.
+
+## Send AuthZEN evaluations \{#authzen}
+
+`client.auth_zen()` asks the PDP for decisions in the [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/). Use it if your application already works with AuthZEN's subjects, resources, and actions:
+
+```cpp
+const permit::AuthZenSubject john("user", "john@permit.io");
+permit::AuthZenResource report("document", "report-7");
+report.tenant = "acme-corp";
+
+const std::vector<permit::AuthZenDecision> decisions = client.auth_zen().evaluations({
+    permit::AuthZenEvaluation(john, "read", report),
+    permit::AuthZenEvaluation(john, "write", report),
+});
+if (decisions[0].decision) {
+  std::cout << "John may read the report\n";
+}
+```
+
+Name the tenant of each resource, because these calls don't use the default tenant of the client. Without a tenant, a container PDP ignores the roles that the user has in a tenant, and the Cloud PDP checks the resource in the tenant `default`.
+
+`client.auth_zen()` also has `evaluation()` for one check, and the searches `search_subjects()`, `search_resources()`, and `search_actions()`. A result of a search isn't a decision. Send it to `evaluations()` before you allow an action.
+
+## Next steps
+
+- [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries).
+- [Manage users and roles with the C++ SDK](/sdk/cpp/users-and-roles).
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+- [C++ SDK API reference](https://permitio.github.io/permit-cpp/): every method and its arguments.

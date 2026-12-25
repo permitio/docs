@@ -1,0 +1,101 @@
+---
+sidebar_position: 1.1
+title: Upgrade the C++ SDK to version 1
+sidebar_label: Upgrade to version 1
+description: "Move a C++ application from the Qt client to version 1 of permit-cpp: the build files, the changes the compiler doesn't report, and a table of the common calls."
+---
+
+Version 1.0.0 is the first release of the Permit.io C++ SDK. This page is for C++ developers whose application uses the generated client for Qt 6 in the `permit-cpp` repository, with classes such as `OpenAPI::OAIUsersApi`. It covers the steps of the upgrade, the changes that the compiler doesn't report, and the replacement of the common calls. The [migration guide](https://github.com/permitio/permit-cpp/blob/main/MIGRATION.md) in the SDK repository describes each change with code before and after, and lists every call.
+
+| | Qt client before version 1 | Version 1 |
+|---|---|---|
+| Installation | A build of the repository | The archive of a release, with CMake or vcpkg |
+| Libraries | Qt 6 and zlib | libcurl 7.87.0 or later |
+| CMake target | `Permit::client` | `Permit::Permit` |
+| Header | `OAIUsersApi.h`, and one header for each class | `permit/permit.h` |
+| Client | One class for each part of the API | `permit::Client` for checks and the API |
+| Permission checks | Requests to the PDP with an HTTP library | `client.check()` and the other checks |
+| Results | Qt signals, in an event loop | Return values, and exceptions for failures |
+
+## Upgrade an application \{#upgrade}
+
+1. Build your application as C++17 or later, with exceptions and with CMake 3.22 or later. Make sure that a test covers each call to Permit.
+2. Read [Changes that the compiler doesn't report](#silent-changes).
+3. Replace the installation of the Qt client with the [installation of version 1](/sdk/cpp/quickstart-cpp#install-the-cpp-sdk). Both have the CMake package name `Permit`, so change the build files and all calls in one step.
+4. Replace the target `Permit::client` with `Permit::Permit`, and the headers `OAI*.h` with `permit/permit.h`. If you use `find_package`, name the version: `find_package(Permit 1.0 REQUIRED)`.
+5. If your own code uses Qt or zlib, find them with `find_package` in your build files.
+6. Change the calls with [Earlier calls and their version 1 replacements](#calls). The compiler reports each old name.
+7. Run your tests with a user who is allowed, a user who is denied, and a PDP that can't be reached. The last one must not give access.
+
+To let a coding agent do the upgrade, give it the [migration skill](https://github.com/permitio/permit-cpp/tree/main/.agents/skills/permit-cpp-migrate) from the SDK repository.
+
+## Changes that the compiler doesn't report \{#silent-changes}
+
+Code that you move correctly from an old call to a new call can still behave differently. Check each of these changes:
+
+| Subject | Version 1 | What to change |
+|---|---|---|
+| Failed calls | Throw a `permit::Error`. An exception that nothing catches ends the program. | Catch `permit::Error`, also in a thread and in a slot of Qt. If the block is around a permission check, it must not allow the action. |
+| Blocking | A call blocks its thread until the reply is there. | Don't call the SDK in the thread of an event loop. Use `std::async` or Qt Concurrent. |
+| Incomplete replies | Throw a `permit::UnexpectedResponseError`. | Remove the code that looks for an empty model. |
+| Timeout and retries | A call takes at most 30 seconds, including up to 3 retries. | If your own code repeats a failed call, set `options.retry.max_retries = 0` or remove your retries. |
+| Empty lists in an update | Are sent, and clear the stored list. | Assign a field only if the value is what you want to store. |
+| Enum values | An enum keeps a value that the SDK doesn't know, and `is_known()` is `false`. | Replace each comparison with `INVALID_VALUE_OPENAPI_GENERATED`. |
+| Environment variables | The client reads `PERMIT_API_KEY`, `PERMIT_PDP_URL`, and `PERMIT_API_URL` for options that you leave out. | Check that the variables hold the right values where the application runs. |
+| Redirects | Throw a `permit::UnexpectedResponseError`. | Set `api_url` and `pdp_url` to the final address. |
+| Proxies | The client doesn't know the proxy settings of Qt. | Set `proxy`. See [Proxies and certificates](/sdk/cpp/configuration#proxies). |
+| Blank keys and empty filters | Throw a `std::invalid_argument`, which isn't a `permit::Error`. | Check the values that come from a request before the call. |
+| Length of a list | `list()` returns one page with 30 items. | To read every item, use `all()`. |
+
+## Earlier calls and their version 1 replacements \{#calls}
+
+Each class `OpenAPI::OAI*Api` is a method of the client. The client looks up the project and the environment of the API key, so the calls don't take them:
+
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `setBearerToken(key)`, `setNewServerForAllOperations(url)`, `setTimeOut(ms)` | `api_key`, `api_url`, and `timeout` of `permit::ClientOptions` |
+| `OAIUsersApi::createUser(project, environment, user)` | `client.users().create(user)` |
+| `OAIUsersApi::replaceUser(project, environment, key, user)` | `client.users().sync(user)`. The result has `user` and `created`. |
+| `OAIUsersApi::listUsers(...)` | `client.users().list(options)` for one page, or a loop over `client.users().all(options)` for every page |
+| `OAIUsersApi::deleteUser(project, environment, key)` | `client.users().remove(key)` |
+| `OAIUsersApi::assignRoleToUser(...)` | `client.users().assign_role(key, role)` with a `permit::UserRoleCreate` |
+| `OAIRolesApi::assignPermissionsToRole(...)` | `client.roles().assign_permissions(role, permissions)` |
+| `OAITenantsApi::createTenant(...)` | `client.tenants().create(permit::TenantCreate(key, name))` |
+| `OAIAuthenticationApi::elementsLoginAs(input)` | `client.elements().login_as(user, tenant)` |
+| `getUserSignalE` | A `permit::ApiError` for an error reply, or a `permit::ConnectionError` without a reply |
+| `user.getEmail()`, `user.setEmail(email)` | `user.email` |
+| `QString`, `QList<T>`, `QDateTime` | `std::string`, `std::vector<T>`, `permit::Timestamp` |
+| `POST /allowed` with an HTTP library | `client.check(user, action, resource)` |
+
+For another project or environment, use [`client.with_scope()`](/sdk/cpp/configuration#scope).
+
+## Before and after \{#before-and-after}
+
+Both samples read a user and report a failure. Before version 1:
+
+```cpp
+QObject::connect(&users, &OpenAPI::OAIUsersApi::getUserSignal, &app,
+                 [](const OpenAPI::OAIUserRead &user) { qInfo() << user.getId(); });
+QObject::connect(&users, &OpenAPI::OAIUsersApi::getUserSignalE, &app,
+                 [](const OpenAPI::OAIUserRead &, QNetworkReply::NetworkError error,
+                    const QString &) { qWarning() << "User lookup failed." << error; });
+users.getUser(project, environment, "john@permit.io");
+```
+
+Version 1:
+
+```cpp
+try {
+  const permit::UserRead user = client.users().get("john@permit.io");
+  std::cout << user.id << '\n';
+} catch (const permit::Error& error) {
+  std::cerr << error.what() << '\n';
+}
+```
+
+## Next steps
+
+- [Configure the C++ SDK](/sdk/cpp/configuration).
+- [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries).
+- [Migration guide in the SDK repository](https://github.com/permitio/permit-cpp/blob/main/MIGRATION.md).
+- [C++ SDK API reference](https://permitio.github.io/permit-cpp/).
