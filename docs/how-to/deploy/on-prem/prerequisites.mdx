@@ -17,12 +17,12 @@ The on-premises installer is available to Enterprise customers with an on-premis
 
 | Requirement | Details |
 |---|---|
-| Cluster | Kubernetes 1.21 or later, or Red Hat OpenShift 4.8 or later, sized as described in [Cluster sizing](#server-specifications) |
-| Tools | `kubectl` and Helm 3.8 or later, plus `oc` for OpenShift and `docker` to push images |
-| Permissions | Rights to create namespaces, deployments, ingress resources, and persistent volume claims |
-| Storage | A storage class with dynamic provisioning |
+| Cluster | Kubernetes 1.24 or later, or Red Hat OpenShift 4.14 or later, with `linux/amd64` nodes, sized as described in [Cluster sizing](#server-specifications) |
+| Tools | `kubectl` and Helm 4, or Helm 3.13 or later (3.22 or later to go back after a failed upgrade), plus `oc` for OpenShift and `docker` to push images |
+| Permissions | Cluster admin access, or [a Role for the platform's namespace](#install-without-cluster-admin) |
+| Storage | A storage class with dynamic provisioning, and 86 GiB for the volumes |
 | Container registry | A registry the cluster can pull from, unless you use the OpenShift internal registry |
-| Git | A policy repository and an SSH deploy key with write access |
+| Git | A policy repository with the branch `master`, and an SSH key with write access. See [Set up the Git repository](#git-repository-setup-required). |
 | Network | A frontend domain and inbound access on ports 80 and 443 |
 
 ## Cluster sizing \{#system-requirements}
@@ -35,7 +35,17 @@ The on-premises installer is available to Enterprise customers with an on-premis
 | Production | 4 or more | 4 cores | 16 GB | 50 GB, plus shared storage | 1 Gbps |
 | High-availability production | 6 or more | 8 cores | 32 GB | 200 GB | 10 Gbps |
 
+The images in the package run on `linux/amd64` nodes only. In a cluster that also has arm64 nodes, set `global.nodeSelector` in `values.yaml`. See [Choose the nodes](/how-to/deploy/on-prem/reference#node-placement).
+
+Together, the pods request about 8 CPU cores and 18 GiB of memory. Their memory limits add up to about 46 GiB. During an upgrade, most services run a second pod for some minutes, and the memory requests rise to about 28 GiB. The single-node size in the table has no CPU to spare for that, so use [a small installation](#small-installation) there.
+
 OpenSearch and Keycloak run on the Java virtual machine (JVM), so plan node memory for both. Decision logs in OpenSearch and data in PostgreSQL grow over time, so monitor volume usage after installation.
+
+### Small installation \{#small-installation}
+
+For one PDP or a few, and some environments, run the installer with `--small`. The pods then request about 2.9 CPU cores and 11.3 GiB of memory. OpenSearch Dashboards is off, and a new PDP, a large change, or a long list can take longer. The volumes have the same size as in a normal installation.
+
+The installer remembers the size. Every later run needs `--small`, or `--normal` to change to the normal size. Without one of them, the run stops before it changes anything.
 
 ### Example node types \{#cloud-provider-equivalents}
 
@@ -50,8 +60,8 @@ OpenSearch and Keycloak run on the Java virtual machine (JVM), so plan node memo
 
 | Platform | Versions and variants |
 |---|---|
-| Kubernetes | Any Cloud Native Computing Foundation (CNCF) certified Kubernetes 1.21 or later: Amazon EKS, Google GKE, Azure AKS, or a kubeadm cluster |
-| Red Hat OpenShift | 4.8 or later: OpenShift Container Platform (OCP), Red Hat OpenShift Service on AWS (ROSA), or OpenShift Dedicated |
+| Kubernetes | Any Cloud Native Computing Foundation (CNCF) certified Kubernetes 1.24 or later: Amazon EKS, Google GKE, Azure AKS, or a kubeadm cluster |
+| Red Hat OpenShift | 4.14 or later: OpenShift Container Platform (OCP), Red Hat OpenShift Service on AWS (ROSA), or OpenShift Dedicated. Install on a test cluster first. |
 | Kind | Local development and testing only |
 
 ## Install the command-line tools \{#required-tools}
@@ -62,20 +72,18 @@ The installer checks for the tools it needs for the target you choose and exits 
 |---|---|
 | Kubernetes (EKS, AKS, self-managed) | `kubectl`, `helm`, and `docker` to push images to your registry |
 | Google GKE | `gcloud`, `kubectl`, `helm`, and `docker` to push images to Artifact Registry |
-| Red Hat OpenShift | `oc`, `kubectl`, and `helm` |
+| Red Hat OpenShift | `oc`, `kubectl`, `helm`, and `docker` to push images |
 | Kind | `docker`, `kind`, `kubectl`, and `helm` |
 
-Use Helm 3.8 or later. For Kind and OpenShift, the installer generates certificates with mkcert when it is installed, and with OpenSSL otherwise.
+Every target also needs `bash`, `openssl`, `ssh-keygen`, and `base64`.
+
+Use Helm 4, or Helm 3.13 or later. For a new installation, use Helm 4: Helm 3 gets its last security fixes on February 10, 2027. You can change from one to the other between two runs of the installer. To go back to the version before a failed upgrade, use Helm 4, or Helm 3.22 or later: an older Helm 3 can stop in the middle of the rollback. See [Go back to the version before an upgrade](/how-to/deploy/on-prem/management#rollback-procedures). For Kind and OpenShift, the installer generates certificates with mkcert when it is installed, and with OpenSSL otherwise.
 
 ## Prepare cluster access \{#cluster-access-requirements}
 
 ### Kubernetes cluster access \{#standard-kubernetes-access}
 
-For Amazon EKS, Google GKE, Azure AKS, or a self-managed Kubernetes cluster, your `kubectl` context needs cluster admin access, or role-based access control (RBAC) permissions to:
-
-- Create namespaces. The default namespace is `permit-platform`.
-- Create deployments, services, secrets, and ingress resources.
-- Create persistent volume claims.
+For Amazon EKS, Google GKE, Azure AKS, or a self-managed Kubernetes cluster, your `kubectl` context needs cluster admin access, or the role-based access control (RBAC) permissions from [Install without cluster admin access](#install-without-cluster-admin). Use a namespace of its own for the platform. The default namespace is `permit-platform`.
 
 The installer deploys to the cluster in your current `kubectl` context. Check access, permissions, and tools:
 
@@ -100,7 +108,25 @@ docker system info
 helm version
 ```
 
-Each `kubectl auth can-i` command prints `yes`. `kubectl get storageclass` lists at least one class, and `helm version` reports version 3.8 or later.
+Each `kubectl auth can-i` command prints `yes`. `kubectl get storageclass` lists at least one class, and `helm version` reports version 4, or version 3.13 or later.
+
+After you fill in `values.yaml`, the installer package checks the cluster, your permissions, and the settings for you. The check changes nothing:
+
+```bash
+./scripts/troubleshoot.sh preflight
+```
+
+### Install without cluster admin access \{#install-without-cluster-admin}
+
+A cluster admin can give a person, a group, or a service account the permissions that the scripts need in one namespace. Run this command from the extracted installer package. It prints a Role and a RoleBinding, and doesn't connect to the cluster:
+
+```bash
+./scripts/troubleshoot.sh role --user <name> -n permit-platform > role.yaml
+```
+
+In place of `--user`, pass `--group <name>` or `--serviceaccount <namespace>:<name>`. For OpenShift, add `--openshift`. The cluster admin reads the file, creates the namespace, and applies the file with `kubectl apply -f role.yaml`. Comments at the top of the file name what else needs a cluster admin, such as a storage class.
+
+The Role is enough to install, upgrade, back up, restore, and uninstall. Print it again for every new package version. Anyone who has the Role can read every password of the platform, so give it to few people.
 
 ### Google GKE access \{#google-gke-specific-requirements}
 
@@ -148,12 +174,12 @@ The installer does not install an ingress controller on GKE. The Helm chart crea
 
 ### OpenShift cluster access \{#openshift-cluster-access}
 
-For Red Hat OpenShift, your `oc` login needs cluster admin access, or permissions to:
+For Red Hat OpenShift, your `oc` login needs cluster admin access, or the permissions that `./scripts/troubleshoot.sh role --openshift` prints (see [Install without cluster admin access](#install-without-cluster-admin)). The default project is `permit-platform`.
 
-- Create projects. The default project is `permit-platform`.
-- Create deployments and routes or ingress resources.
-- Create persistent volume claims.
-- Grant the `anyuid` security context constraint (SCC). The installer grants `anyuid` to the namespace's default service account, which OpenSearch needs.
+Most pods run under the `restricted-v2` security context constraint (SCC), which every service account can use. The installer grants `anyuid` to the namespace's default service account, which only OpenSearch and OpenSearch Dashboards need. If you can't grant `anyuid`:
+
+1. Set `openshift.serviceAccount.sccName` to `"restricted-v2"` in `values.yaml` before the first installation. The value can't change on an existing installation.
+2. Ask a cluster admin to run `oc adm policy add-scc-to-user anyuid system:serviceaccount:<namespace>:default`. The SCC `nonroot-v2` is enough too. Or use [an OpenSearch outside the cluster](/how-to/deploy/on-prem/reference#external-services).
 
 The installer exits if `oc whoami` fails, so sign in with `oc login` first. Check access, permissions, and tools:
 
@@ -171,7 +197,7 @@ oc auth can-i create route
 # Check storage classes
 oc get storageclass
 
-# Verify SCC access (required for database containers)
+# Verify SCC access (required for OpenSearch)
 oc get scc anyuid
 oc adm policy who-can use scc anyuid
 
@@ -191,6 +217,12 @@ Each `oc auth can-i` command prints `yes`, and `oc get scc anyuid` returns the c
 
 Policy Sync stores and syncs your policies in a Git repository over SSH. The installer requires a repository URL and an SSH private key, and exits if either placeholder in `values.yaml` is not replaced.
 
+The repository needs:
+
+- **A branch named `master`.** To connect a policy repository of your own, ask support@permit.io for the base policy that fits your package. Push it to `master` before you install. Policy Sync creates the branch of each environment from `master`.
+- **An SSH address**, such as `git@<host>:<org>/<repository>.git` or `ssh://git@<host>:2222/<org>/<repository>.git`. The installer refuses an `https://` address.
+- **An SSH key with write access and without a passphrase.**
+
 ### 1. Create an SSH key pair \{#step-1-create-ssh-key-pair}
 
 ```bash
@@ -205,9 +237,9 @@ ssh-keygen -t rsa -b 4096 -f permit-policy-key -N ""
 chmod 600 permit-policy-key
 ```
 
-The command creates `permit-policy-key` (the private key, which goes into `values.yaml`) and `permit-policy-key.pub` (the public key, which goes into the Git platform).
+The command creates `permit-policy-key` (the private key, which goes into `values.yaml` or into [a Secret of your own](/how-to/deploy/on-prem/reference#own-secrets)) and `permit-policy-key.pub` (the public key, which goes into the Git platform).
 
-### 2. Add the public key as a deploy key \{#step-2-add-key-to-your-git-platform}
+### 2. Add the public key to your Git platform \{#step-2-add-key-to-your-git-platform}
 
 <Tabs>
   <TabItem value="github" label="GitHub">
@@ -227,10 +259,13 @@ The command creates `permit-policy-key` (the private key, which goes into `value
   </TabItem>
 
   <TabItem value="bitbucket" label="Bitbucket">
-    1. In the repository, open **Settings** > **Access keys**.
+    Policy Sync needs write access to the repository. On Bitbucket Cloud, an access key of a repository can only read, so add the key to a user account that can write to the repository. On Bitbucket Data Center, add an access key with the permission **Read / Write** instead. On Bitbucket Cloud:
+
+    1. Sign in as that user and open **Personal settings** > **SSH keys**.
     2. Click **Add key**.
-    3. Paste the contents of `permit-policy-key.pub`.
-    4. Click **Add SSH key**.
+    3. Paste the contents of `permit-policy-key.pub`, and save the key.
+
+    Use the host `ssh.bitbucket.org` in the repository address, for example `git@ssh.bitbucket.org:yourorg/permit-policies.git`. The host `bitbucket.org` stopped accepting SSH connections on December 10, 2026.
   </TabItem>
 </Tabs>
 
@@ -246,12 +281,41 @@ ssh -T git@github.com -i ./permit-policy-key
 
 A greeting with your repository name confirms that the key works.
 
+### 4. Add the host keys of your own Git server \{#git-server-host-keys}
+
+Policy Sync checks the SSH host key of the Git server. It has the keys of `github.com`, `gitlab.com`, and `ssh.bitbucket.org`. For any other server, add the server's keys to `values.yaml`. Without them, Policy Sync doesn't start.
+
+1. Read the keys. Add `-p <port>` if the server doesn't use port 22:
+
+```bash
+ssh-keyscan git.company.com > git-host-keys
+```
+
+2. Compare the fingerprints with the ones that the owner of the server gives you. `ssh-keyscan` accepts an answer from anyone between you and the server:
+
+```bash
+ssh-keygen -lf git-host-keys
+```
+
+3. Copy every line into `permitServices.policySync.knownHosts`:
+
+```yaml
+permitServices:
+  policySync:
+    knownHosts: |
+      git.company.com ssh-ed25519 AAAA...
+      git.company.com ecdsa-sha2-nistp256 AAAA...
+```
+
+Your lines replace the built-in keys. If you also use `github.com`, for example, add its keys too.
+
 ### Values to keep for installation \{#information-needed-for-installation}
 
 | Value | Example | Goes into |
 |---|---|---|
 | Repository SSH URL | `git@github.com:yourorg/permit-policies.git` | `permitServices.policySync.policyRepoUrl` |
 | Private key | Contents of `permit-policy-key` | `permitServices.policySync.sshPrivateKey` |
+| Host keys, for your own Git server | Lines from `ssh-keyscan` | `permitServices.policySync.knownHosts` |
 
 ## Plan network access \{#network-and-firewall-configuration}
 
@@ -278,7 +342,7 @@ Operators open the admin consoles with `kubectl port-forward`, which connects th
 
 ### Internal service ports \{#internal-service-ports-managed-automatically}
 
-The platform services use these ports inside the namespace. Kubernetes services route them, so open them only if you apply network policies:
+The platform services use these ports inside the namespace. Kubernetes services route them. The Helm chart creates network policies that let only pods of this namespace connect to PostgreSQL, PgBouncer, Redis, RabbitMQ, OpenSearch, and the platform's own OPA. To let a backup or monitoring tool in another namespace connect, see [Network policies](/how-to/deploy/on-prem/reference#network-policies).
 
 | Port | Service |
 |---|---|
@@ -301,17 +365,31 @@ The platform services use these ports inside the namespace. Kubernetes services 
 
 The installation guide shows both in [Point the frontend domain at the cluster](/how-to/deploy/on-prem/installation#dns-and-hosts-file-configuration).
 
+### Install without internet access \{#air-gapped-installation}
+
+While it runs, the platform needs nothing from the internet. The scripts in the package download nothing either, except with `--kind`. Bring these things into your network first:
+
+- A Git server that the cluster can reach, with [your policy repository](#git-repository-setup-required).
+- The PDP's Helm chart. The PDP's image is in the package. See [Deploy PDPs](/how-to/deploy/on-prem/pdp-deployment#air-gapped-pdp).
+- An ingress controller, if the cluster has none.
+- The [command-line tools](#required-tools).
+
 ## Plan storage \{#storage-requirements}
 
-The platform stores data in persistent volumes for PostgreSQL, the PostgreSQL read replica, the Keycloak database, OpenSearch, RabbitMQ, and Redis. The cluster needs a storage class that provisions volumes dynamically.
+The platform stores data in six persistent volumes, 86 GiB together. The cluster needs a storage class that provisions volumes dynamically.
 
-| Service | Storage recommendation |
-|---|---|
-| PostgreSQL | SSD with 3000 or more input/output operations per second (IOPS) |
-| OpenSearch | NVMe SSD |
-| Redis | SSD |
+| Service | Default volume size | Storage recommendation |
+|---|---|---|
+| PostgreSQL | 40 GiB | SSD with 3000 or more input/output operations per second (IOPS) |
+| OpenSearch | 20 GiB | NVMe SSD |
+| Redis | 15 GiB | SSD |
+| RabbitMQ | 5 GiB | SSD |
+| Keycloak database | 5 GiB | SSD |
+| Scheduler (`permit-celery-beat`) | 1 GiB | Any |
 
-The installer package sets each volume size in `charts/permit-platform/values.yaml` under `thirdPartyServices.<service>.persistence.size`. Check the sizes there before you provision storage, and reserve extra space for backups and snapshots.
+The installer package sets each volume size in `charts/permit-platform/values.yaml`, for the databases under `thirdPartyServices.<service>.persistence.size`. Check the sizes there before you provision storage, and reserve extra space for backups and snapshots. If you turn on the PostgreSQL read replica, it needs a volume of its own.
+
+The volumes use the cluster's default storage class. To use another one, set `global.storageClass`, or `persistence.storageClass` of one service, before the first installation. An existing volume keeps its class.
 
 Check that a default storage class exists:
 
@@ -324,14 +402,14 @@ kubectl get storageclass
 # standard (default)   k8s.io/minikube-hostpath   1h
 ```
 
-One class shows `(default)` after its name.
+One class shows `(default)` after its name, unless you name a class in `values.yaml`.
 
 ## Choose how to handle TLS \{#tlsssl-certificate-configuration}
 
 Decide before installation how the frontend domain gets its certificate:
 
 - Self-signed certificates that the installer generates with `--generate-tls`.
-- Your own certificate from your certificate authority, set in `values.yaml`.
+- Your own certificate from your certificate authority, in a Kubernetes Secret.
 - TLS terminated outside the cluster, for example at a load balancer or with cert-manager, with `--skip-tls-check`.
 
 [Configure TLS certificates](/how-to/deploy/on-prem/installation#tlsssl-certificates) in the installation guide describes each option.
@@ -387,13 +465,15 @@ sudo docker --version
 Before you install, confirm each item:
 
 - [ ] `kubectl cluster-info` (or `oc cluster-info`) reaches the cluster.
-- [ ] You can create namespaces, deployments, and ingress resources.
-- [ ] A default storage class exists.
-- [ ] Helm 3.8 or later is installed.
+- [ ] You have cluster admin access, or the Role for the platform's namespace.
+- [ ] The cluster has `linux/amd64` nodes.
+- [ ] A default storage class exists, or you know the class to set in `values.yaml`.
+- [ ] Helm 4, or Helm 3.13 or later, is installed. Going back after a failed upgrade needs Helm 4, or Helm 3.22 or later.
 - [ ] Docker runs on your workstation, if you push images to a registry.
 - [ ] A container registry is ready, unless you use the OpenShift internal registry.
 - [ ] The frontend domain is chosen, and DNS or a hosts file entry is planned.
-- [ ] The policy Git repository exists, and `ssh -T` succeeds with the deploy key.
+- [ ] The policy Git repository is set up with the branch `master`, and `ssh -T` succeeds with the SSH key.
+- [ ] For your own Git server, you have the server's SSH host keys.
 - [ ] You know how the frontend domain gets its TLS certificate.
 
 ## Next steps
