@@ -24,6 +24,7 @@ The tests on this page use only the standard library and CTest. They work the sa
 #pragma once
 
 #include <iostream>
+#include <map>
 #include <string>
 #include <utility>
 
@@ -35,7 +36,8 @@ enum class Answer { allowed, denied, no_decision };
 class Access {
  public:
   virtual ~Access() = default;
-  virtual Answer may_read(const std::string& user, const std::string& document) const = 0;
+  virtual Answer may_read(const std::string& user, const std::string& document,
+                          const std::string& tenant) const = 0;
 };
 
 // Asks the PDP.
@@ -43,9 +45,10 @@ class PermitAccess final : public Access {
  public:
   explicit PermitAccess(permit::Client client) : client_(std::move(client)) {}
 
-  Answer may_read(const std::string& user, const std::string& document) const override {
+  Answer may_read(const std::string& user, const std::string& document,
+                  const std::string& tenant) const override {
     permit::Resource resource("document", document);
-    resource.tenant = "acme-corp";
+    resource.tenant = tenant;
     try {
       return client_.check(user, "read", resource) ? Answer::allowed : Answer::denied;
     } catch (const permit::Error& error) {
@@ -58,9 +61,17 @@ class PermitAccess final : public Access {
   permit::Client client_;
 };
 
+// Stands for your database, which knows the tenant of each document.
+inline const std::map<std::string, std::string> tenant_of = {
+    {"budget", "acme-corp"},
+    {"forecast", "globex"},
+};
+
 // Uses the answer. Only Answer::allowed opens the document.
 inline int open_document(const Access& access, const std::string& user, const std::string& id) {
-  switch (access.may_read(user, id)) {
+  const auto document = tenant_of.find(id);
+  if (document == tenant_of.end()) return 404;
+  switch (access.may_read(user, document->first, document->second)) {
     case Answer::allowed: return 200;
     case Answer::denied: return 403;
     case Answer::no_decision: return 503;
@@ -69,11 +80,11 @@ inline int open_document(const Access& access, const std::string& user, const st
 }
 ```
 
-`open_document` stands for the code of your application. It returns the HTTP status for a request. `PermitAccess` takes a copy of the client, which is another name for the same client and shares its connections.
+`open_document` stands for the code of your application. It returns the HTTP status for a request. The tenant comes from the stored document and not from the request, because the PDP doesn't compare the two. `PermitAccess` takes a copy of the client, which is another name for the same client and shares its connections.
 
 ## Test your application with fixed answers \{#fixed-answers}
 
-This test gives `open_document` each answer that the interface can give:
+This test replaces the PDP with a fake that allows John in the tenant `acme-corp`, and nobody else. It covers each answer that the interface can give:
 
 ```cpp title="documents_test.cpp"
 #include <iostream>
@@ -81,26 +92,39 @@ This test gives `open_document` each answer that the interface can give:
 
 #include "access.h"
 
-// Gives the answer that a test needs.
-class FixedAccess final : public Access {
+class FakeAccess final : public Access {
  public:
-  explicit FixedAccess(Answer answer) : answer_(answer) {}
-  Answer may_read(const std::string&, const std::string&) const override { return answer_; }
+  explicit FakeAccess(bool is_down = false) : is_down_(is_down) {}
+
+  Answer may_read(const std::string& user, const std::string&,
+                  const std::string& tenant) const override {
+    if (is_down_) return Answer::no_decision;
+    const bool allow = user == "john@permit.io" && tenant == "acme-corp";
+    return allow ? Answer::allowed : Answer::denied;
+  }
 
  private:
-  Answer answer_;
+  bool is_down_;
 };
 
 int main() {
   int failed = 0;
-  const auto expect = [&failed](const std::string& name, Answer answer, int status) {
-    const bool good = open_document(FixedAccess(answer), "john@permit.io", "budget") == status;
-    std::cout << (good ? "ok: " : "FAILED: ") << name << '\n';
-    if (!good) ++failed;
+  const auto expect = [&failed](const std::string& name, int status, int wanted) {
+    std::cout << (status == wanted ? "ok: " : "FAILED: ") << name << '\n';
+    if (status != wanted) ++failed;
   };
-  expect("an allowed user opens the document", Answer::allowed, 200);
-  expect("a denied user gets status 403", Answer::denied, 403);
-  expect("without a decision there is no access", Answer::no_decision, 503);
+  const FakeAccess access;
+  const FakeAccess down(true);
+  expect("an allowed user opens the document",
+         open_document(access, "john@permit.io", "budget"), 200);
+  expect("a denied user gets status 403",
+         open_document(access, "jane@permit.io", "budget"), 403);
+  expect("a document of another tenant gives status 403",
+         open_document(access, "john@permit.io", "forecast"), 403);
+  expect("an unknown document gives status 404",
+         open_document(access, "john@permit.io", "unknown"), 404);
+  expect("without a decision there is no access",
+         open_document(down, "john@permit.io", "budget"), 503);
   return failed == 0 ? 0 : 1;
 }
 ```
@@ -108,16 +132,20 @@ int main() {
 ```text title="Output"
 ok: an allowed user opens the document
 ok: a denied user gets status 403
+ok: a document of another tenant gives status 403
+ok: an unknown document gives status 404
 ok: without a decision there is no access
 ```
 
+A fake must look at the tenant, as this one does. With a fake that ignores it, the test also passes when your code sends the wrong tenant.
+
 :::warning Test the denied user and the failed check
-A test with only an allowed user also passes when the code never looks at the answer. For each place that guards something, test that a denied user and a check without a decision both end without access.
+A test with only an allowed user also passes when the code never looks at the answer. For each place that guards something, test that a denied user, an object of another tenant, and a check without a decision all end without access.
 :::
 
 ## Test the checks with a stub PDP \{#stub-pdp}
 
-To test `PermitAccess`, set `pdp_url` to an HTTP server that runs in the test. This test uses [cpp-httplib](https://github.com/yhirose/cpp-httplib). The server allows John to read `budget`, denies everybody else, and answers with status 500 for the user `broken`:
+To test `PermitAccess`, set `pdp_url` to an HTTP server that runs in the test. This test uses [cpp-httplib](https://github.com/yhirose/cpp-httplib). The server allows John to read documents in the tenant `acme-corp`, denies everything else, and answers with status 500 for the user `broken`:
 
 ```cpp title="permit_access_test.cpp"
 #include <iostream>
@@ -134,13 +162,14 @@ int main() {
     const permit::Json body = permit::Json::parse(request.body);
     const permit::JsonObject& check = body.as_object();
     const std::string user = check.at("user").as_object().at("key").as_string();
-    const std::string document = check.at("resource").as_object().at("key").as_string();
+    const permit::JsonObject& resource = check.at("resource").as_object();
     if (user == "broken") {
       response.status = 500;
       return;
     }
-    const bool allow = user == "john@permit.io" && document == "budget" &&
-                       check.at("action").as_string() == "read";
+    const bool allow = user == "john@permit.io" && check.at("action").as_string() == "read" &&
+                       resource.at("type").as_string() == "document" &&
+                       resource.at("tenant").as_string() == "acme-corp";
     response.set_content(permit::Json(permit::JsonObject{{"allow", allow}}).dump(),
                          "application/json");
   });
@@ -154,18 +183,23 @@ int main() {
   const PermitAccess access{permit::Client(options)};
 
   int failed = 0;
-  const auto expect = [&](const std::string& name, const std::string& user, Answer wanted) {
-    const bool good = access.may_read(user, "budget") == wanted;
-    std::cout << (good ? "ok: " : "FAILED: ") << name << '\n';
-    if (!good) ++failed;
+  const auto expect = [&failed](const std::string& name, Answer answer, Answer wanted) {
+    std::cout << (answer == wanted ? "ok: " : "FAILED: ") << name << '\n';
+    if (answer != wanted) ++failed;
   };
-  expect("John may read", "john@permit.io", Answer::allowed);
-  expect("Jane may not read", "jane@permit.io", Answer::denied);
-  expect("an error of the PDP is no decision", "broken", Answer::no_decision);
+  expect("John may read", access.may_read("john@permit.io", "budget", "acme-corp"),
+         Answer::allowed);
+  expect("Jane may not read", access.may_read("jane@permit.io", "budget", "acme-corp"),
+         Answer::denied);
+  expect("John may not read in another tenant",
+         access.may_read("john@permit.io", "forecast", "globex"), Answer::denied);
+  expect("an error of the PDP is no decision",
+         access.may_read("broken", "budget", "acme-corp"), Answer::no_decision);
 
   pdp.stop();
   server.join();
-  expect("without a PDP there is no decision", "john@permit.io", Answer::no_decision);
+  expect("without a PDP there is no decision",
+         access.may_read("john@permit.io", "budget", "acme-corp"), Answer::no_decision);
   return failed == 0 ? 0 : 1;
 }
 ```
@@ -173,11 +207,12 @@ int main() {
 ```text title="Output"
 ok: John may read
 ok: Jane may not read
+ok: John may not read in another tenant
 ok: an error of the PDP is no decision
 ok: without a PDP there is no decision
 ```
 
-- **The API key is any text.** The stub doesn't look at it. With `options.api_key` set, the client doesn't read `PERMIT_API_KEY`, so the test can't use a real key by mistake.
+- **The API key is any text.** The stub doesn't look at it. With `options.api_key` set, the client doesn't read `PERMIT_API_KEY`, so the test can't use a real key by mistake. Set it in each test. A client without `options.api_key` takes the key of the shell in which the tests run.
 - **`bind_to_any_port` takes a free port**, so several tests can run at the same time.
 - **`max_retries = 0`** sends each request once. With the default of 3, the test of a failure waits between the attempts.
 
@@ -264,7 +299,7 @@ The reply must have the members that the SDK marks as required, such as `id`, `k
 
 ## Test the errors that your code handles \{#errors}
 
-The constructors of the exceptions are public, so that a test can throw them. This class stands for a part of your application that catches the errors of Permit itself:
+The constructors of the exceptions are public, so that a test can throw them. This function stands for a part of your application that catches the errors of Permit itself:
 
 ```cpp
 std::string message_for(const std::function<void()>& save_user) {
@@ -272,7 +307,8 @@ std::string message_for(const std::function<void()>& save_user) {
     save_user();
     return "saved";
   } catch (const permit::ValidationError& error) {
-    return "check the field " + error.details().errors.at(0).location;
+    const std::vector<permit::FieldError>& fields = error.details().errors;
+    return fields.empty() ? "check the data" : "check the field " + fields[0].location;
   } catch (const permit::ConnectionError&) {
     return "try again later";
   }
@@ -296,7 +332,7 @@ check the field body.email
 try again later
 ```
 
-`permit::TimeoutError` is a `permit::ConnectionError`, so the second `catch` gets it. For all exceptions, see [Handle errors and retries with the C++ SDK](/sdk/cpp/errors-and-retries#exceptions).
+`permit::TimeoutError` is a `permit::ConnectionError`, so the second `catch` gets it. A reply with status 422 can come without a list of fields, so the function tests whether `errors` is empty. For all exceptions, see [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries#exceptions).
 
 ## Run the tests with CMake \{#cmake}
 

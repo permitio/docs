@@ -87,7 +87,7 @@ The other samples on this page use the `client` of this program.
 
 - **To request a role on one object**, set `resource` and `resource_instance` of `permit::AccessRequestCreateDetails`.
 - **A review of a request that isn't pending** throws a `permit::ForbiddenError`.
-- **`approve` can't change the role.** If `permit::AccessRequestReview::role` is set, the call throws a `std::invalid_argument`. Change the role first with `client.elements().update_access_request_reviewer()`.
+- **`approve` can't change the role.** If `permit::AccessRequestReview::role` is set, the call throws a `std::invalid_argument`. To give another role, change the request first with `client.elements().update_access_request_reviewer()`, which needs a [session](#elements-session). After this change, `client.access_requests().list()` leaves the request out, and `client.elements().list_access_requests()` still returns it. The approval then doesn't call the webhook of the configuration.
 - **`client.access_requests().update_reviewer()`** has the endpoint of the API, which refuses the call with status 403. Use `client.elements().update_access_request_reviewer()`.
 - **A review isn't repeated after a failure.** After a `permit::ConnectionError` or a `permit::ServerError`, the API can have the review. Read the status of the request before you call again.
 
@@ -145,9 +145,9 @@ What a login route of your application returns depends on the login method in th
 
 ## Operation approvals \{#operation-approvals}
 
-An operation approval lets a user perform one sensitive operation on a resource instance after a reviewer approves it. When the reviewer approves, Permit assigns the role `_Approved_` on the instance to the user, who keeps it until you unassign it. For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+An operation approval lets a user perform one sensitive operation on a resource instance after a reviewer approves it. When the reviewer approves, Permit assigns the role `_Approved_` on the instance to the user, who keeps it until you [unassign it](#remove-approval). For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
 
-The methods need a [session](#elements-session) and a configuration of the type `permit::ElementsType::operation_approval`. The resource needs the roles `_Reviewer_` and `_Approved_`.
+The methods need a [session](#elements-session) and a configuration of the type `permit::ElementsType::operation_approval`. The resource of the configuration needs the roles `_Reviewer_` with the actions `review`, `approve`, and `deny`, and `_Approved_` with the action `operate`. Permit adds them when you create the configuration. Before you use the configuration, check that its resource has both roles, and create a role that is missing.
 
 This function requests an approval for the transfer `transfer-1` as one user, makes Jane a reviewer, and approves the request as Jane:
 
@@ -164,11 +164,7 @@ void approve_transfer(const permit::Client& client, const permit::Secret& reques
   permit::RoleAssignmentCreate role("_Reviewer_", "jane@permit.io");
   role.tenant = "acme-corp";
   role.resource_instance = "transfer:transfer-1";
-  try {
-    client.role_assignments().assign(role);
-  } catch (const permit::ConflictError&) {
-    // Jane is a reviewer of this transfer already.
-  }
+  client.role_assignments().assign(role);
 
   permit::OperationApprovalReview review;
   review.reviewer_comment = "Checked the invoice";
@@ -182,8 +178,9 @@ void approve_transfer(const permit::Client& client, const permit::Secret& reques
 the transfer is approved
 ```
 
-`requester` is the `elements_token` of the user who wants to make the transfer, and `reviewer` is the `elements_token` of Jane. If the resource instance doesn't exist, `create_operation_approval` creates it. Before your application makes the transfer, check the permission of the user with [`client.check()`](/sdk/cpp/permission-checks#check).
+`requester` is the `elements_token` of the user who wants to make the transfer, and `reviewer` is the `elements_token` of Jane. If the resource instance doesn't exist, `create_operation_approval` creates it. Before your application makes the transfer, check the permission `operate` of the user. See [Use an approval once](#remove-approval).
 
+- **`assign()` also succeeds if Jane is a reviewer of the transfer already.** It throws a `permit::ConflictError` if the transfer is in another tenant, or if another call for the same role assignment runs at the same moment.
 - **Only a user with the role `_Reviewer_` on the instance** can approve or deny, and not their own request. Otherwise the call throws a `permit::ForbiddenError`.
 - **`list_operation_approvals()`** returns the approvals that the user of the session can review, in the tenant of the login. A page can be empty while a later page has approvals, so there is no `all` method for them. To read them all, set `per_page`, and read the next page while the page number times `per_page` is less than `total_count`.
 
@@ -209,6 +206,35 @@ for (bool more = true; more; ++options.page) {
 ```text title="Output"
 transfer-1 is pending
 ```
+
+### Use an approval once \{#remove-approval}
+
+:::warning The approval stays until you remove it
+The user keeps the role `_Approved_` after the operation, and can do it again without another approval. Your application has to take the role away.
+:::
+
+This function checks the permission `operate`, removes the role, and only then makes the transfer:
+
+```cpp
+void make_transfer(const permit::Client& client, const std::string& user) {
+  permit::Resource transfer("transfer", "transfer-1");
+  transfer.tenant = "acme-corp";
+  if (!client.check(user, "operate", transfer)) {
+    throw std::runtime_error(user + " needs an approval");
+  }
+
+  permit::RoleAssignmentRemove approval("_Approved_", user, "acme-corp");
+  approval.resource_instance = "transfer:transfer-1";
+  client.role_assignments().unassign(approval);
+  std::cout << "Make the transfer\n";  // your own code
+}
+```
+
+```text title="Output"
+Make the transfer
+```
+
+If the removal fails, `unassign()` throws, and the function doesn't make the transfer. It throws a `permit::NotFoundError` when the user doesn't have the role anymore. So a second call makes no transfer, also while the PDP still has the old role and allows the check.
 
 ## Elements configurations \{#elements-configs}
 
@@ -286,6 +312,7 @@ viewer can read a document
 - **The API applies a rule in a background task.** The last argument of `create_rule` and `associate_project` is the longest time that the API waits for the task, at most 60 seconds. If the task takes longer, `status` is `processing`. A failed task doesn't throw, so check `status`. The SDK has no method that reads the task later, so check the permissions in the guarded environments before you rely on the rule.
 - **A rule needs a role or a user set**, not both. For a user set, set `user_set`, and also `resource_set` for a part of the objects.
 - **A rule exists once.** `create_rule` throws a `permit::ConflictError` if the scope has the rule, also with another value of `is_allowed`. Delete that rule first.
+- **`delete_rule` needs the role, or both the user set and the resource set, as the rule has them.** If you leave out a set, Permit can delete a rule that has one.
 - **`delete_rule`, `disassociate_project`, and `delete_scope` don't take permissions away.** What the rules gave stays in the projects. Remove it with `client.roles().remove_permissions()` or `client.condition_set_rules().remove()` in each environment.
 - **With a project or environment API key**, `list_scopes()` returns an empty page and doesn't throw, also when the organization has a scope.
 
