@@ -1,0 +1,284 @@
+---
+title: Manage resource instances with the PHP SDK
+sidebar_label: Resource instances
+description: "Create, read, list, update, and delete resource instances with $permit->resourceInstances() in the PHP SDK, and wait until the PDP has a change."
+---
+
+A resource instance is one object of a resource in a tenant, such as the document `budget` of the resource `document` in the tenant `acme-corp`. `$permit->resourceInstances()` manages the instances in a Permit.io environment. This reference is for PHP developers who keep the instances in step with the data of their application. Relationship-based access control (ReBAC) policies need instances for roles on single objects, and attribute-based access control (ABAC) policies read the attributes of instances.
+
+| Method of `$permit->resourceInstances()` | Returns | What it does |
+|---|---|---|
+| [`create(ResourceInstanceCreate $instance)`](#create) | `ResourceInstanceRead` | Creates one instance. |
+| [`get(string $instance)`](#get) | `ResourceInstanceRead` | Reads one instance. |
+| [`list(?ResourceInstanceFilter $filter = null, int $page = 1, ?int $perPage = null)`](#list) | `Page` of `ResourceInstanceRead` | Reads one page of the instances, 30 by default and at most 100. |
+| [`all()`](#list), with the same arguments | `Paged` of `ResourceInstanceRead` | Reads all instances that match in one loop. |
+| [`listDetailed()`, `allDetailed()`](#list-with-relationships), with the same arguments | `Page` or `Paged` of `ResourceInstanceDetailedRead` | Read the instances with their relationships. |
+| [`update(string $instance, ResourceInstanceUpdate $update)`](#update) | `ResourceInstanceRead` | Replaces the attributes of one instance. |
+| [`delete(string $instance)`](#delete) | Nothing | Deletes one instance. |
+| [`bulkReplace(array $instances)`](/sdk/php/bulk-operations#bulk-resource-instances) | Nothing | Creates or replaces many instances with one request. |
+| [`bulkDelete(array $instances)`](/sdk/php/bulk-operations#bulk-resource-instances) | Nothing | Deletes many instances with one request. |
+| [`waitForSync(float $seconds, ?SyncPolicy $policy = null)`](#wait-for-the-pdp) | A copy of the service | Makes `create()` and `update()` wait until the change reaches the policy decision point (PDP). |
+
+The examples need a tenant, such as `acme-corp`, and a resource, such as `document`. See [Create a tenant](/sdk/php/tenant/create) and [Create a resource](/sdk/php/resource/create).
+
+## Name a resource instance \{#identify}
+
+`get()`, `update()`, and `delete()` take a string that names the instance in one of two ways:
+
+- The key of the resource and the key of the instance, such as `document:budget`.
+- The ID of the instance, which Permit assigned.
+
+The key alone, such as `budget`, names no instance, because two resources can have instances with the same key. The call then throws an `ApiException`.
+
+## Create a resource instance \{#create}
+
+Pass the fields to the constructor of `Permit\Model\ResourceInstanceCreate`:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `key` | `string` | Required | The key of the instance, such as the ID of the document in your database. A key can have letters, digits, `-`, and `_`. You can't change the key later. |
+| `resource` | `string` | Required | The key of the resource, such as `document`. |
+| `tenant` | `string` | Required | The key of the tenant that the instance belongs to. |
+| `attributes` | `array` | Not set | The attributes that ABAC policies read, as an array with names, such as `['classification' => 'internal']`. |
+
+This program creates the instance `document:budget`. Set the environment variable `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key):
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Permit\Exception\ConflictException;
+use Permit\Model\ResourceInstanceCreate;
+use Permit\Permit;
+
+require __DIR__ . '/vendor/autoload.php';
+
+$permit = new Permit();
+
+try {
+    $instance = $permit->resourceInstances()->create(new ResourceInstanceCreate(
+        'budget',
+        'document',
+        'acme-corp',
+        attributes: ['classification' => 'internal', 'pages' => 12],
+    ));
+    echo "Created {$instance->resource}:{$instance->key} in {$instance->tenant}\n";
+} catch (ConflictException) {
+    echo "There is a document:budget already\n";
+}
+```
+
+The first run prints:
+
+```text
+Created document:budget in acme-corp
+```
+
+A second run prints `There is a document:budget already`, and doesn't change the instance. To create an instance or replace the one that exists, use [`bulkReplace()`](/sdk/php/bulk-operations#bulk-resource-instances), also for a single instance.
+
+You don't always need this call. [Assigning a role](/sdk/php/user/assign-resource-role) on an instance and [creating a relationship tuple](/sdk/php/relationship-tuple/relationship-tuples#create) also create an instance that doesn't exist.
+
+## Get a resource instance \{#get}
+
+With `$permit` as in [the first example](#create), this code reads an instance and one of its attributes:
+
+```php
+use Permit\Exception\NotFoundException;
+
+try {
+    $instance = $permit->resourceInstances()->get('document:budget');
+    $classification = $instance->attributes['classification'] ?? 'not set';
+    echo "The classification of {$instance->key} is {$classification}\n";
+} catch (NotFoundException) {
+    echo "There is no document:budget\n";
+}
+```
+
+```text
+The classification of budget is internal
+```
+
+### `ResourceInstanceRead` fields \{#resourceinstanceread-fields}
+
+| Property | Type | Description |
+|---|---|---|
+| `key`, `id` | `string` | The key of the instance without its resource, and the ID that Permit assigned. |
+| `resource`, `resourceId` | `string` | The key and the ID of the resource. |
+| `tenant`, `tenantId` | `string` | The key and the ID of the tenant. |
+| `attributes` | `array` | The attributes. An instance without attributes has `[]`. |
+| `organizationId`, `projectId`, `environmentId` | `string` | Where the instance belongs. |
+| `createdAt`, `updatedAt` | `\DateTimeImmutable` | When the instance was created and last changed. |
+
+`var_dump()` and `print_r()` show `[REDACTED]` for the attributes. `json_encode()` and `var_export()` show them.
+
+## List resource instances \{#list}
+
+All four list methods take a `Permit\Filter\ResourceInstanceFilter`:
+
+| Field | Type | Description |
+|---|---|---|
+| `tenant` | `string` | Instances in the tenant with this key or ID. |
+| `resource` | `string` | Instances of the resource with this key or ID. |
+| `search` | `list<string>` | Instances that match one of these keys, without the resource, or IDs. `list()` and `all()` find every key that contains a value, in upper or lower case, and take up to 25 values. `listDetailed()` and `allDetailed()` find equal keys only, and take up to 100. |
+
+This code prints every document of the tenant `acme-corp`:
+
+```php
+use Permit\Filter\ResourceInstanceFilter;
+
+$documents = new ResourceInstanceFilter(tenant: 'acme-corp', resource: 'document');
+
+foreach ($permit->resourceInstances()->all($documents) as $instance) {
+    echo "{$instance->resource}:{$instance->key}\n";
+}
+```
+
+```text
+document:budget
+document:roadmap
+```
+
+The pages of `list()` have no `totalCount`. To count instances, ask `listDetailed()` for a page with one item:
+
+```php
+use Permit\Filter\ResourceInstanceFilter;
+
+$page = $permit->resourceInstances()->listDetailed(new ResourceInstanceFilter(resource: 'document'), perPage: 1);
+
+echo "{$page->totalCount} documents\n";
+```
+
+```text
+2 documents
+```
+
+[Lists and pagination](/sdk/php/lists-and-pagination) describes pages for every list of the SDK.
+
+### List instances with their relationships \{#list-with-relationships}
+
+An item of `listDetailed()` and `allDetailed()` has the fields of `ResourceInstanceRead`, and its [relationship tuples](/sdk/php/relationship-tuple/relationship-tuples) in `relationships`:
+
+```php
+use Permit\Filter\ResourceInstanceFilter;
+
+$budget = new ResourceInstanceFilter(resource: 'document', search: ['budget']);
+
+foreach ($permit->resourceInstances()->allDetailed($budget) as $instance) {
+    foreach ($instance->relationships as $tuple) {
+        echo "{$tuple->subject} is {$tuple->relation} of {$tuple->objectKey}\n";
+    }
+}
+```
+
+```text
+folder:finance is parent of document:budget
+```
+
+## Update the attributes of a resource instance \{#update}
+
+`update()` replaces all attributes of the instance. An attribute that you leave out is gone. To change one attribute, read the instance and pass the other attributes too:
+
+```php
+use Permit\Model\ResourceInstanceUpdate;
+
+$current = $permit->resourceInstances()->get('document:budget');
+
+$instance = $permit->resourceInstances()->update('document:budget', new ResourceInstanceUpdate(
+    attributes: ['classification' => 'public'] + $current->attributes,
+));
+
+echo "classification: {$instance->attributes['classification']}\n";
+echo "pages: {$instance->attributes['pages']}\n";
+```
+
+```text
+classification: public
+pages: 12
+```
+
+The operator `+` keeps the values of the array on its left. `null` or `[]` for `attributes` removes all attributes. You can't move an instance to another tenant. Delete the instance, and create it in the other tenant.
+
+An attribute can hold whole numbers from -2^63 to 2^64-1. A larger number throws an `\InvalidArgumentException`. Send it as a string.
+
+## Delete a resource instance \{#delete}
+
+:::warning
+`delete()` also deletes the role assignments on the instance and its relationship tuples. The SDK has no call that restores them.
+:::
+
+```php
+use Permit\Exception\NotFoundException;
+
+try {
+    $permit->resourceInstances()->delete('document:budget');
+    echo "Deleted document:budget\n";
+} catch (NotFoundException) {
+    echo "There is no document:budget\n";
+}
+```
+
+```text
+Deleted document:budget
+```
+
+A second run prints `There is no document:budget`. If you delete the object in your application first, users can't open it while the delete is on its way to the PDP.
+
+## Wait until the PDP has the instance \{#wait-for-the-pdp}
+
+The PDP gets each change from Permit after the write returns, so a check right after `create()` can miss the instance. A container PDP can hold its answer until the change reaches it. Create a client with `factsViaPdp`, and set the longest wait in seconds:
+
+```php
+use Permit\ClientOptions;
+use Permit\Exception\ApiException;
+use Permit\Model\ResourceInstanceCreate;
+use Permit\Permit;
+use Permit\SyncPolicy;
+
+$viaPdp = new Permit(options: new ClientOptions(factsViaPdp: true));
+$instances = $viaPdp->resourceInstances()->waitForSync(10.0, SyncPolicy::Fail);
+
+try {
+    $instances->create(new ResourceInstanceCreate('forecast', 'document', 'acme-corp'));
+    echo "The PDP has document:forecast\n";
+} catch (ApiException $e) {
+    if ($e->status !== 424) {
+        throw $e;
+    }
+    echo "Permit has document:forecast, and the PDP doesn't have it yet\n";
+}
+```
+
+```text
+The PDP has document:forecast
+```
+
+With `SyncPolicy::Fail`, the call throws an `ApiException` with status 424 when the wait is over, although Permit made the change. With `SyncPolicy::Ignore`, it returns as usual.
+
+Only `create()` and `update()` wait. The other methods of the copy throw a `\LogicException`, and so does `waitForSync()` of a client without `factsViaPdp`. The Cloud PDP doesn't serve these calls. See [Facts through the PDP](/sdk/php/configuration#facts-via-pdp).
+
+## Errors of `$permit->resourceInstances()` \{#errors}
+
+| Exception | HTTP status | Cause |
+|---|---|---|
+| `ConflictException` | 409 | `create()`: the resource has an instance with this key. |
+| `NotFoundException` | 404 | The instance doesn't exist. For `create()`, the resource or the tenant doesn't exist. |
+| `ValidationException` | 422 | A field isn't valid, such as a key with a space, or `$perPage` of a list is above 100. `$errors` lists the fields. |
+| `ApiException` | 400 | `get()`, `update()`, or `delete()` got a key without its resource. |
+| `\InvalidArgumentException` | No request | The name of the instance is blank or has a character that the client doesn't put in a URL path, such as `/`. Or a filter is blank, or its `search` is an empty list. |
+
+The client sends reads, `delete()`, and the bulk calls again after HTTP 429, 500, 502, 503, or 504 and after a lost connection. It sends `create()` and `update()` again only after HTTP 429. If a repeated `delete()` finds no instance, it succeeds. [Errors and retries](/sdk/php/errors-and-retries) lists the exceptions that every call can throw.
+
+## What often goes wrong with resource instances \{#common-mistakes}
+
+- **An instance isn't found.** Give the resource too, such as `document:budget`. If the ID of your object has other characters than letters, digits, `-`, and `_`, map it to a key that has only these.
+- **Attributes disappear.** `update()` and `bulkReplace()` replace all attributes. Pass the ones that you want to keep.
+- **A new instance gives nobody access.** An instance holds no permissions. Assign a [role on the instance](/sdk/php/user/assign-resource-role), or connect it with a [relationship tuple](/sdk/php/relationship-tuple/relationship-tuples) to an object on which users have roles.
+- **The list is the source of an access decision.** To show a user only the objects that the user may see, use [`$permit->filterObjects()`](/sdk/php/permission-checks#filter-objects).
+
+## Related pages
+
+- [Manage relationship tuples with the PHP SDK](/sdk/php/relationship-tuple/relationship-tuples)
+- [Assign a resource role to a user with the PHP SDK](/sdk/php/user/assign-resource-role)
+- [Create, replace, or delete many instances in one request](/sdk/php/bulk-operations#bulk-resource-instances)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)
