@@ -1,0 +1,194 @@
+---
+title: Assign a role to a user with the Erlang SDK
+sidebar_label: Assign role
+description: "Reference for permitio_users:assign_role/3 and permitio_role_assignments:assign/2 in the Erlang SDK, which give a user a role in a tenant."
+---
+
+`permitio_users:assign_role/3` gives a user a role in one tenant of a Permit.io environment. The user keeps the roles in all other tenants. This reference is for Erlang and Elixir developers who assign roles from backend code, for example when a user joins a customer account. To give a role on a single object, see [Assign a role on a resource instance](/sdk/erlang/user/assign-resource-role).
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## Specifications of the assign functions \{#signature}
+
+Two functions do the same. `permitio_users:assign_role/3` takes the user as an argument, and `permitio_role_assignments:assign/2` takes the user in the map:
+
+```erlang
+-spec assign_role(permitio:client(), User :: binary(), permitio_models:user_role_create()) ->
+    {ok, permitio_models:role_assignment_read()} | {error, permitio:error()}.
+-spec assign(permitio:client(), permitio_models:role_assignment_create()) ->
+    {ok, permitio_models:role_assignment_read()} | {error, permitio:error()}.
+```
+
+## `permitio_users:assign_role/3` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `User` | `binary()` | Yes | The key or the ID of a user that exists. |
+| `Role` | `permitio_models:user_role_create()` | Yes | A map with the role and the tenant. |
+
+## `user_role_create()` fields \{#payload}
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `role` | `binary()` | Yes | The key or the ID of the role. |
+| `tenant` | `binary()` | For a role in a tenant | The key or the ID of the tenant. |
+| `resource_instance` | `binary()` | For a role on an object | A resource instance, such as `document:budget`. With this field, the role is on that instance only, and `role` names a role of the resource. |
+
+The map of `permitio_role_assignments:assign/2` has the same fields, and `user` with the key or the ID of the user, which is required.
+
+## Example: assign a role in a tenant \{#implementation}
+
+This module gives `john@permit.io` the role `editor` in the tenant `acme-corp`:
+
+```erlang
+-module(assign_role).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Editor = #{role => ~"editor", tenant => ~"acme-corp"},
+    case permitio_users:assign_role(Permit, ~"john@permit.io", Editor) of
+        {ok, #{user := User, role := Role, tenant := Tenant}} ->
+            io:format("~ts is ~ts in ~ts~n", [User, Role, Tenant]);
+        {error, #{kind := not_found}} ->
+            io:format("there is no such user, role, or tenant~n");
+        {error, #{message := Message}} ->
+            io:format("the role was not assigned: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/assign_role.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "assign_role:run()."
+```
+
+```text
+john@permit.io is editor in acme-corp
+```
+
+When you run the module again, it prints the same line. An assignment that exists isn't an error, and the call returns the stored assignment.
+
+The first role of a user in a tenant also makes the user a member of that tenant. The tenant then appears in the `associated_tenants` of the user.
+
+## Example: assign a role with `permitio_role_assignments:assign/2` \{#role-assignments-assign}
+
+```erlang
+{ok, #{user := User, role := Role}} = permitio_role_assignments:assign(my_permit, #{
+    user => ~"sam@permit.io",
+    role => ~"viewer",
+    tenant => ~"default"
+}),
+io:format("~ts is ~ts~n", [User, Role]).
+```
+
+```text
+sam@permit.io is viewer
+```
+
+## Example: check what the role allows \{#check}
+
+The role `editor` allows `update` on documents of `acme-corp`. The check in the tenant `default` returns `false`, because the user has no role there:
+
+```erlang
+MayUpdate = fun(Tenant) ->
+    Document = #{type => ~"document", tenant => Tenant},
+    case permitio:check(my_permit, ~"john@permit.io", ~"update", Document) of
+        {ok, IsAllowed} -> IsAllowed;
+        {error, #{message := Message}} -> io:format("no decision: ~ts~n", [Message]), false
+    end
+end,
+[io:format("~ts: ~p~n", [Tenant, MayUpdate(Tenant)]) || Tenant <- [~"acme-corp", ~"default"]].
+```
+
+```text
+acme-corp: true
+default: false
+```
+
+If the policy decision point (PDP) can't be reached, the code prints the reason and treats the action as denied.
+
+## Wait until the PDP has the role \{#wait-for-the-pdp}
+
+A policy decision point (PDP) gets each change from Permit after the call returns, so a permission check right after `permitio_users:assign_role/3` can miss the role. A PDP container can hold its reply until it has the role. Start the client with `facts_via_pdp`, and make the call with a view that `permitio:wait_for_sync/2` returns:
+
+```erlang
+{ok, _} = permitio:start_link(#{
+    name => my_permit,
+    pdp_url => ~"http://localhost:7766",
+    facts_via_pdp => true
+}),
+View = permitio:wait_for_sync(my_permit, {5000, fail}),
+Viewer = #{role => ~"viewer", tenant => ~"default"},
+{ok, _} = permitio_users:assign_role(View, ~"john@permit.io", Viewer),
+{ok, IsAllowed} = permitio:check(my_permit, ~"john@permit.io", ~"read", ~"document"),
+io:format("may read: ~p~n", [IsAllowed]).
+```
+
+```text
+may read: true
+```
+
+The PDP waits up to 5,000 milliseconds. With `fail`, the call returns an error when that time is over, although Permit has made the change. With `ignore`, the call succeeds. The Cloud PDP doesn't serve these calls. See [Send facts through the PDP](/sdk/erlang/configuration#facts-via-pdp). `permitio_role_assignments:assign/2` can wait too.
+
+## Return value \{#return-value}
+
+On success, both functions return `{ok, Assignment}`. `Assignment` is a `role_assignment_read()` map. These fields are the ones that you use most, and [Get the roles of a user](/sdk/erlang/user/get-assigned-roles#role-assignment-fields) lists all of them:
+
+| Field | Type | Description |
+|---|---|---|
+| `user` | `binary()` | The key of the user. |
+| `role` | `binary()` | The key of the role. |
+| `tenant` | `binary()` | The key of the tenant. |
+| `resource_instance` | `binary()` or `null` | The instance, such as `document:budget`, or `null` for a role in the tenant. |
+
+## Errors of the assign functions \{#errors}
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `not_found` | 404 | The environment has no such user, role, tenant, or resource instance. |
+| `conflict` | 409 | The resource instance belongs to another tenant, or another call for the same assignment runs at the same moment. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | `User` is blank or has a character such as `/`, or `Role` has a field with an unknown name or a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats the request up to 3 times after status 429, 500, 502, 503, or 504, and after a lost connection. A repeated request does no harm, because an assignment that exists isn't an error. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Assign many roles \{#bulk}
+
+`permitio_role_assignments:bulk_assign/3` assigns roles to many users in one request, and can create the users that don't exist. It returns the number of new assignments:
+
+```erlang
+Assignments = [
+    #{user => User, role => ~"viewer", tenant => ~"acme-corp"}
+ || User <- [~"john@permit.io", ~"sam@permit.io"]
+],
+{ok, #{assignments_created := Created}} =
+    permitio_role_assignments:bulk_assign(my_permit, Assignments, #{missing_users => ~"fail"}),
+io:format("~b new assignments~n", [Created]).
+```
+
+```text
+2 new assignments
+```
+
+See [Bulk operations with the Erlang SDK](/sdk/erlang/bulk-operations) for the limits and the values of `missing_users`.
+
+## Common mistakes with role assignments \{#common-mistakes}
+
+- **The name of a role in place of its key.** `~"Editor"` isn't `~"editor"`. A name returns `not_found`.
+- **A user who isn't in Permit.** The call returns `not_found`. Sync the user first with [`permitio_users:sync/2`](/sdk/erlang/user/sync), or put the role into its `role_assignments`.
+- **No tenant.** The Permit API refuses an assignment without a `tenant` and a `resource_instance`. The client doesn't add its default tenant to an assignment.
+- **A role from the request of a user.** Whoever sends the request can then choose the role `admin`. Take the role from trusted code.
+- **A check without the tenant.** A check of `~"document"` asks about the default tenant of the client. Pass `tenant` in the resource, as in [the check example](#check).
+
+## Related functions \{#related}
+
+- [Remove a role from a user with the Erlang SDK](/sdk/erlang/user/unassign-role)
+- [Assign a role on a resource instance with the Erlang SDK](/sdk/erlang/user/assign-resource-role)
+- [Get the roles of a user with the Erlang SDK](/sdk/erlang/user/get-assigned-roles)
+- [Create a role with the Erlang SDK](/sdk/erlang/role/create)

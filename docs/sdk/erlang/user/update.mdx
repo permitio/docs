@@ -1,0 +1,162 @@
+---
+title: Update a user with the Erlang SDK
+sidebar_label: Update
+description: "Reference for permitio_users:update/3 in the Erlang SDK, which sets or clears a user's email, names, or attributes and keeps the other fields."
+---
+
+`permitio_users:update/3` changes the email, the names, or the attributes of a user in a Permit.io environment. Fields that you leave out keep their stored values. This reference is for Erlang and Elixir developers who manage users from backend code. To create the user if it doesn't exist, use [`permitio_users:sync/2`](/sdk/erlang/user/sync). To change the roles of the user, use [`permitio_users:assign_role/3`](/sdk/erlang/user/assign-role) and [`permitio_users:unassign_role/3`](/sdk/erlang/user/unassign-role).
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## `permitio_users:update/3` specification \{#signature}
+
+```erlang
+-spec update(permitio:client(), User :: binary(), permitio_models:user_update()) ->
+    {ok, permitio_models:user_read()} | {error, permitio:error()}.
+```
+
+## `permitio_users:update/3` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `User` | `binary()` | Yes | The key or the ID of the user. |
+| `Update` | `permitio_models:user_update()` | Yes | A map with the fields to change. |
+
+## `user_update()` fields \{#payload}
+
+| Field | Type | Description |
+|---|---|---|
+| `email` | `binary()` or `null` | The email of the user, which is unique in the environment. |
+| `first_name` | `binary()` or `null` | The first name of the user. |
+| `last_name` | `binary()` or `null` | The last name of the user. |
+| `attributes` | A map or `null` | The attributes of the user. The map replaces all the stored attributes. |
+
+You can't change the key of a user.
+
+## Set, keep, or clear a field \{#set-keep-clear}
+
+| In the map | Effect on the user |
+|---|---|
+| `last_name => ~"Smith"` | Replaces the stored value. |
+| No `last_name` | Permit keeps the stored value. |
+| `last_name => null` | Clears the stored value. |
+| `last_name => undefined` | An error of the kind `invalid_argument`. The SDK sends no request. |
+
+To remove every attribute, send `attributes => #{}` or `attributes => null`.
+
+:::warning A new map replaces all attributes
+If you send `attributes`, Permit removes each stored attribute that the map leaves out. Attribute-based access control (ABAC) policies then don't see the removed attributes, which can allow or deny other actions than before.
+:::
+
+## Example: change the names of a user \{#implementation}
+
+This module sets the last name of `john@permit.io`, clears the first name, and keeps the email and the attributes:
+
+```erlang
+-module(update_user).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Update = #{last_name => ~"Miller", first_name => null},
+    case permitio_users:update(Permit, ~"john@permit.io", Update) of
+        {ok, User} ->
+            #{first_name := First, last_name := Last, email := Email} = permitio:reveal(User),
+            io:format("~p ~p ~p~n", [First, Last, Email]);
+        {error, #{kind := not_found}} ->
+            io:format("there is no such user~n");
+        {error, #{message := Message}} ->
+            io:format("the user was not updated: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/update_user.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "update_user:run()."
+```
+
+The module prints the user after the change:
+
+```text
+null <<"Miller">> <<"john@permit.io">>
+```
+
+## Example: change one attribute of a user \{#change-one-attribute}
+
+`permitio_users:update/3` replaces the attributes as a whole. To change one attribute, read the user, change the map, and send the whole map:
+
+```erlang
+{ok, #{attributes := Stored}} = permitio_users:get(my_permit, ~"john@permit.io"),
+Attributes = (Stored())#{~"department" => ~"support"},
+{ok, #{attributes := Changed}} =
+    permitio_users:update(my_permit, ~"john@permit.io", #{attributes => Attributes}),
+io:format("~p~n", [Changed()]).
+```
+
+The user keeps the attribute `level`, which the code doesn't name:
+
+```text
+#{<<"department">> => <<"support">>,<<"level">> => 3}
+```
+
+Use a binary for the name of the attribute, as in `~"department"`. The stored map has binaries as names. With the atom `department`, the map has the same name twice, and the SDK refuses it.
+
+If two processes change the attributes of one user at the same time, the last update wins, and the change of the other process is lost.
+
+## Wait until the policy decision point has the change \{#wait-for-the-pdp}
+
+A policy decision point (PDP) gets each change from Permit after the call returns, so a permission check right after `permitio_users:update/3` can miss the change. A PDP container can hold its reply until it has the change. Start the client with `facts_via_pdp`, and make the call with a view that `permitio:wait_for_sync/2` returns:
+
+```erlang
+{ok, _} = permitio:start_link(#{
+    name => my_permit,
+    pdp_url => ~"http://localhost:7766",
+    facts_via_pdp => true
+}),
+View = permitio:wait_for_sync(my_permit, {5000, fail}),
+Update = #{attributes => #{department => ~"support"}},
+{ok, #{key := Key}} = permitio_users:update(View, ~"john@permit.io", Update),
+io:format("the PDP has the change of ~ts~n", [Key]).
+```
+
+```text
+the PDP has the change of john@permit.io
+```
+
+The PDP waits up to 5,000 milliseconds. With `fail`, the call returns an error when that time is over, although Permit has made the change. With `ignore`, the call succeeds. The Cloud PDP doesn't serve these calls. See [Send facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
+
+## `permitio_users:update/3` return value \{#return-value}
+
+On success, `permitio_users:update/3` returns `{ok, User}`. `User` is a `user_read()` map with the user after the update. [Get a user](/sdk/erlang/user/get#user-read-fields) lists its fields. The email, the names, and the attributes are hidden values: call `Email()` to read one, or open them all with `permitio:reveal/1`.
+
+## `permitio_users:update/3` errors \{#errors}
+
+If the call fails, it returns `{error, Error}`. `Error` is a map with the `kind` of the error and a `message` for your log:
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `not_found` | 404 | The environment has no user with this key or ID. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | `User` is blank or has a character such as `/`, or `Update` has a field with an unknown name or a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats the request only after status 429. After another failure, the first request may have done its work, so read the user before you send it again. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Common mistakes with `permitio_users:update/3` \{#common-mistakes}
+
+- **A new map with one attribute.** `#{attributes => #{department => ~"support"}}` removes all the other attributes. See [Change one attribute of a user](#change-one-attribute).
+- **The key in the map.** `key` isn't a field of `user_update()`, so the SDK returns `update_user: update has no field key`. Pass the key as the second argument.
+- **`undefined` for a missing value.** To keep a value, leave the field out. To clear it, send `null`.
+- **An update of a user who may not exist.** The call returns `not_found`, and creates nothing. Use [`permitio_users:sync/2`](/sdk/erlang/user/sync).
+
+## Related user functions \{#related}
+
+- [Get a user with the Erlang SDK](/sdk/erlang/user/get)
+- [Sync a user with the Erlang SDK](/sdk/erlang/user/sync)
+- [Define user attributes with the Erlang SDK](/sdk/erlang/user/user-attributes-and-invites#user-attribute-definitions)
+- [Delete a user with the Erlang SDK](/sdk/erlang/user/delete)

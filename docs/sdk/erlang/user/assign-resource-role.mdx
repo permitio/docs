@@ -1,0 +1,162 @@
+---
+title: Assign a role on a resource instance with the Erlang SDK
+sidebar_label: Assign resource role
+description: "Give a user a role on one resource instance with permitio_users:assign_role/3 in the Erlang SDK, and check what it allows."
+---
+
+A role on a resource instance applies to one object, such as the document `budget`, and not to the whole tenant. `permitio_users:assign_role/3` assigns it when the map has a `resource_instance`. This reference is for Erlang and Elixir developers who use relationship-based access control (ReBAC) in Permit.io, for example to share a single document. For a role in a whole tenant, see [Assign a role to a user](/sdk/erlang/user/assign-role).
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## Prerequisites \{#prerequisites}
+
+- A resource with a role, such as the role `editor` of the resource `document`. See [Create a resource with roles and relations](/sdk/erlang/resource/create#roles-and-relations).
+- A user. See [Sync a user](/sdk/erlang/user/sync).
+- A policy decision point (PDP) for the permission checks. See [Container PDP and Cloud PDP](/sdk/erlang/configuration#pdp).
+
+A role of a resource isn't a role of the tenant. `document` can have a role `editor`, and the environment can have another role `editor` for tenants, with other permissions. An assignment with a `resource_instance` uses the role of the resource.
+
+## Specification \{#signature}
+
+```erlang
+-spec assign_role(permitio:client(), User :: binary(), permitio_models:user_role_create()) ->
+    {ok, permitio_models:role_assignment_read()} | {error, permitio:error()}.
+```
+
+## Parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `User` | `binary()` | Yes | The key or the ID of a user that exists. |
+| `Role` | `permitio_models:user_role_create()` | Yes | A map with the role and the resource instance. |
+
+## `user_role_create()` fields \{#payload}
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `role` | `binary()` | Yes | The key or the ID of a role of the resource, such as `editor`. |
+| `resource_instance` | `binary()` | Yes | The instance as `<resource>:<key>`, such as `document:budget`, or its ID. |
+| `tenant` | `binary()` | If the instance doesn't exist | The key or the ID of the tenant of the instance. |
+
+What the call does depends on the instance and the tenant:
+
+| Instance | `tenant` | Result |
+|---|---|---|
+| Exists | Left out, or the tenant of the instance | Assigns the role. |
+| Exists | Another tenant | An error of the kind `conflict`. |
+| Doesn't exist | A tenant that exists | Creates the instance in the tenant, and assigns the role. |
+| Doesn't exist | Left out | An error of the kind `not_found`. |
+
+An instance that you name by its ID has to exist.
+
+## Example: share one document \{#implementation}
+
+This module gives `sam@permit.io` the role `editor` on `document:budget`:
+
+```erlang
+-module(share_document).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Editor = #{role => ~"editor", resource_instance => ~"document:budget"},
+    case permitio_users:assign_role(Permit, ~"sam@permit.io", Editor) of
+        {ok, #{user := User, role := Role, resource_instance := Instance, tenant := Tenant}} ->
+            io:format("~ts is ~ts of ~ts in ~ts~n", [User, Role, Instance, Tenant]);
+        {error, #{kind := not_found}} ->
+            io:format("there is no such user, role, or document~n");
+        {error, #{message := Message}} ->
+            io:format("the document was not shared: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/share_document.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "share_document:run()."
+```
+
+The reply names the tenant of the instance, although the map has no tenant:
+
+```text
+sam@permit.io is editor of document:budget in acme-corp
+```
+
+## Example: check the role on the document \{#check}
+
+Pass the instance and its tenant to the check. The user may update the document `budget`, and not the document `salaries`:
+
+```erlang
+MayUpdate = fun(Key) ->
+    Document = #{type => ~"document", key => Key, tenant => ~"acme-corp"},
+    case permitio:check(my_permit, ~"sam@permit.io", ~"update", Document) of
+        {ok, IsAllowed} -> IsAllowed;
+        {error, #{message := Message}} -> io:format("no decision: ~ts~n", [Message]), false
+    end
+end,
+[io:format("~ts: ~p~n", [Key, MayUpdate(Key)]) || Key <- [~"budget", ~"salaries"]].
+```
+
+```text
+budget: true
+salaries: false
+```
+
+If the PDP can't be reached, the code prints the reason and treats the action as denied.
+
+## Example: create the document and assign the role \{#create-instance}
+
+`document:roadmap` doesn't exist. With a `tenant`, Permit creates the instance and assigns the role in one call:
+
+```erlang
+{ok, _} = permitio_users:assign_role(my_permit, ~"john@permit.io", #{
+    role => ~"editor",
+    resource_instance => ~"document:roadmap",
+    tenant => ~"acme-corp"
+}),
+{ok, #{key := Key, tenant := Tenant}} =
+    permitio_resource_instances:get(my_permit, ~"document:roadmap"),
+io:format("~ts is in ~ts~n", [Key, Tenant]).
+```
+
+```text
+roadmap is in acme-corp
+```
+
+A typing error in the key of the instance also creates an instance. To be sure that the role is on an existing object, leave `tenant` out.
+
+## Return value \{#return-value}
+
+On success, the call returns `{ok, Assignment}`, also if the user had the role before. `Assignment` is a `role_assignment_read()` map, in which `resource_instance` names the instance. [Get the roles of a user](/sdk/erlang/user/get-assigned-roles#role-assignment-fields) lists the fields.
+
+## Errors \{#errors}
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `not_found` | 404 | The environment has no such user or resource instance, or the resource has no such role. |
+| `conflict` | 409 | The instance belongs to another tenant than `tenant`, or another call for the same assignment runs at the same moment. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | `User` is blank or has a character such as `/`, or `Role` has a field with an unknown name or a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats the request up to 3 times after status 429, 500, 502, 503, or 504, and after a lost connection. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+The call can wait until the PDP has the role. See [Wait until the PDP has the role](/sdk/erlang/user/assign-role#wait-for-the-pdp).
+
+## Common mistakes with resource roles \{#common-mistakes}
+
+- **A key without the resource.** `~"budget"` doesn't name an instance. Write `~"document:budget"`.
+- **A role of the tenant.** If only the environment has the role `admin`, and the resource `document` doesn't, the call returns `not_found`. Create the role on the resource first.
+- **A check without the key.** `~"document"` asks about the whole type, for which a role on one instance doesn't count. Check `~"document:budget"`, or a map with `key`.
+- **A check in the default tenant.** If the instance is in `acme-corp`, pass `tenant => ~"acme-corp"`. A check without a tenant asks about the default tenant of the client.
+
+## Related functions \{#related}
+
+- [Remove a role from a user with the Erlang SDK](/sdk/erlang/user/unassign-role#instance-role)
+- [Manage resource instances with the Erlang SDK](/sdk/erlang/resource-instance/resource-instances)
+- [Manage relationship tuples with the Erlang SDK](/sdk/erlang/relationship-tuple/relationship-tuples)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)

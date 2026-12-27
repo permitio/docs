@@ -1,0 +1,197 @@
+---
+title: Sync a user with the Erlang SDK
+sidebar_label: Sync
+description: "Reference for permitio_users:sync/2 in the Erlang SDK, which creates a user, or updates the user with the same key."
+---
+
+`permitio_users:sync/2` creates a user in a Permit.io environment, or updates the user with the same key. This reference is for Erlang and Elixir developers who keep Permit in step with the users of an application. Call it when a user signs up or signs in: you don't need to know whether Permit has the user.
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## `permitio_users:sync/2` specification \{#signature}
+
+```erlang
+-spec sync(permitio:client(), permitio_models:user_create()) ->
+    {ok, #{user := permitio_models:user_read(), created := boolean()}} | {error, permitio:error()}.
+```
+
+## `permitio_users:sync/2` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `User` | `permitio_models:user_create()` | Yes | A map with the data of the user, the same as for `permitio_users:create/2`. |
+
+## `user_create()` fields and their effect \{#payload}
+
+| Field | Type | Required | Effect on a user that exists |
+|---|---|---|---|
+| `key` | `binary()` | Yes | Finds the user. A key can have letters, digits, and the characters `\|`, `@`, `+`, `-`, `.`, and `_`. |
+| `email` | `binary()` | No | Replaces the stored email. |
+| `first_name` | `binary()` | No | Replaces the stored first name. |
+| `last_name` | `binary()` | No | Replaces the stored last name. |
+| `attributes` | A map | No | Replaces all the stored attributes. |
+| `role_assignments` | List of maps | No | Adds the roles that the user doesn't have. Each map has a `role`, and a `tenant`, a `resource_instance`, or both. See [the fields of a role assignment](/sdk/erlang/user/create#role-assignments). |
+
+For a user that exists, each field that you leave out keeps its stored value. `null` is an error here. To clear a field, use [`permitio_users:update/3`](/sdk/erlang/user/update#set-keep-clear).
+
+:::note `permitio_users:sync/2` never removes a role
+A role that isn't in `role_assignments` stays. To remove it, use [`permitio_users:unassign_role/3`](/sdk/erlang/user/unassign-role).
+:::
+
+## Example: sync a user at sign-in \{#implementation}
+
+This module syncs the user `sam@permit.io` twice. The first call creates the user, and the second one updates the last name:
+
+```erlang
+-module(sync_user).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    User = #{key => ~"sam@permit.io", email => ~"sam@permit.io", first_name => ~"Sam"},
+    sync(Permit, User),
+    sync(Permit, #{key => ~"sam@permit.io", last_name => ~"Miller"}).
+
+sync(Permit, User) ->
+    case permitio_users:sync(Permit, User) of
+        {ok, #{user := Stored, created := IsNew}} ->
+            #{key := Key, first_name := First, last_name := Last} = permitio:reveal(Stored),
+            io:format("~ts: new ~p, names ~p ~p~n", [Key, IsNew, First, Last]);
+        {error, #{message := Message}} ->
+            io:format("the user was not synced: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/sync_user.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "sync_user:run()."
+```
+
+The first name stays in the second call, which leaves it out:
+
+```text
+sam@permit.io: new true, names <<"Sam">> null
+sam@permit.io: new false, names <<"Sam">> <<"Miller">>
+```
+
+## Example: sync a user, and then check a permission \{#sync-and-check}
+
+This function belongs to a sign-in. It syncs the user, and then asks the policy decision point (PDP) whether the user may read documents of the tenant `acme-corp`. It returns `true` only if the PDP allows it:
+
+```erlang
+sign_in(UserId) ->
+    User = #{key => UserId, email => UserId},
+    Documents = #{type => ~"document", tenant => ~"acme-corp"},
+    maybe
+        {ok, _} ?= permitio_users:sync(my_permit, User),
+        {ok, IsAllowed} ?= permitio:check(my_permit, UserId, ~"read", Documents),
+        IsAllowed
+    else
+        {error, #{message := Message}} ->
+            ?LOG_ERROR("no access for a user after sign-in: ~ts", [Message]),
+            false
+    end.
+```
+
+A user without a role in `acme-corp` gets `false`. A failed sync, or a PDP that can't be reached, also gives `false`, and the log has the reason. The macro `?LOG_ERROR` needs `-include_lib("kernel/include/logger.hrl").` in your module.
+
+## Example: sync a user with a role \{#sync-with-roles}
+
+The user gets the role `viewer` in the tenant `default`, and keeps the role `editor` in `acme-corp`:
+
+```erlang
+{ok, _} = permitio_users:sync(my_permit, #{
+    key => ~"john@permit.io",
+    role_assignments => [#{role => ~"viewer", tenant => ~"default"}]
+}),
+Iterator = permitio_users:get_assigned_roles(my_permit, ~"john@permit.io"),
+{ok, Assignments} = permitio_pages:to_list(Iterator),
+[io:format("~ts in ~ts~n", [Role, Tenant]) || #{role := Role, tenant := Tenant} <- Assignments].
+```
+
+```text
+editor in acme-corp
+viewer in default
+```
+
+Assign roles only from trusted code. If a role comes from the request of a user, that user can choose it.
+
+## Example: sync a user from Elixir \{#elixir}
+
+```elixir
+{:ok, %{user: user, created: is_new}} =
+  :permitio_users.sync(:my_permit, %{
+    key: "john@permit.io",
+    first_name: "John",
+    attributes: %{department: "finance"}
+  })
+
+IO.puts("#{user.key}: new #{is_new}")
+```
+
+The code prints `john@permit.io: new false` for a user that exists. In Elixir, a value of `nil` is an error, so leave the field out of the map.
+
+## Wait until the policy decision point has the user \{#wait-for-the-pdp}
+
+A policy decision point (PDP) gets each change from Permit after the call returns, so a permission check right after `permitio_users:sync/2` can miss the user. A PDP container can hold its reply until it has the user. Start the client with `facts_via_pdp`, and make the call with a view that `permitio:wait_for_sync/2` returns:
+
+```erlang
+{ok, _} = permitio:start_link(#{
+    name => my_permit,
+    pdp_url => ~"http://localhost:7766",
+    facts_via_pdp => true
+}),
+View = permitio:wait_for_sync(my_permit, {5000, fail}),
+{ok, #{created := IsNew}} = permitio_users:sync(View, #{key => ~"sam@permit.io"}),
+io:format("the PDP has the user, new ~p~n", [IsNew]).
+```
+
+```text
+the PDP has the user, new true
+```
+
+The PDP waits up to 5,000 milliseconds. With `fail`, the call returns an error when that time is over, although Permit has made the change. With `ignore`, the call succeeds. The Cloud PDP doesn't serve these calls. See [Send facts through the PDP](/sdk/erlang/configuration#facts-via-pdp). The wait is for the user, and not for the roles in `role_assignments`. To wait for a role, use [`permitio_users:assign_role/3`](/sdk/erlang/user/assign-role#wait-for-the-pdp).
+
+## `permitio_users:sync/2` return value \{#return-value}
+
+On success, `permitio_users:sync/2` returns `{ok, Result}`. `Result` is a map with two fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `user` | `user_read()` | The user after the change. [Get a user](/sdk/erlang/user/get#user-read-fields) lists the fields. |
+| `created` | `boolean()` | `true` if this call created the user, and `false` if it updated the user. |
+
+After a lost reply, the client sends the request again, and `created` can be `false` for a user that the first request created. Don't use `created` alone to decide whether a new user gets a role: put the role into `role_assignments`, or assign it each time.
+
+## `permitio_users:sync/2` errors \{#errors}
+
+If the call fails, it returns `{error, Error}`. `Error` is a map with the `kind` of the error and a `message` for your log:
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `conflict` | 409 | A role assignment names a resource instance of another tenant. |
+| `not_found` | 404 | A role assignment names a role, a tenant, or a resource that doesn't exist. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | `User` has no required field, has a field with an unknown name, or has a value of another type, such as a string in place of a binary. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats the request up to 3 times after status 409, 429, 500, 502, 503, or 504, and after a lost connection. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Common mistakes with `permitio_users:sync/2` \{#common-mistakes}
+
+- **A part of the attributes.** New attributes replace all the stored ones. Send every attribute that the user has to keep, or see [Change one attribute of a user](/sdk/erlang/user/update#change-one-attribute).
+- **A sync in each web request.** Each call is a request to the Permit API and counts toward its rate limit. Sync a user at sign-in, or when the data of the user changes.
+- **A check right after the sync of a new user.** The PDP can need a moment to get the user. See [Wait until the policy decision point has the user](#wait-for-the-pdp).
+- **`{ok, User} = permitio_users:sync(...)`.** `User` is then the map with `user` and `created`, and not the user. Match `{ok, #{user := User}}`.
+
+## Related user functions \{#related}
+
+- [Create a user with the Erlang SDK](/sdk/erlang/user/create)
+- [Update a user with the Erlang SDK](/sdk/erlang/user/update)
+- [Assign a role to a user with the Erlang SDK](/sdk/erlang/user/assign-role)
+- [Sync many users in one request](/sdk/erlang/bulk-operations)

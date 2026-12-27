@@ -1,0 +1,158 @@
+---
+title: Create a tenant with the Erlang SDK
+sidebar_label: Create
+description: "Reference for permitio_tenants:create/2 in the Erlang SDK, which creates a tenant with a name, a description, and attributes."
+---
+
+`permitio_tenants:create/2` creates a tenant in a Permit.io environment. A tenant is a group of users and resources that is separate from the others, such as one customer of your application. This reference is for Erlang and Elixir developers who create tenants from backend code, for example when a customer signs up. Each environment has a tenant with the key `default` from the start.
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## `permitio_tenants:create/2` specification \{#signature}
+
+```erlang
+-spec create(permitio:client(), permitio_models:tenant_create()) ->
+    {ok, permitio_models:tenant_read()} | {error, permitio:error()}.
+```
+
+## `permitio_tenants:create/2` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `Tenant` | `permitio_models:tenant_create()` | Yes | A map with the data of the tenant. |
+
+## `tenant_create()` fields \{#payload}
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `binary()` | Yes | The unique key of the tenant: letters, digits, `-`, and `_`. Use it as `tenant` in checks and role assignments. You can't change it later. |
+| `name` | `binary()` | Yes | The name of the tenant, which the Permit dashboard shows. |
+| `description` | `binary()` | No | A longer description of the tenant. |
+| `attributes` | A map | No | Attributes that attribute-based access control (ABAC) policies evaluate. The names are atoms or binaries. A value is a binary, a number, `true`, `false`, `null`, a list, or a map. |
+
+## Example: create a tenant for a customer \{#implementation}
+
+This module creates the tenant `example-corp` with an attribute:
+
+```erlang
+-module(create_tenant).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Tenant = #{
+        key => ~"example-corp",
+        name => ~"Example Corp",
+        attributes => #{plan => ~"business", seats => 25}
+    },
+    case permitio_tenants:create(Permit, Tenant) of
+        {ok, #{key := Key, name := Name, attributes := Attributes}} ->
+            io:format("created ~ts (~ts) with ~0p~n", [Key, Name, Attributes()]);
+        {error, #{kind := conflict}} ->
+            io:format("example-corp exists already~n");
+        {error, #{message := Message}} ->
+            io:format("the tenant was not created: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/create_tenant.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "create_tenant:run()."
+```
+
+```text
+created example-corp (Example Corp) with #{<<"plan">> => <<"business">>,<<"seats">> => 25}
+```
+
+When you run the module again, it prints `example-corp exists already`. The conflict comes also if the second call has the same data, and it doesn't change the tenant.
+
+## Example: create a tenant, or update the one that exists \{#create-or-update}
+
+The tenants module has no `sync` function. This function creates the tenant, and updates it after a conflict:
+
+```erlang
+ensure(#{key := Key} = Tenant) ->
+    case permitio_tenants:create(my_permit, Tenant) of
+        {error, #{kind := conflict}} ->
+            permitio_tenants:update(my_permit, Key, maps:remove(key, Tenant));
+        Result ->
+            Result
+    end.
+```
+
+`ensure(#{key => ~"acme-corp", name => ~"Acme Corporation"})` returns `{ok, Tenant}` in both cases. The update keeps the fields that the map leaves out.
+
+## Example: set up a tenant with a first user \{#first-user}
+
+After the tenant exists, users can get roles in it:
+
+```erlang
+{ok, _} = permitio_tenants:create(my_permit, #{key => ~"acme-corp", name => ~"Acme Corp"}),
+{ok, _} = permitio_users:sync(my_permit, #{
+    key => ~"sam@permit.io",
+    role_assignments => [#{role => ~"admin", tenant => ~"acme-corp"}]
+}),
+{ok, #{items := Users}} = permitio_tenants:list_tenant_users(my_permit, ~"acme-corp"),
+[io:format("~ts~n", [Key]) || #{key := Key} <- Users].
+```
+
+```text
+sam@permit.io
+```
+
+## Wait until the policy decision point has the tenant \{#wait-for-the-pdp}
+
+A policy decision point (PDP) gets each change from Permit after the call returns, so a permission check right after `permitio_tenants:create/2` can miss the tenant. A PDP container can hold its reply until it has the tenant. Start the client with `facts_via_pdp`, and make the call with a view that `permitio:wait_for_sync/2` returns:
+
+```erlang
+{ok, _} = permitio:start_link(#{
+    name => my_permit,
+    pdp_url => ~"http://localhost:7766",
+    facts_via_pdp => true
+}),
+View = permitio:wait_for_sync(my_permit, {5000, fail}),
+Tenant = #{key => ~"example-corp", name => ~"Example Corp"},
+{ok, #{key := Key}} = permitio_tenants:create(View, Tenant),
+io:format("the PDP has ~ts~n", [Key]).
+```
+
+```text
+the PDP has example-corp
+```
+
+The PDP waits up to 5,000 milliseconds. With `fail`, the call returns an error when that time is over, although Permit has made the change. With `ignore`, the call succeeds. The Cloud PDP doesn't serve these calls. See [Send facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
+
+## `permitio_tenants:create/2` return value \{#return-value}
+
+On success, `permitio_tenants:create/2` returns `{ok, Tenant}`. `Tenant` is a `tenant_read()` map, as Permit stored the tenant. [Get a tenant](/sdk/erlang/tenant/get#tenant-read-fields) lists its fields. `attributes` is a hidden value: call `Attributes()` to read it.
+
+## `permitio_tenants:create/2` errors \{#errors}
+
+If the call fails, it returns `{error, Error}`. `Error` is a map with the `kind` of the error and a `message` for your log:
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `conflict` | 409 | A tenant with the same key exists. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | `Tenant` has no required field, has a field with an unknown name, or has a value of another type, such as a string in place of a binary. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats the request only after status 429. After another failure, the first request may have done its work, so read the tenant before you send it again. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Common mistakes with `permitio_tenants:create/2` \{#common-mistakes}
+
+- **A name as the key.** `~"Acme Corp"` has a space, so the Permit API refuses it with the kind `validation`. Use a key such as `~"acme-corp"`, or the ID of the customer in your database.
+- **No name.** `name` is required. Without it, the SDK returns `create_tenant: tenant needs the field name`.
+- **A check without a tenant.** The SDK checks a resource without a tenant in the default tenant of the client. Pass the key of the new tenant as `tenant` of the resource. See [Default tenant](/sdk/erlang/configuration#default-tenant).
+
+## Related tenant functions \{#related}
+
+- [Update a tenant with the Erlang SDK](/sdk/erlang/tenant/update)
+- [Add a user to a tenant with the Erlang SDK](/sdk/erlang/tenant/add-user)
+- [Assign a role to a user with the Erlang SDK](/sdk/erlang/user/assign-role)
+- [Create many tenants in one request](/sdk/erlang/bulk-operations)
