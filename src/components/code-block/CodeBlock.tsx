@@ -10,10 +10,9 @@ const samples = import.meta.webpackContext("!raw-loader!../../sdks", {
   mode: "lazy",
 });
 
-// Folder ("/bulk-check") -> the file names in it ("example.go"), in path order, which
-// sets the order of the tabs. A lazy context lists its keys in no particular order, so
-// they are sorted. The context also lists each file without its extension; those keys
-// have no dot and are left out.
+// Folder ("/bulk-check") -> the file names in it ("example.go"), in path order. A lazy
+// context lists its keys in no particular order, so they are sorted. The context also
+// lists each file without its extension; those keys have no dot and are left out.
 const filesTree = [...samples.keys()]
   // toSorted is ES2023, which the browserslist does not guarantee and the build does not
   // polyfill; sort() sorts the copy made above.
@@ -30,12 +29,10 @@ const filesTree = [...samples.keys()]
   }, {});
 
 // File-extension -> Prism language id. Most extensions already match a
-// Prism/Docusaurus language id (or a recognized alias) directly; the two
-// package-manager "languages" below aren't real grammars, so they're mapped
-// onto `bash` for highlighting instead of rendering unstyled.
+// Prism/Docusaurus language id (or a recognized alias) directly. Prism has no
+// alias for `erl`.
 const PRISM_LANGUAGE_OVERRIDES: Readonly<Record<string, string>> = {
-  npm: "bash",
-  yarn: "bash",
+  erl: "erlang",
 };
 
 // File extension -> tab label.
@@ -47,15 +44,28 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   cpp: "C++",
   go: "Go",
   cs: ".NET",
-  rb: "Ruby on Rails",
+  rb: "Ruby",
   php: "PHP",
   kt: "Kotlin",
   erl: "Erlang",
   rs: "Rust",
-  yarn: "yarn",
-  npm: "npm",
   bash: "cURL",
 };
+
+// The order of the tabs: cURL, then the SDKs as the feature table of /sdk/sdks-overview
+// lists them. Every other extension comes after these, in path order.
+const TAB_ORDER: readonly string[] = [
+  "bash",
+  "js",
+  "go",
+  "cs",
+  "java",
+  "py",
+  "rb",
+  "php",
+  "erl",
+  "cpp",
+];
 
 interface SampleFile {
   readonly name: string;
@@ -64,13 +74,17 @@ interface SampleFile {
 
 const extensionOf = (fileName: string): string => fileName.split(".").pop() ?? "";
 
+const tabPosition = (fileName: string): number => {
+  const position = TAB_ORDER.indexOf(extensionOf(fileName));
+  return position === -1 ? TAB_ORDER.length : position;
+};
+
 function CodeTabItem({ file }: { readonly file: SampleFile }): ReactNode {
   const language = extensionOf(file.name);
   const prismLanguage = PRISM_LANGUAGE_OVERRIDES[language] || language;
-  const showLineNumbers = !["npm", "yarn"].includes(language);
 
   return (
-    <ThemeCodeBlock language={prismLanguage} showLineNumbers={showLineNumbers}>
+    <ThemeCodeBlock language={prismLanguage} showLineNumbers>
       {file.content}
     </ThemeCodeBlock>
   );
@@ -98,7 +112,8 @@ function CodeBlock({ folderPath }: Props): ReactNode {
           return { name, content: sample.default };
         }),
       );
-      setFilteredFiles(files);
+      // oxlint-disable-next-line unicorn/no-array-sort -- toSorted is not polyfilled
+      setFilteredFiles(files.sort((a, b) => tabPosition(a.name) - tabPosition(b.name)));
     };
     void fetchFiles();
   }, [folderPath]);
