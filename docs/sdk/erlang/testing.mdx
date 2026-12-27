@@ -15,7 +15,7 @@ Your tests can check that your application refuses the right requests, without a
 | Does my code refuse the request when there is no decision? | The fake PDP, stopped or with an error status |
 | Does my policy give the right users access? | A [container PDP with a test environment](#real-pdp) |
 
-Write three tests for each place that checks a permission: a user who is allowed, a user who is denied, and a PDP that can't be reached. The third one finds code that takes an error for a permission.
+Write four tests for each place that checks a permission: a user who is allowed, a user who is denied, an object of another tenant, and a PDP that can't be reached. The third one finds code that checks in the wrong tenant, and the fourth one finds code that takes an error for a permission.
 
 ## Start the client for tests \{#client-options}
 
@@ -23,14 +23,14 @@ The client sends no request when it starts, so any text without spaces works as 
 
 | Option | Value in tests | Reason |
 |---|---|---|
-| `api_key` | Any text without spaces, such as `~"test"` | The fake PDP doesn't check it. Never put a real API key into a test. |
+| `api_key` | Any text without spaces, such as `~"test"` | The fake PDP doesn't check it. The option wins over `PERMIT_API_KEY`, so the tests don't use a real API key that your shell exports. Never put a real API key into a test. |
 | `pdp_url` | The URL of the fake PDP | Without it, the client reads `PERMIT_PDP_URL`, or uses `http://localhost:7766`. |
 | `max_retries` | `0` | A test of a failure doesn't wait for three more attempts. |
 | `pdp_timeout` | `1_000` | A test that hangs ends after a second. |
 
 ## Test with EUnit \{#eunit}
 
-These files belong to an application that rebar3 builds. The code to test is a function that allows only for `{ok, true}`:
+These files belong to an application that rebar3 builds. The code to test is a function that takes a document from your database, checks in the tenant of that document, and allows only for `{ok, true}`:
 
 ```erlang title="src/documents.erl"
 -module(documents).
@@ -38,9 +38,9 @@ These files belong to an application that rebar3 builds. The code to test is a f
 
 -export([may_read/2]).
 
-may_read(User, Id) ->
-    Document = #{type => ~"document", key => Id, tenant => ~"acme-corp"},
-    case permitio:check(my_permit, User, ~"read", Document) of
+may_read(User, #{id := Id, tenant := Tenant}) ->
+    Resource = #{type => ~"document", key => Id, tenant => Tenant},
+    case permitio:check(my_permit, User, ~"read", Resource) of
         {ok, Decision} ->
             Decision;
         {error, #{message := Message}} ->
@@ -51,7 +51,7 @@ may_read(User, Id) ->
 
 ### Write a fake PDP \{#fake-pdp}
 
-The fake PDP runs on the web server of Erlang/OTP, so it needs no other package. It answers `permitio:check/4` and `permitio:bulk_check/2`, and allows only what the test names:
+The fake PDP runs on the web server of Erlang/OTP, so it needs no other package. It answers `permitio:check/4` and `permitio:bulk_check/2`, and allows only what the test names. The tenant is part of each entry, so a check in the wrong tenant is denied:
 
 ```erlang title="test/fake_pdp.erl"
 -module(fake_pdp).
@@ -59,7 +59,7 @@ The fake PDP runs on the web server of Erlang/OTP, so it needs no other package.
 
 -export([start/1, stop/1, url/1, do/1]).
 
-%% Allowed is a list of {User, Action, Type, Key}. Everything else is denied.
+%% Allowed is a list of {User, Action, Type, Key, Tenant}. Everything else is denied.
 start(Allowed) ->
     {ok, _} = application:ensure_all_started(inets),
     {ok, Server} = inets:start(httpd, [
@@ -94,9 +94,9 @@ do(#mod{request_uri = Path, entity_body = Body, config_db = Config}) ->
     {break, [{response, {response, Head, [Json]}}]}.
 
 decide(#{~"user" := #{~"key" := User}, ~"action" := Action, ~"resource" := Resource}, Allowed) ->
-    #{~"type" := Type} = Resource,
+    #{~"type" := Type, ~"tenant" := Tenant} = Resource,
     Key = maps:get(~"key", Resource, none),
-    #{allow => lists:member({User, Action, Type, Key}, Allowed)}.
+    #{allow => lists:member({User, Action, Type, Key, Tenant}, Allowed)}.
 ```
 
 `{port, 0}` takes a free port, so tests that run at the same time don't meet.
@@ -113,6 +113,10 @@ documents_test_() ->
     {foreach, fun start/0, fun stop/1, [
         fun(_) -> {"an allowed user", ?_assert(may_read(~"john@permit.io"))} end,
         fun(_) -> {"a denied user", ?_assertNot(may_read(~"jane@permit.io"))} end,
+        fun(_) ->
+            Moved = #{id => ~"2026-report", tenant => ~"example-corp"},
+            {"another tenant", ?_assertNot(documents:may_read(~"john@permit.io", Moved))}
+        end,
         fun({Pdp, _}) ->
             {"no PDP", fun() ->
                 fake_pdp:stop(Pdp),
@@ -122,11 +126,13 @@ documents_test_() ->
     ]}.
 
 may_read(User) ->
-    documents:may_read(User, ~"2026-report").
+    documents:may_read(User, #{id => ~"2026-report", tenant => ~"acme-corp"}).
 
 start() ->
     {ok, _} = application:ensure_all_started(permitio),
-    Pdp = fake_pdp:start([{~"john@permit.io", ~"read", ~"document", ~"2026-report"}]),
+    Pdp = fake_pdp:start([
+        {~"john@permit.io", ~"read", ~"document", ~"2026-report", ~"acme-corp"}
+    ]),
     {ok, Permit} = permitio:start_link(#{
         name => my_permit,
         api_key => ~"test",
@@ -150,7 +156,7 @@ rebar3 eunit --module=documents_tests
 The output ends with this line:
 
 ```text title="Output"
-3 tests, 0 failures
+4 tests, 0 failures
 ```
 
 In Common Test, call the same functions in `init_per_testcase/2` and `end_per_testcase/2`.
@@ -194,7 +200,7 @@ defmodule MyApp.FakePdp do
   @behaviour Plug
   import Plug.Conn
 
-  # A list of {user, action, type, key}. Everything else is denied.
+  # A list of {user, action, type, key, tenant}. Everything else is denied.
   @impl true
   def init(allowed), do: allowed
 
@@ -215,7 +221,8 @@ defmodule MyApp.FakePdp do
   end
 
   defp decide(%{"user" => user, "action" => action, "resource" => resource}, allowed) do
-    %{allow: {user["key"], action, resource["type"], resource["key"]} in allowed}
+    %{"type" => type, "tenant" => tenant} = resource
+    %{allow: {user["key"], action, type, resource["key"], tenant} in allowed}
   end
 end
 ```
@@ -227,7 +234,11 @@ defmodule MyAppWeb.DocumentControllerTest do
   use MyAppWeb.ConnCase
   import ExUnit.CaptureLog
 
-  @allowed [{"john@permit.io", "read", "document", "2026-report"}]
+  # The second entry has the wrong tenant: the document `budget` is in `example-corp`.
+  @allowed [
+    {"john@permit.io", "read", "document", "2026-report", "acme-corp"},
+    {"john@permit.io", "read", "document", "budget", "acme-corp"}
+  ]
 
   defp start_pdp(_context) do
     pdp = {Bandit, plug: {MyApp.FakePdp, @allowed}, ip: :loopback, port: 17_766}
@@ -250,6 +261,16 @@ defmodule MyAppWeb.DocumentControllerTest do
     test "a denied user gets 403", %{conn: conn} do
       conn = get_as(conn, "jane-token", ~p"/api/documents/2026-report")
       assert json_response(conn, 403) == %{"error" => "forbidden"}
+    end
+
+    test "a document of another tenant gets 403", %{conn: conn} do
+      conn = get_as(conn, "john-token", ~p"/api/documents/budget")
+      assert json_response(conn, 403) == %{"error" => "forbidden"}
+    end
+
+    test "an unknown document gets 404", %{conn: conn} do
+      conn = get_as(conn, "john-token", ~p"/api/documents/unknown")
+      assert json_response(conn, 404) == %{"error" => "not_found"}
     end
 
     test "a list has only the allowed documents", %{conn: conn} do
@@ -297,7 +318,7 @@ A fake PDP says nothing about your policy, because the test decides who is allow
 
 1. Create an environment for tests, for example as a [copy of your development environment](/sdk/erlang/environment-administration#copy-an-environment).
 2. [Run a container PDP](/overview/run-pdp) with the API key of that environment.
-3. Sync the users of the test, and assign their roles. With the option `facts_via_pdp` and `wait_for_sync`, each write waits until the PDP has it. See [Send facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
+3. Sync the users of the test, and assign their roles. With the options `facts_via_pdp => true` and `wait_for_sync => {5_000, fail}`, the [functions that can wait](/sdk/erlang/reference-of-calls#wait-for-the-pdp) return when the PDP has the change, or with an error after 5 seconds. Without `fail`, such a call can also succeed when the PDP doesn't have the change in time. The other writes don't wait. See [Facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
 4. Call `permitio:check/4` for each user, and compare the decision.
 
 Keep these tests apart from the quick ones, because they need the network and an API key.

@@ -107,7 +107,7 @@ john@permit.io: [<<"acme-corp">>,<<"default">>]
 jane@permit.io: []
 ```
 
-Each tenant is a map with its `key` and its `attributes`. The SDK hides the attributes in a function, so call `Attributes()` to read them. The list is empty for a user who has no role in any tenant. It leaves out a tenant in which the user is a member without a role, and doesn't count roles on resource instances.
+Each tenant is a map with its `key` and its `attributes`. The SDK hides the attributes in a function, so call `Attributes()` to read them. The list is empty for a user who has no role in any tenant. It leaves out a tenant in which the user is a member without a role, and doesn't count roles on resource instances. A container PDP that hasn't loaded its policy also returns an empty list, while `permitio:check/4` returns an error of the kind `server` then.
 
 ## List the users authorized on a resource \{#authorized-users}
 
@@ -147,7 +147,7 @@ maria@permit.io as viewer on __tenant:acme-corp
 
 John has the resource role `editor` on the report, and Maria has the role `viewer` in the tenant. The names in the map `users` are the user keys, and a user without access isn't in the map. For a role in a tenant, a container PDP returns the role `viewer`, and the Cloud PDP returns `__tenant#viewer`.
 
-A container PDP lists a user whom only an ABAC rule allows when you pass a fourth argument, `#{context => #{enable_abac_authorized_users => true}}`. ABAC evaluation takes more PDP resources, so pass the flag only on the calls that need it. See [List the users authorized on a resource](/how-to/enforce-permissions/authorized-users).
+A container PDP lists a user whom only an ABAC rule allows when you pass a fourth argument, `#{context => #{enable_abac_authorized_users => true}}`. ABAC evaluation takes more PDP resources, so pass the flag only on the calls that need it. Your own policy code can't read the context in this call. If it makes an attribute from the context, a rule on that attribute can decide otherwise than in `permitio:check/5`. See [List the users authorized on a resource](/how-to/enforce-permissions/authorized-users).
 
 ## Get a user's permissions \{#user-permissions}
 
@@ -174,12 +174,15 @@ The name of an entry is `__tenant:<tenant_key>` for a tenant, and `<resource_typ
 
 | Option | Returns permissions |
 |---|---|
-| `tenants` | In these tenants, by key. |
+| `tenants` | In these tenants, by key. This narrows the result, and isn't a permission check. |
 | `resources` | On these resource instances, such as `~"document:2026-report"`. |
 | `resource_types` | For these resource types. `~"__tenant"` stands for the permissions of roles in tenants. |
-| `context` | With this data for the policy, and with the ABAC flag. |
+| `context` | From ABAC rules too, with the flag `enable_abac_user_permissions`. |
 
 Each option can be left out. An empty list is an error of the kind `invalid_argument`, because it would ask for everything. For what the filters leave out, see [Get all permissions of a user](/how-to/enforce-permissions/user-permissions#filtering-out-the-results).
+
+- **Compare the tenant of an entry.** Before your code uses an entry for one tenant, compare the `key` in its field `tenant` with the key of that tenant. The field is `null` if the reply doesn't name the tenant.
+- **The context doesn't reach your own policy code.** If that code makes an attribute from the context, a rule on the attribute can decide otherwise than in `permitio:check/5`.
 
 ## List the role assignments of the PDP \{#local-role-assignments}
 
@@ -225,9 +228,9 @@ A role assignment is data and not a decision. To allow an action, call `permitio
 `permitio:check_url(Client, User, Request, Tenant)` asks whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule. Only a container PDP serves the call. Create the rules in the Permit dashboard or with [`permitio_proxy_configs`](/sdk/erlang/environment-administration#proxy-configs). See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
 
 ```erlang
-may_send(User, Method, Url) ->
+may_send(User, Tenant, Method, Url) ->
     Request = #{method => Method, url => Url},
-    case permitio:check_url(my_permit, User, Request, ~"acme-corp") of
+    case permitio:check_url(my_permit, User, Request, Tenant) of
         {ok, Allowed} ->
             Allowed;
         {error, #{message := Message}} ->
@@ -237,8 +240,8 @@ may_send(User, Method, Url) ->
 
 main() ->
     Url = ~"https://app.example.com/documents/2026-report",
-    io:format("john: ~p~n", [may_send(~"john@permit.io", ~"GET", Url)]),
-    io:format("jane: ~p~n", [may_send(~"jane@permit.io", ~"GET", Url)]).
+    io:format("john: ~p~n", [may_send(~"john@permit.io", ~"acme-corp", ~"GET", Url)]),
+    io:format("jane: ~p~n", [may_send(~"jane@permit.io", ~"acme-corp", ~"GET", Url)]).
 ```
 
 ```text
@@ -246,7 +249,18 @@ john: true
 jane: false
 ```
 
-The result is `{ok, false}` when the policy denies the action, or when no rule matches the URL and the method. A container PDP that hasn't loaded its policy also answers `{ok, false}`.
+John gets in through a role in the tenant `acme-corp`. Take the tenant from your own data, and not from the URL.
+
+:::warning `check_url` checks the resource type and not the object
+The PDP checks the resource type of the mapping rule. The parts of the URL, such as `2026-report`, become attributes and not the key of a resource instance. A role on the instance `document:2026-report` therefore doesn't count, and a role in the tenant that you name counts for every document, also for one that belongs to another tenant. To decide about one object, call `permitio:check/4` with its key and its tenant.
+:::
+
+The result is `{ok, false}` in these cases:
+
+- The policy denies the action.
+- No rule matches the URL and the method.
+- The URL has two values for a query parameter that the rule reads.
+- The container PDP hasn't loaded its policy.
 
 Pass the full URL, with the scheme and the host. The SDK sends the method and the URL to the PDP as you give them, and doesn't fetch the URL. The tenant is a required argument, and the call doesn't use the default tenant of the client.
 

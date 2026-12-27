@@ -75,6 +75,8 @@ production editor
 
 The scope applies to calls to the Permit API and not to permission checks, which a PDP answers for the environment of its own API key. The functions of `permitio_projects`, `permitio_environments`, and `permitio_api_keys` don't use the scope. They take the project and the environment as arguments.
 
+If the client has the option [`facts_via_pdp`](/sdk/erlang/configuration#facts-via-pdp), a view of `with_scope/3` returns an error of the kind `invalid_argument` for users, tenants, role assignments, resource instances, and relationship tuples, because the PDP has one environment. Use a client without that option for the facts of another environment.
+
 ## Projects \{#projects}
 
 `permitio_projects` creates, reads, updates, and deletes the projects of your Permit workspace. This code creates a project with one environment:
@@ -194,7 +196,17 @@ copied staging into production
 `copy/4` waits for the end of the copy, so the example gives it 5 minutes with `permitio:with_timeout/2`. After an error of the kind `timeout`, the copy can still end. For a large environment, `start_copy/4` starts the copy as a background task and returns at once. See [Wait for a background task](/sdk/erlang/bulk-operations#background-tasks) for the complete code.
 
 :::warning An overwrite can't be undone
-With the strategy `~"overwrite"`, objects with the same key get the values of the source. In the resources that it copies, the copy also deletes the attributes, actions, and relations that only the target has, with the permissions and relationship tuples that depend on them.
+With the strategy `~"overwrite"`, objects with the same key get the values of the source. The copy also deletes these parts of the target:
+
+- In the resources that it copies, the attributes, actions, and relations that only the target has, with the permissions, rules, relationship tuples, and role derivations that depend on them.
+- In the roles that it copies, each permission on the copied resources that the source doesn't have.
+- Each rule between two copied condition sets that the source doesn't have.
+
+Resources, roles, and condition sets that only the target has stay.
+:::
+
+:::warning A copy with `fail` can give users more access
+The strategy `~"fail"` isn't a dry run. A role that is in both environments is no conflict by itself. It gets the name and the description of the source, and each permission that only the source has, so its users in the target can do more than before. The role is a conflict only if its attributes have other values, or if it would lose a permission.
 :::
 
 The map of `copy/4` and `start_copy/4` has these fields:
@@ -202,8 +214,8 @@ The map of `copy/4` and `start_copy/4` has these fields:
 | Field | Required | Description |
 |---|---|---|
 | `target_environment` | Yes | `#{new_environment => #{key => Key, name => Name}}` creates an environment, and `#{existing => KeyOrId}` names one. |
-| `conflict_strategy` | No | What to do when an object of the copy is in an existing target already. `~"fail"` (default) returns an error of the kind `conflict` and changes nothing. `~"overwrite"` replaces the object in the target. |
-| `scope` | No | The objects to copy. The keys are `resources`, `roles`, `user_sets`, `resource_sets`, and `custom_policies`, and each value is a map with the lists `include` and `exclude`. `*` in a pattern matches any text. Without a scope, everything is copied. |
+| `conflict_strategy` | No | What to do when an object of the copy is in an existing target already. `~"fail"` (default) returns an error of the kind `conflict` and changes nothing if the target has a resource, a relation, or a condition set of the copy, or a role that is a conflict. `~"overwrite"` replaces the object in the target. |
+| `scope` | No | The objects to copy. The keys are `resources`, `roles`, `user_sets`, `resource_sets`, and `custom_policies`, and each value is a map with the lists `include` and `exclude`. `*` in a pattern matches any text. Without a scope, the copy has all of them, but the strategy `~"fail"` doesn't copy custom policy files into an existing environment. |
 | `delete_target_only_condition_sets` | No | `true` deletes the condition sets that only the target has, with their rules. You can't restore them. Default: `false`. |
 
 For the copy rules, see [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments).
@@ -355,16 +367,16 @@ The options select the logs, next to [`page` and `per_page`](/sdk/erlang/lists-a
 
 | Option | Type | Keeps the logs of |
 |---|---|---|
-| `users` | `binary()` or a list | These users, by the whole key, email, or name. The Permit API searches for the text, so `~"ann@permit.io"` also finds `joann@permit.io`. Compare `user_key` if you need exactly one user. |
+| `users` | `binary()` or a list | These users, by the whole key, email, or name. The Permit API searches for the text, so `~"ann@permit.io"` also finds `joann@permit.io`. Compare `user_key` if you need exactly one user. A text with fewer than 3 characters can give an empty list although there are logs. |
 | `resources` | `binary()` or a list | These resource types, by key, such as `~"document"`. There is no filter for one resource instance. |
 | `tenant` | `binary()` | This tenant, by key. |
-| `action` | `binary()` | This action. Use it only for a key without capital letters and hyphens. For others, such as `read-all`, list the logs without this option and compare the field `action`. |
+| `action` | `binary()` | This action. Use it only for a key without capital letters and hyphens. For others, such as `read-all`, list the logs without this option and compare the field `action`. Compare it also if you need exactly one action, because `~"read"` can find `Read` and `read-all` too. |
 | `decision` | `boolean()` | Allowed (`true`) or denied (`false`) requests. |
 | `timestamp_from`, `timestamp_to` | `binary()` or `integer()` | This time range, as a text such as `~"2026-01-02T03:04:05Z"` or in seconds since 1970. One of the two is enough. |
 | `query` | `binary()` | This kind of query: `~"check"` (default), `~"get_user_permissions"`, `~"get_authorized_users"`, or `~"none"` for every kind. |
 | `pdp_id` | `binary()` | The PDP configuration with this ID. |
 
-The Permit API serves only the first 10,000 logs of a list. A page that would end after them is an error of the kind `api` with the status 400. To read more, split the time range.
+The Permit API serves only the first 10,000 logs of a list. A page that would end after them is an error of the kind `api` with the status 400. If more than 9,900 logs match, an `all` iterator ends with this error, and `permitio_pages:to_list/1` returns only the error, without the logs that it read. Set `timestamp_from` and `timestamp_to` to a shorter time range, or read with [`permitio_pages:next/1`](/sdk/erlang/lists-and-pagination#next) to keep the logs that came before the error.
 
 `permitio_audit_logs:get/2` returns one log by its ID, with the objects that the decision names and with the decision log of the policy engine in `raw_data`. A log can appear in a list shortly before `get/2` finds it, and `get/2` then returns an error of the kind `not_found`. The SDK hides the email and the name of the user, and the input and the result of the decision. For what the fields mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
 
@@ -484,6 +496,8 @@ ok = permitio_condition_set_rules:delete(my_permit, #{
 }).
 ```
 
+The PDP gets the change after the call returns, so for a short time a check can still allow the action. This call can't wait for the PDP.
+
 :::warning Delete the rules to take access away
 Don't empty the conditions of a set to take access away. When Permit can't generate the policy of a condition set, PDPs keep the last policy that they received for the set, and the users keep their access. The field `render_issue` of `permitio_condition_sets:get/2` says when a set has that problem, and is `null` otherwise.
 :::
@@ -549,7 +563,7 @@ reports has 1 mapping rule
 | `validation` | 422 | The Permit API refuses a field. `fields` in the error names it. |
 | `invalid_argument` | No request | The call needs an environment, and neither the API key nor the scope has one. Or a field is unknown, missing, or of the wrong type. |
 
-For every kind of error and the retry rules, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+After a server error or a lost connection, the client repeats the calls that read or delete, and also `permitio_resources:replace/3` and `permitio_pdps:refresh/2`. It doesn't repeat most calls that create or update, so read the object before you send such a call again. For every kind of error and the retry rules, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
 
 ## Related pages
 

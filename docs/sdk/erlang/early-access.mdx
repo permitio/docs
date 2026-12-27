@@ -98,6 +98,8 @@ the request is approved
 
 The module also has `update_reviewer/4`, which changes the review of a request. The Permit API answers it with the status 403, so use `permitio_elements:update_access_request_reviewer/5`, which acts as a user who is logged in.
 
+That function is also the way to give another role than the requested one. Change the role of the pending request with it first, and then approve the request. A `role` in the review of `approve/4` is an error of the kind `invalid_argument`. After such a change, `permitio_access_requests:list/3` leaves the request out, `permitio_elements:list_access_requests/4` still returns it, and the approval doesn't call the webhook of the configuration.
+
 :::warning
 `permitio_access_requests` uses your API key and trusts the `user` that you pass. Take the user from the authenticated session of your application, never from the body or the query of a request. Otherwise a user can act as a reviewer.
 :::
@@ -227,11 +229,11 @@ the operation is approved
 
 If the resource instance doesn't exist, `create_operation_approval/4` creates it. A reviewer needs the role `_Reviewer_` on the resource instance, and a user can't approve their own request. Otherwise the call returns an error of the kind `forbidden`.
 
-Before your application performs the operation, check the permission as for any other action. The approval is a role, so a user without it is denied:
+Before your application performs the operation, check the permission as for any other action. The approval is a role, so a user without it is denied. The second argument is the transfer from your database, with its tenant:
 
 ```erlang
-may_transfer(User, Transfer) ->
-    Resource = #{type => ~"transfer", key => Transfer, tenant => ~"acme-corp"},
+may_transfer(User, #{id := Id, tenant := Tenant}) ->
+    Resource = #{type => ~"transfer", key => Id, tenant => Tenant},
     case permitio:check(my_permit, User, ~"operate", Resource) of
         {ok, true} -> true;
         {ok, false} -> false;
@@ -241,14 +243,32 @@ may_transfer(User, Transfer) ->
     end.
 
 main() ->
-    io:format("jane: ~p~n", [may_transfer(~"jane@permit.io", ~"transfer-1")]),
-    io:format("john: ~p~n", [may_transfer(~"john@permit.io", ~"transfer-1")]).
+    Transfer = #{id => ~"transfer-1", tenant => ~"acme-corp"},
+    io:format("jane: ~p~n", [may_transfer(~"jane@permit.io", Transfer)]),
+    io:format("john: ~p~n", [may_transfer(~"john@permit.io", Transfer)]).
 ```
 
 ```text
 jane: true
 john: false
 ```
+
+:::warning The approval stays until you remove it
+Jane keeps the role `_Approved_` after the transfer, and can do it again without another approval. Your application has to take the role away.
+:::
+
+This code removes the role. Run it before the operation, and perform the operation only if it returns `ok`, so that a failed removal doesn't leave the approval open:
+
+```erlang
+ok = permitio_role_assignments:unassign(my_permit, #{
+    user => ~"jane@permit.io",
+    role => ~"_Approved_",
+    tenant => ~"acme-corp",
+    resource_instance => ~"transfer:transfer-1"
+}).
+```
+
+The PDP gets the removal a moment after the call returns, so until then a check can still allow the transfer. A second removal returns an error of the kind `not_found`, so with this order the transfer doesn't run twice. The call can also [wait for the PDP](/sdk/erlang/configuration#facts-via-pdp).
 
 ### List every pending approval \{#list-operation-approvals}
 
@@ -363,7 +383,7 @@ A rule names either a role or a user set. For attribute-based access control (AB
 | Function | What it does |
 |---|---|
 | `list_scopes/1`, `all_scopes/1`, `get_scope/2` | Reads the scopes. With a project or environment API key, the lists are empty and give no error, also when the organization has a scope. |
-| `associate_project/4`, `disassociate_project/3` | Adds a project to a scope, or removes it. Pass a map with `project_id`, the key or the ID of the project. |
+| `associate_project/4`, `disassociate_project/3` | Adds a project to a scope, or removes it. Pass a map with `project_id`, the key or the ID of the project. `associate_project/4` returns a task, so check its `status` as for a rule. |
 | `list_rules/2`, `all_rules/2` | Reads the rules of a scope. |
 | `delete_rule/3`, `delete_scope/2` | Deletes a rule or the scope, and unlocks the permissions. A permission that a rule gave stays in the projects. To take it away, use `permitio_roles:remove_permissions/3` or `permitio_condition_set_rules:delete/2` in each environment. |
 
