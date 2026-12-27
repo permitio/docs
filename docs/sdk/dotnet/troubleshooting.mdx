@@ -1,0 +1,277 @@
+---
+sidebar_position: 16
+title: Troubleshoot the .NET SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of an exception or a wrong decision in the .NET SDK: no reply from the PDP, status 401 to 500, a check that returns false, and old data."
+---
+
+Find the message or the symptom that you see, with its cause and its fix. This reference is for .NET developers whose call to Permit.io throws an exception, or whose permission check gives another result than expected. It describes version 2 of the SDK.
+
+## Find the failing part \{#find-the-cause}
+
+An application talks to two servers: the Permit API, which stores your data, and the policy decision point (PDP), which answers the checks. This program asks both, and logs each request. It needs the packages `Permit` and `Microsoft.Extensions.Logging.Console`:
+
+```csharp title="Program.cs"
+using Microsoft.Extensions.Logging;
+using PermitSDK;
+
+using var logs = LoggerFactory.Create(builder =>
+    builder
+        .SetMinimumLevel(LogLevel.Debug)
+        .AddSimpleConsole(options => options.SingleLine = true)
+);
+var log = logs.CreateLogger("Doctor");
+
+var options = new PermitClientOptions { MaxRetries = 0, Timeout = TimeSpan.FromSeconds(5) };
+using var permit = new Permit(options, logs);
+try
+{
+    var scope = await permit.GetScopeAsync();
+    log.LogInformation("API: the key is for the environment {Name}", scope.Environment ?? "(none)");
+}
+catch (PermitException error)
+{
+    log.LogError("API: {Type}: {Message}", error.GetType().Name, error.Message);
+}
+
+try
+{
+    var allowed = await permit.CheckAsync("john@permit.io", "read", "document");
+    log.LogInformation("PDP: the decision is {Allowed}", allowed);
+}
+catch (PermitException error)
+{
+    log.LogError("PDP: {Type}: {Message}", error.GetType().Name, error.Message);
+}
+```
+
+Run it where your application runs, with the same environment variables. When both servers answer, it prints lines like these. The environment is an ID, and the number in brackets names the kind of the log line:
+
+```text
+dbug: PermitSDK[962548513] Created a client for the API at https://api.permit.io and the PDP at http://localhost:7766.
+dbug: PermitSDK[138768157] GetScopeAsync to the Api: status 200, attempt 1, 48 ms
+info: Doctor[0] API: the key is for the environment 4d5215ed38bb48ed879fdb504f1b83bf
+dbug: PermitSDK[138768157] CheckAsync to the Pdp: status 200, attempt 1, 4 ms
+info: Doctor[0] PDP: the decision is True
+```
+
+- **The first line** shows the addresses that the client uses. If they are wrong, look at `PERMIT_PDP_URL` and `PERMIT_API_URL`.
+- **An error in the line `API`** means that the API key or the way to the Permit API is wrong.
+- **An error in the line `PDP`** has its explanation in [No reply](#no-reply) or [Error statuses](#statuses).
+- **The decision is `False`,** and you expected `True`. See [A check returns false](#denied).
+
+## The client can't be created \{#client}
+
+The constructor and `Permit.FromEnvironment` check the settings, and throw an `ArgumentException` for a setting that can't work. The end of the message names the option or the environment variable:
+
+| Message | Cause and fix |
+|---|---|
+| `There is no API key. Set ApiKey in the options, or the environment variable PERMIT_API_KEY.` | The variable isn't set in this process, or it is empty. A variable in your shell doesn't reach a container or a service that starts on its own. |
+| `The value holds a space, a line break or another character that is not valid.` | A key that was read from a file often ends with a line break. Call `Trim()` on it. |
+| `The address must start with http:// or https://.` | Write `http://localhost:7766`, and not `localhost:7766`. |
+| `An environment needs its project. Set Project in the options too.` | Set `Project` and `Environment` together. |
+| `Only the PDP can wait for a change. Set FactsViaPdp in the options too.` | `WaitForSync` needs [facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp). |
+| `The time limit must be between a millisecond and a day.` | Correct the timeout that the message names. The type is `ArgumentOutOfRangeException`. |
+
+For all rules, see [Checks of the configuration](/sdk/dotnet/configuration#option-checks).
+
+## No reply \{#no-reply}
+
+A `PermitConnectionException` means that no complete reply came. The message names the server, and has the reason of .NET in parentheses:
+
+```text
+CheckAsync: no reply from the PDP at http://localhost:7766 (HttpRequestException: Connection refused (localhost:7766)). Check that the PDP is running, and that the PDP address is right. Inside a container, localhost is that container and not its host.
+```
+
+| Text in the message | Cause | Fix |
+|---|---|---|
+| `Connection refused` | Nothing listens at this address and port. | Start the PDP, and compare the port with the one that `docker ps` shows. See [Run the PDP](/overview/run-pdp). |
+| `Connection refused`, and your application runs in a container | `localhost` is the container of the application. | Use the name of the PDP container in the Docker network and its internal port, such as `http://permit-pdp:7000`. |
+| `not known` after the name of the host | The host name doesn't exist, or DNS can't find it from this machine. | Check the host name in the URL. |
+| `The remote certificate is invalid` | The server has a certificate that this machine doesn't trust. | [Trust your private certificate authority](/sdk/dotnet/configuration#certificates). |
+| `Cannot determine the frame size or a corrupted frame was received` | The URL has `https://`, and the server speaks HTTP. | Write `http://` in the URL. |
+| `The proxy asked for a user name and a password (status 407).` | The proxy needs credentials. | See [Proxy, certificates, and connections](/sdk/dotnet/configuration#connections). |
+| `no complete reply from the PDP at ... within 30000 ms` | The server accepted the connection and didn't answer in time. The type is `PermitTimeoutException`. | Read the logs of the PDP. To fail earlier, set [`PdpTimeout`](/sdk/dotnet/configuration#timeouts). |
+
+The text for a refused connection or an unknown host comes from the operating system, so it can differ on Windows.
+
+:::warning No reply is not a denial, and never a permission
+`CheckAsync` throws when the PDP can't be reached. Code that catches the exception and goes on opens access. See [A failed check is not a denial](/sdk/dotnet/errors-and-retries#check-errors).
+:::
+
+## Error statuses \{#statuses}
+
+The message of a `PermitApiException` starts with the name of the method and the status. After them come the error code and the text of the server, if it sends them:
+
+```text
+Users.GetAsync: status 404 NOT_FOUND: The requested data could not be found (request 0b1c)
+```
+
+| Message | Cause | Fix |
+|---|---|---|
+| `status 401` or `403`, with `Check that the PDP runs with the same API key as this client.` | The container runs with the API key of another environment, or with an old one. | Start the container with the API key that the client has. |
+| `status 401` or `403` without that text | The Permit API or the Cloud PDP doesn't accept the API key, or the key isn't allowed to do this. | Copy the key again. See [API key levels and scope](/sdk/dotnet/configuration#scope). |
+| `status 404. Only the PDP container serves this call. The cloud PDP does not.` | The client uses the Cloud PDP. | Set `PdpUrl` to a container PDP. See [Query a container PDP](/sdk/dotnet/container-pdp-queries#pdp-support). |
+| `status 404: Not Found. If the object exists, check the API address: the API answers an unknown path like this too.` | `ApiUrl` has a wrong path. | Remove `ApiUrl` and `PERMIT_API_URL` to use the default. |
+| `status 404` with a code | No object has this key in the environment of the client. | Compare the key and the environment with the Permit dashboard. |
+| `status 409` | An object with the same key exists, or the request conflicts with another object, such as a resource instance that is in another tenant. | Read or update the object that exists. For users, call [`Users.SyncAsync`](/sdk/dotnet/user/SyncUser), which creates or updates. |
+| `status 413. The request is too long. Split it into several calls.` | A bulk check or a bulk call has too much data. | [Split the list](/sdk/dotnet/permission-checks#filter-objects). |
+| `status 422` | A property has a value that the API doesn't accept. | Read `Errors` of the [`PermitValidationException`](/sdk/dotnet/errors-and-retries#validation-errors), which names each field. |
+| `status 424. Permit made the change, and it did not reach the PDP within the wait.` | The PDP container is slow or lost its connection to Permit. The change is saved. | Wait longer, or read the logs of the container. See [Facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp). |
+| `status 429` | Too many requests, and the retries didn't help. | Wait as long as `RetryAfter` says. Use [bulk methods](/sdk/dotnet/bulk-operations) in place of a loop. |
+| `status 500` from `CheckAsync` | A container that has started hasn't loaded its policy yet, or the PDP failed. | Wait for the [health check](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints). If the error stays, read the logs of the container. |
+| `status 301`, `302`, or `308` | The server redirects, often from `http` to `https`. The client doesn't follow a redirect. | Set the URL to the final address. |
+
+## A check returns false \{#denied}
+
+`false` is a decision: the PDP got the check, and the policy doesn't allow it. This program shows which roles Permit stores for the user, and which permissions the PDP knows:
+
+```csharp
+using PermitSDK;
+
+var user = "john@permit.io";
+await foreach (var found in permit.Users.ListAllAssignedRolesAsync(user))
+{
+    Console.WriteLine($"Permit: {found.Role} on {found.ResourceInstance ?? found.Tenant}");
+}
+
+var permissions = await permit.GetUserPermissionsAsync(new UserPermissionsQuery(user));
+foreach (var (key, entry) in permissions)
+{
+    Console.WriteLine($"PDP: {key} allows {string.Join(", ", entry.Permissions)}");
+}
+```
+
+```text
+Permit: editor on acme
+Permit: viewer on default
+PDP: __tenant:default allows document:read
+PDP: __tenant:acme allows document:read, document:update
+```
+
+| What you see | Cause | Fix |
+|---|---|---|
+| No line with `Permit:` | The user has no role, or the role belongs to another user key, such as an email in place of an ID. | [Assign the role](/sdk/dotnet/role/AssignRole) to the key that your check sends. |
+| A role in another tenant than the check | A check without a tenant asks about the tenant `default`. | [Name the tenant](/sdk/dotnet/permission-checks#tenant). |
+| `Permit:` has the role, and `PDP:` has nothing | The PDP doesn't have the change yet, or the client has a `Project` and an `Environment` that name another environment than the one of the PDP. | Wait a few seconds, and run the program again. Then compare the two environments. See [A change has no effect](#old-data). |
+| `PDP:` doesn't have the action | The role doesn't grant it, or the check has another spelling, such as `Read` in place of `read`. | Correct the role in the Policy Editor, or the action in the check. |
+| `PDP:` has the permission, and the check still returns `false` | The check names another resource type, instance, or tenant. | Compare the check with the entry in the audit log. |
+| The permission comes from an attribute rule | The Cloud PDP doesn't evaluate attribute-based access control (ABAC) rules, and doesn't say so. | Use a container PDP. See [Container PDP and Cloud PDP](/sdk/dotnet/configuration#pdp). |
+
+The **Audit Log** screen of the Permit dashboard shows each check with its user, action, resource, tenant, and decision. With [Debug Mode](/how-to/use-audit-logs/debug-mode) on, the entry of a denied check also has a code. Each code has a page with its fix:
+
+| Code | Meaning |
+|---|---|
+| [`user_not_synced`](/how-to/use-audit-logs/errors/user_not_synced) | Permit has no user with this key. |
+| [`no_such_tenant`](/how-to/use-audit-logs/errors/no_such_tenant) | The environment has no tenant with this key. |
+| [`no_such_resource`](/how-to/use-audit-logs/errors/no_such_resource), [`no_such_action`](/how-to/use-audit-logs/errors/no_such_action) | The policy doesn't have this resource type, or the resource doesn't have this action. |
+| [`no_user_roles`](/how-to/use-audit-logs/errors/no_user_roles) | The user has no role. |
+| [`no_role_in_tenant`](/how-to/use-audit-logs/errors/no_role_in_tenant) | The user has a role in another tenant only. |
+| [`no_permission`](/how-to/use-audit-logs/errors/no_permission) | No role of the user grants the action. |
+| [`cloud_pdp_not_supporting_abac`](/how-to/use-audit-logs/errors/cloud_pdp_not_supporting_abac) | The policy has ABAC rules, and the check went to the Cloud PDP. |
+
+If your check isn't in the audit log, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+
+## A check allows too much \{#always-allowed}
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| A user can act on an object of another tenant. | Your code sends a tenant in which the user has a role. The PDP doesn't compare it with the tenant of the stored object. | Take the tenant from the record of the object, and not from the request of the user. See [Name the tenant](/sdk/dotnet/permission-checks#tenant). |
+| Your code allows an action after a bulk check without any checks. | `All(allowed => allowed)` is `true` for an empty list. | Handle an empty list before the call. |
+| Your [custom policy code](/integrations/gitops/custom_policy/) forbids an action, and the check allows it. | The Cloud PDP doesn't evaluate custom policy code. | Use a container PDP. |
+
+## A change has no effect \{#old-data}
+
+You assign a role, and the next check still returns `false`. The Permit API saves the change first, and the PDP gets it a moment later. If your program checks right after a write, send the write through a container PDP and wait for it:
+
+```csharp
+using PermitSDK;
+using PermitSDK.Api;
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        FactsViaPdp = true,
+        WaitForSync = TimeSpan.FromSeconds(10),
+        SyncPolicy = SyncPolicy.Fail,
+    }
+);
+
+await permit.Users.AssignRoleAsync(
+    "sam@permit.io",
+    new UserRoleCreate { Role = "editor", Tenant = "acme" }
+);
+var document = new Resource("document") { Tenant = "acme" };
+Console.WriteLine($"allowed: {await permit.CheckAsync("sam@permit.io", "update", document)}");
+```
+
+```text
+allowed: True
+```
+
+If the PDP doesn't have the change after minutes, its connection to Permit is broken, or the client writes to another environment than the one of the PDP. Read the logs of the container, and compare the environment of the two API keys.
+
+## Messages of an ArgumentException \{#arguments}
+
+An `ArgumentException` is a mistake in the call. The client sent no request:
+
+| Message | Fix |
+|---|---|
+| `The value cannot be an empty string or composed entirely of whitespace. (Parameter 'Key')` | The ID in a text such as `$"document:{id}"` is empty. Check where it comes from. |
+| `A resource type has no colon. Set Key to name an object of the type.` | Write `new Resource("document") { Key = "report-7" }`, or pass the text `"document:report-7"` without `new Resource`. |
+| `A resource of the type document has no tenant, and the client has no default one. Set Tenant on the resource, or DefaultTenant in the options.` | The client has `DefaultTenant = null`. Set `Tenant` on the resource. |
+| `Users.GetAsync: user_id holds a slash, which servers read as the end of the key` | A key in the path of a request can't have a slash. Use the ID of the object, or another key. |
+| `UserRoleCreate.role is null, and must have a value.` | Your variable is `null`. Check where it comes from. |
+| `UserUpdate.email has a value, so the request cannot also clear it.` | Set `Email` or `ClearEmail`, and not both. |
+| `Resource.attributes holds a ..., which JSON does not have.` | An attribute is an object of your own class. Send texts, numbers, booleans, lists, and dictionaries. |
+| `options.PerPage ('500') must be less than or equal to '100'.` | Read more pages, or use the [`ListAll` method](/sdk/dotnet/lists-and-pagination#read-every-item). |
+
+## Messages of an InvalidOperationException \{#state}
+
+An `InvalidOperationException` is a call that this client can't make:
+
+| Message | Fix |
+|---|---|
+| `Users.GetAsync needs a project, and neither the API key nor the client names one. Use WithScope to choose it.` | The API key belongs to the organization or to a project. Set `Project` and `Environment`, or call [`permit.WithScope`](/sdk/dotnet/configuration#with-scope). |
+| `Only the PDP can wait for a change. Set FactsViaPdp in the options of the client.` | `WithWaitForSync` needs [facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp). |
+| `The PDP cannot wait for Users.DeleteAsync. Call it on a service without a wait of its own.` | Call the method on `permit.Users`, and not on the result of `WithWaitForSync`. |
+| `CheckAsync has no result in this test double. Override the method.` | A test calls a method that its fake client doesn't have. See [Use a fake client](/sdk/dotnet/testing#fake-client). |
+
+An `ObjectDisposedException` means that the program disposed the client before the call. Create the client once, and keep it. A `using` in a method that handles a request disposes it too early.
+
+## An unexpected reply \{#unexpected-reply}
+
+A `PermitUnexpectedResponseException` means that something answered, and its reply isn't one of Permit:
+
+| End of the message | Cause and fix |
+|---|---|
+| `the body is not valid JSON` | Another program listens at the address, or a proxy sent a web page. Open the address with `curl`. |
+| `Decision.allow is missing` | The address belongs to another JSON service. Check the port of the PDP. |
+| `the reply has 0 decisions for 1 checks. Check the version and the logs of the PDP.` | A container older than 0.9.0 hasn't loaded its policy yet. Wait for the [health check](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints), and update the container. |
+
+## The output shows [REDACTED] \{#redacted}
+
+`ToString()` of a model hides personal data, attributes, and credentials, so that you can log the object. The property returns the value. For a `Secret`, such as the one of an API key, call `Reveal()`. See [Personal data in logs](/sdk/dotnet/users-and-roles#hidden-values).
+
+## The package doesn't install \{#install}
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `error NU1202: Package Permit 2.0.0 is not compatible with net8.0` | Version 2 of the SDK needs .NET 10 or later. | Set `<TargetFramework>net10.0</TargetFramework>` in the project file. |
+| Code for `PermitSDK` that worked before the update of the package doesn't compile | Version 2 has other names and types than version 1. | See [Upgrade the .NET SDK from v1 to v2](/sdk/dotnet/upgrade-from-v1). |
+| `PermitSDK.AspNet` doesn't use the client of version 2 | That package has a client of its own, and is deprecated. | See [Move from PermitSDK.AspNet](/sdk/dotnet/aspnet-core#move-from-permitsdk-aspnet). |
+
+## Get help \{#support}
+
+Send these to [Permit support](https://io.permit.io/slack), or add them to an [issue of the .NET SDK](https://github.com/permitio/permit-dotnet/issues):
+
+- The type and the message of the exception. No message has your API key. It can repeat a value that you sent, such as an email, so read it before you post it in public.
+- `RequestId` of the exception, if it isn't `null`. Permit finds the request by this ID.
+- The output of [the program at the start of this page](#find-the-cause), and the versions of `Permit`, .NET, and the PDP container.
+
+## Related pages
+
+- [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries)
+- [Configure the .NET SDK](/sdk/dotnet/configuration)
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)
