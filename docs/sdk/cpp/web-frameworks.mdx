@@ -12,7 +12,7 @@ This guide adds Permit.io permission checks to an HTTP server in C++. It is for 
 - A compiler with C++17, CMake 3.22 or later, and libcurl 7.87.0 or later with its headers.
 - An environment API key in the environment variable `PERMIT_API_KEY`. See [Get your API key](/overview/get-api-key).
 - A running policy decision point (PDP), which answers the checks. See [Run the PDP](/overview/run-pdp).
-- A policy with the resource `document`, its actions `read` and `delete`, and the tenant `acme-corp`. In the example, the role of `john@permit.io` allows `read` and `delete`, and the role of `jane@permit.io` allows only `read`.
+- A policy with the resource `document`, its actions `read` and `delete`, and the tenants `acme-corp` and `globex`. In the example, John and Jane have a role in `acme-corp`, and no role in `globex`. The role of `john@permit.io` allows `read` and `delete`, and the role of `jane@permit.io` allows only `read`.
 
 ## Set up the project with CMake \{#cmake}
 
@@ -71,6 +71,13 @@ const std::map<std::string, Rule> rules = {
     {"DELETE /documents/:id", {"delete", "document"}},
 };
 
+// Replace this with your database. It says in which tenant each document is.
+const std::map<std::string, std::string> tenant_of = {
+    {"budget", "acme-corp"},
+    {"roadmap", "acme-corp"},
+    {"forecast", "globex"},
+};
+
 // Replace this with the authentication of your application.
 const std::map<std::string, std::string> sessions = {
     {"Bearer johns-session", "john@permit.io"},
@@ -91,9 +98,12 @@ HandlerResponse guard(const permit::Client& client, const httplib::Request& requ
   if (rule == rules.end()) return refuse(response, 403, "no access");
 
   permit::Resource resource(rule->second.resource);
-  const auto id = request.path_params.find("id");
-  if (id != request.path_params.end()) resource.key = id->second;
-  resource.tenant = "acme-corp";
+  if (!request.path_params.empty()) {
+    const auto document = tenant_of.find(request.path_params.at("id"));
+    if (document == tenant_of.end()) return refuse(response, 404, "not found");
+    resource.key = document->first;
+    resource.tenant = document->second;
+  }
   if (!client.check(session->second, rule->second.action, resource)) {
     return refuse(response, 403, "no access");
   }
@@ -150,9 +160,14 @@ int main() {
 | --- | --- |
 | `rules` | A route without a rule is refused with status 403, so a new route that you forget to add is closed and not open. |
 | `sessions` | The user comes from the session, which the server verified. Never take the user from the body or the query of a request. |
-| `resource.tenant` | The PDP counts the roles that the user has in this tenant. Take the tenant from your own data about the document. |
+| `tenant_of` | The PDP counts the roles that the user has in the tenant that the check names, and doesn't compare it with the tenant of the document. So the tenant must come from the stored document. With a fixed tenant, or one from the request, a user of `acme-corp` can open a document of `globex`. |
+| Status 404 | A document that isn't stored has no tenant, so the server can't check it. To hide from users which documents exist, send the same status and text for a denial. |
 | `answer_error` | A check that fails throws a `permit::Error`. The route doesn't run, and the browser gets status 503. The log has the cause, and the browser doesn't. |
 | `pdp_timeout` | A PDP that accepts the request and doesn't answer holds a thread of the server for at most two seconds. |
+
+:::warning Confirm the email before you use it as the user key
+The example sends the email of the signed-in user as the user key. If your application doesn't confirm an email, a visitor can sign up with the email of somebody who has access in Permit, and gets that access. An ID that never changes, such as the ID in your database, is a safer user key.
+:::
 
 ## Build and try the server \{#try}
 
@@ -186,7 +201,29 @@ int main() {
    403
    ```
 
-4. Send a request without a session. The server sends no check for it:
+4. Read a document of another tenant as John, who has no role in `globex`. The policy denies it:
+
+   ```bash title="Another tenant"
+   curl -s -w "%{http_code}\n" -H "Authorization: Bearer johns-session" http://localhost:8080/documents/forecast
+   ```
+
+   ```text title="Output"
+   no access
+   403
+   ```
+
+5. Read a document that isn't stored. The server sends no check for it:
+
+   ```bash title="Unknown document"
+   curl -s -w "%{http_code}\n" -H "Authorization: Bearer johns-session" http://localhost:8080/documents/unknown
+   ```
+
+   ```text title="Output"
+   not found
+   404
+   ```
+
+6. Send a request without a session. The server sends no check for it either:
 
    ```bash title="No session"
    curl -s -w "%{http_code}\n" http://localhost:8080/documents/budget
@@ -197,7 +234,7 @@ int main() {
    401
    ```
 
-5. Stop the PDP, and read the document as John again. Without a decision there is no access:
+7. Stop the PDP, and read the document `budget` as John again. Without a decision there is no access:
 
    ```bash title="No PDP"
    curl -s -w "%{http_code}\n" -H "Authorization: Bearer johns-session" http://localhost:8080/documents/budget
@@ -216,6 +253,8 @@ int main() {
 
 If step 2 prints `no access`, John has no role in the tenant `acme-corp` that allows `read` on `document`. See [When the check says no](/sdk/cpp/quickstart-cpp#denied).
 
+The check counts only for the document in the URL. If a route then uses another document, or moves this one to another tenant, check again in the route with that key and that tenant.
+
 cpp-httplib runs a `GET` route for a `HEAD` request too. The example refuses `HEAD` with status 403, because `rules` has no entry `HEAD /documents/:id`.
 
 :::warning The guard doesn't cover static files
@@ -226,14 +265,15 @@ The example serves HTTP. In production, put the server behind a proxy that serve
 
 ## Return only the objects that a user may read \{#lists}
 
-For a list, one check of the route isn't enough, because the user may read some of the objects. This route sends one request to the PDP with a check for each document, and returns the documents that John may read. Add it to `main`:
+For a list, one check of the route isn't enough, because the user may read some of the objects. This route sends one request to the PDP with a check for each document, in the tenant of that document, and returns the documents that John may read. Add it to `main`:
 
 ```cpp
 server.Get("/documents", [&client](const httplib::Request&, httplib::Response& response) {
-  const std::vector<std::string> documents = {"budget", "roadmap", "salaries"};
+  std::vector<std::string> documents;
+  for (const auto& document : tenant_of) documents.push_back(document.first);
   const auto resource_of = [](const std::string& id) {
     permit::Resource document("document", id);
-    document.tenant = "acme-corp";
+    document.tenant = tenant_of.at(id);
     return document;
   };
   const std::string user = *response.user_data.get<std::string>("user");
@@ -245,7 +285,9 @@ server.Get("/documents", [&client](const httplib::Request&, httplib::Response& r
 });
 ```
 
-The route needs its own entry in `rules`, such as `{"GET /documents", {"list", "document"}}`, with an action `list` in your policy. If the PDP can't answer, `filter_objects` throws, and `answer_error` sends status 503 without a part of the list.
+The route needs its own entry in `rules`, such as `{"GET /documents", {"list", "document"}}`, with an action `list` in your policy. The check of `list` is for no single document, so the guard doesn't set a tenant, and the SDK uses the [default tenant](/sdk/cpp/configuration#default-tenant) of the client. In `main`, set `options.default_tenant = "acme-corp";`. This check only opens the route. The checks of `filter_objects` decide about each document.
+
+John doesn't get `forecast`, because it is in the tenant `globex`. If the PDP can't answer, `filter_objects` throws, and `answer_error` sends status 503 without a part of the list.
 
 ```bash title="List"
 curl -s -H "Authorization: Bearer johns-session" http://localhost:8080/documents
@@ -306,9 +348,10 @@ The running requests can wait for the PDP as long as `pdp_timeout`. When `main` 
 The parts of the example that belong to Permit are the same in each HTTP library:
 
 1. Create one `permit::Client` for the process, and share it between the threads.
-2. Check the permission after the library found the route, and before the code of the route runs. Refuse a route that has no rule.
-3. Treat only `true` from `client.check()` as access. For an exception, send status 503 or 403, and don't run the route.
-4. In a server with an event loop, run the check in a thread of a worker pool. A check blocks its thread, and in the thread of the loop it stops all other requests.
+2. Check the permission after the library found the route, and before the code of the route runs. Refuse a route that has no rule. If your library has no place for one check of all routes, and each route calls the check itself, a route without the call runs for every signed-in user. Test each route with a user who is denied.
+3. Take the tenant of the check from the stored object.
+4. Treat only `true` from `client.check()` as access. For an exception, send status 503 or 403, and don't run the route.
+5. In a server with an event loop, run the check in a thread of a worker pool. A check blocks its thread, and in the thread of the loop it stops all other requests.
 
 ## Related pages
 
