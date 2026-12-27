@@ -1,0 +1,423 @@
+---
+sidebar_position: 14
+title: Test Go code that checks permissions
+sidebar_label: Testing
+description: "Test Go code that asks Permit for permissions without a real PDP: an interface with a fake, an httptest server that stands in for the PDP, and tests for denials and outages."
+---
+
+Test the Go code that checks permissions with Permit.io, without a policy decision point (PDP) and without the network. This guide is for Go developers who write tests with the `testing` package. It describes version 2 of the SDK, `github.com/permitio/permit-golang/v2`.
+
+## Choose a way to test \{#choose}
+
+| You test | Use |
+|---|---|
+| A handler or a function that calls `client.Check()` | [An interface and a fake](#fake) |
+| What the client sends to the PDP, or code that calls `permit.FilterObjects()`, which takes a `*permit.Client` | [An `httptest` server that stands in for the PDP](#stub-pdp) |
+| Your policy: which role can do what | [An environment for tests](#test-environment) with a container PDP |
+
+Each guarded action needs at least these four tests:
+
+- **Allowed.** The user gets the result.
+- **Denied.** The user gets nothing.
+- **Signed out.** A request without a user gets nothing.
+- **No decision.** The check returns an error, and the user gets nothing.
+
+A suite that tests only the allowed case also passes when somebody removes the check.
+
+## Replace the client with a fake \{#fake}
+
+The SDK has no interface for its client. Declare one in your package, with the methods that you call. `*permit.Client` implements it, so your program passes the real client, and a test passes a fake.
+
+### 1. Take an interface \{#interface}
+
+This handler shows a report. `tenants` stands for your database, and `User` for the function that reads the user from the session:
+
+```go title="reports.go"
+package reports
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+type Checker interface {
+	Check(ctx context.Context, user permit.User, action string, resource permit.Resource,
+		opts ...permit.CheckOption) (bool, error)
+}
+
+var _ Checker = (*permit.Client)(nil)
+
+var tenants = map[string]string{"report-7": "acme-corp", "report-8": "globex"}
+
+type Handler struct {
+	Access Checker
+	User   func(*http.Request) string
+}
+
+func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	user := h.User(r)
+	if user == "" {
+		http.Error(w, "sign in first", http.StatusUnauthorized)
+		return
+	}
+	id := r.PathValue("id")
+	tenant := tenants[id]
+	if tenant == "" {
+		http.NotFound(w, r)
+		return
+	}
+	allowed, err := h.Access.Check(r.Context(), permit.User{Key: user}, "read",
+		permit.Resource{Type: "document", Key: id, Tenant: tenant})
+	if err != nil {
+		slog.Error("no permission decision", "error", err)
+		http.Error(w, "the permission check failed", http.StatusInternalServerError)
+		return
+	}
+	if !allowed {
+		http.Error(w, "no access", http.StatusForbidden)
+		return
+	}
+	fmt.Fprintln(w, "text of", id)
+}
+```
+
+### 2. Write the fake \{#write-the-fake}
+
+The fake allows the checks in its list, and denies every other one:
+
+```go title="fake_test.go"
+package reports
+
+import (
+	"context"
+	"slices"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+// fakeChecker allows the checks in allowed, or returns err.
+type fakeChecker struct {
+	allowed []string
+	err     error
+}
+
+func (f fakeChecker) Check(_ context.Context, user permit.User, action string,
+	resource permit.Resource, _ ...permit.CheckOption,
+) (bool, error) {
+	if f.err != nil {
+		return false, f.err
+	}
+	check := user.Key + " " + action + " " + resource.Type + ":" + resource.Key + "@" + resource.Tenant
+	return slices.Contains(f.allowed, check), nil
+}
+```
+
+The text of a check holds the action, the type, the key, and the tenant. A test then fails when your code sends another one of them, such as a check without its tenant.
+
+### 3. Test each outcome \{#test-each-outcome}
+
+```go title="reports_test.go"
+package reports
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestShowReport(t *testing.T) {
+	john := []string{"john@permit.io read document:report-7@acme-corp"}
+	tests := map[string]struct {
+		user, path string
+		access     fakeChecker
+		want       int
+	}{
+		"allowed":        {"john@permit.io", "/reports/report-7", fakeChecker{allowed: john}, 200},
+		"another user":   {"jane@permit.io", "/reports/report-7", fakeChecker{allowed: john}, 403},
+		"another tenant": {"john@permit.io", "/reports/report-8", fakeChecker{allowed: john}, 403},
+		"signed out":     {"", "/reports/report-7", fakeChecker{allowed: john}, 401},
+		"no decision":    {"john@permit.io", "/reports/report-7", fakeChecker{err: errors.New("down")}, 500},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.Handle("GET /reports/{id}", Handler{
+				Access: test.access,
+				User:   func(*http.Request) string { return test.user },
+			})
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest("GET", test.path, nil))
+
+			if w.Code != test.want {
+				t.Errorf("status %d, want %d", w.Code, test.want)
+			}
+			if shown := strings.Contains(w.Body.String(), "text of"); shown != (test.want == 200) {
+				t.Errorf("the reply shows the report: %t", shown)
+			}
+		})
+	}
+}
+```
+
+Run the tests with `go test ./...`. To see that they protect you, remove the `return` after `"no access"` in the handler: the tests `another user` and `another tenant` fail.
+
+To test how your code handles one kind of error, build a `*permit.Error` in the fake. See [Test your error handling](/sdk/golang/errors-and-retries#test-errors).
+
+## Let a local server stand in for the PDP \{#stub-pdp}
+
+A fake doesn't run the SDK. To test with the real client, point it to a server from `net/http/httptest`. A `permit.CheckRequest` has the JSON fields of a check, so the server can decode the request into it:
+
+```go title="stub_test.go"
+package reports
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+// newClient returns a client whose PDP is a local server that answers with allow.
+func newClient(t *testing.T, allow func(permit.CheckRequest) bool) *permit.Client {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /allowed", func(w http.ResponseWriter, r *http.Request) {
+		var check permit.CheckRequest
+		if err := json.NewDecoder(r.Body).Decode(&check); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{"allow": allow(check)})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return clientFor(t, server.URL)
+}
+
+func clientFor(t *testing.T, url string) *permit.Client {
+	t.Helper()
+	client, err := permit.New(
+		permit.WithAPIKey("test-key"),
+		permit.WithPDPURL(url),
+		permit.WithAPIURL(url),
+		permit.WithRetry(permit.RetryPolicy{}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	return client
+}
+```
+
+- **The API key.** `permit.New()` needs an API key, and any text does. The local server doesn't look at it.
+- **The URLs.** Give both URLs as options. Otherwise a test uses `PERMIT_PDP_URL` and `PERMIT_API_URL` of the machine that it runs on, or the real Permit API.
+- **The retries.** By default, the client sends a failed check up to three more times, and waits in between. The empty `permit.RetryPolicy{}` sends each request once, so a test of a failure is fast.
+
+These tests send the checks of the handler through the client. The second one uses a server that answers with the status 500, and one that is closed, so nothing answers:
+
+```go title="client_test.go"
+package reports
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func status(access Checker, user string) int {
+	mux := http.NewServeMux()
+	mux.Handle("GET /reports/{id}", Handler{access, func(*http.Request) string { return user }})
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/reports/report-7", nil))
+	return w.Code
+}
+
+func TestDecisionOfThePDP(t *testing.T) {
+	client := newClient(t, func(check permit.CheckRequest) bool {
+		return check.User.Key == "john@permit.io" && check.Action == "read" &&
+			check.Resource.Key == "report-7" && check.Resource.Tenant == "acme-corp"
+	})
+	if got := status(client, "john@permit.io"); got != http.StatusOK {
+		t.Errorf("John gets the status %d", got)
+	}
+	if got := status(client, "jane@permit.io"); got != http.StatusForbidden {
+		t.Errorf("Jane gets the status %d", got)
+	}
+}
+
+func TestNoDecisionOfThePDP(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+
+	for name, url := range map[string]string{"failing": failing.URL, "closed": closed.URL} {
+		if got := status(clientFor(t, url), "john@permit.io"); got != http.StatusInternalServerError {
+			t.Errorf("with a %s PDP, John gets the status %d", name, got)
+		}
+	}
+}
+```
+
+### What the client sends and expects \{#requests}
+
+Each permission query is a `POST` request with a JSON body. To let your server answer more calls, use this table:
+
+| Call | Path | Body | Reply |
+|---|---|---|---|
+| `client.Check()` | `/allowed` | One check | `{"allow": true}` |
+| `client.BulkCheck()`, `permit.FilterObjects()` | `/allowed/bulk` | A list of checks | `{"allow": [{"allow": true}, {"allow": false}]}`, with one entry for each check, in the same order |
+| `client.UserTenants()` | `/user-tenants` | `user`, and `context` if there is one | `[{"key": "acme-corp", "attributes": {}}]` |
+| `client.UserPermissions()` | `/user-permissions` | `user`, and the filters that you set | `{"document:report-7": {"permissions": ["document:read"], "roles": ["viewer"]}}` |
+
+This is the body of the check that the handler makes for John:
+
+```json
+{
+  "user": {
+    "key": "john@permit.io"
+  },
+  "action": "read",
+  "resource": {
+    "type": "document",
+    "key": "report-7",
+    "tenant": "acme-corp"
+  }
+}
+```
+
+A reply without the field `allow`, or with a value in it that isn't `true` or `false`, gives an error that matches `permit.ErrMalformedDecision`. The client never takes an unclear reply for a decision.
+
+## Test code that writes to Permit \{#writes}
+
+Code that syncs users or assigns roles calls the Permit API. The services of the client, such as `client.Users`, are pointers to structs, and `*permit.UsersService` implements an interface with the methods that you call:
+
+```go title="signup.go"
+package signup
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/permitio/permit-golang/v2"
+	"github.com/permitio/permit-golang/v2/models"
+)
+
+type Users interface {
+	Sync(ctx context.Context, user models.UserCreate) (*permit.UserSyncResult, error)
+	AssignRole(ctx context.Context, user string, role models.UserRoleCreate) (*models.RoleAssignmentRead, error)
+}
+
+var _ Users = (*permit.UsersService)(nil)
+
+func AddViewer(ctx context.Context, users Users, email, tenant string) error {
+	if _, err := users.Sync(ctx, models.UserCreate{Key: email, Email: email}); err != nil {
+		return fmt.Errorf("sync %s: %w", email, err)
+	}
+	role := models.UserRoleCreate{Role: "viewer", Tenant: tenant}
+	if _, err := users.AssignRole(ctx, email, role); err != nil {
+		return fmt.Errorf("assign the role: %w", err)
+	}
+	return nil
+}
+```
+
+Your program calls `AddViewer(ctx, client.Users, email, tenant)`. The fake of the test keeps the calls in a list, and fails when the test asks for it:
+
+```go title="signup_test.go"
+package signup
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"testing"
+
+	"github.com/permitio/permit-golang/v2"
+	"github.com/permitio/permit-golang/v2/models"
+)
+
+type fakeUsers struct {
+	calls []string
+	err   error
+}
+
+func (f *fakeUsers) Sync(_ context.Context, user models.UserCreate) (*permit.UserSyncResult, error) {
+	f.calls = append(f.calls, "sync "+user.Key)
+	return &permit.UserSyncResult{}, f.err
+}
+
+func (f *fakeUsers) AssignRole(_ context.Context, user string, role models.UserRoleCreate,
+) (*models.RoleAssignmentRead, error) {
+	f.calls = append(f.calls, "assign "+role.Role+" to "+user+" in "+role.Tenant)
+	return &models.RoleAssignmentRead{}, f.err
+}
+
+func TestAddViewer(t *testing.T) {
+	users := &fakeUsers{}
+	if err := AddViewer(t.Context(), users, "john@permit.io", "acme-corp"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"sync john@permit.io", "assign viewer to john@permit.io in acme-corp"}
+	if !slices.Equal(users.calls, want) {
+		t.Errorf("calls: %q", users.calls)
+	}
+}
+
+func TestAddViewerReturnsTheError(t *testing.T) {
+	users := &fakeUsers{err: &permit.Error{StatusCode: http.StatusUnauthorized}}
+	err := AddViewer(t.Context(), users, "john@permit.io", "acme-corp")
+	if !errors.Is(err, permit.ErrUnauthorized) || len(users.calls) != 1 {
+		t.Errorf("error %v after the calls %q", err, users.calls)
+	}
+}
+```
+
+:::warning Never run tests with the API key of your production environment
+The client reads `PERMIT_API_KEY` when your code gives no API key, and sends writes to `https://api.permit.io`. A test that calls `client.Users.Delete()` with that key deletes a real user. In a test, always give a test key, and the URL of a local server for both URLs.
+:::
+
+## Test your policy \{#test-environment}
+
+A fake and a local server answer what you tell them, so they say nothing about your roles and rules in Permit. To test those, use an environment that holds only test data:
+
+1. Create an environment for tests, or [copy an environment](/sdk/golang/environment-administration#copy-an-environment) with its policy.
+2. [Create an API key](/sdk/golang/environment-administration#create-an-api-key) for that environment.
+3. [Run a container PDP](/overview/run-pdp) with that API key.
+4. Sync the users and role assignments that the tests need. See [Manage users and roles with the Go SDK](/sdk/golang/users-and-roles).
+5. Check each important action with a user who can do it and a user who can't.
+
+A write reaches the PDP a moment after the call returns. A test that checks right after a write can still get the old decision. Send the writes through the PDP and wait for them, as in [Facts through the PDP](/sdk/golang/configuration#facts-via-pdp), or repeat the check for a few seconds. To run such tests in a pipeline, see [Permit in CI/CD](/how-to/SDLC/CI-CD).
+
+## What often goes wrong \{#common-problems}
+
+| What you see | Cause | What to do |
+|---|---|---|
+| `no API key; pass WithAPIKey, or set PERMIT_API_KEY` | The test creates a client without an API key. | Pass `permit.WithAPIKey("test-key")`. |
+| A test of an outage takes several seconds. | The client sends the check again, up to three times, and waits in between. | Pass `permit.WithRetry(permit.RetryPolicy{})`. |
+| `connect: connection refused` in every test | The test uses a client without the URL of the local server. | Pass `permit.WithPDPURL(server.URL)`. |
+| An error that matches `permit.ErrMalformedDecision` | The local server answers with something else than the client expects. | Compare the reply with [the table](#requests). |
+| `status 404` | The local server has no handler for the path of the call. | Add [the path](#requests) to the server. |
+| Tests pass on one machine and fail on another. | The client got its URL from an environment variable. | Pass the API key and both URLs in the tests. |
+
+## Next steps
+
+- [Check permissions in Go web frameworks](/sdk/golang/web-frameworks)
+- [Handle errors and retries in the Go SDK](/sdk/golang/errors-and-retries)
+- [Permission checks with the Go SDK](/sdk/golang/permission-checks)
+- [Troubleshoot the Go SDK](/sdk/golang/troubleshooting)

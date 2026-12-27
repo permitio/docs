@@ -1,0 +1,378 @@
+---
+sidebar_position: 1.07
+title: Lists and pagination in the Java SDK
+sidebar_label: Lists and pagination
+description: "Read one page or every page of a list with the Java SDK, count its items, filter it, and handle a list that changes or fails during a loop."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Every list in the Java SDK has two methods: `list()` returns one page, and `all()` reads every page. This reference is for Java and Kotlin developers who read users, tenants, role assignments, or other Permit.io objects from backend code.
+
+Use `all()` when you process every item, for example in a sync job. Use `list()` when you show one page at a time, for example in an admin screen.
+
+| Service | One page | Every page |
+|---|---|---|
+| `permit.users()`, `permit.tenants()`, `permit.roles()`, `permit.resources()`, and most others | `list()` | `all()` |
+| `permit.tenants()`, for the users of a tenant | `listTenantUsers()` | `allTenantUsers()` |
+| `permit.resourceInstances()`, `permit.relationshipTuples()`, `permit.roleAssignments()`, with the details of related objects | `listDetailed()` | `allDetailed()` |
+| `permit.groups()`, for the users and roles of a group | `listUsers()`, `listRoles()` | `allUsers()`, `allRoles()` |
+
+The examples assume an initialized `Permit` client named `permit`, as set up in [Check permissions with the Java SDK](/sdk/java/quickstart-java). Lists go to the Permit API and need no policy decision point (PDP).
+
+## Read every item with `all` \{#read-every-item}
+
+`all()` returns a `Paged<T>`, which is an `Iterable<T>`. This program prints every tenant of the environment:
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.model.TenantRead;
+
+public class Main {
+    public static void main(String[] args) {
+        try (Permit permit = Permit.builder().apiKey("<YOUR_API_KEY>").build()) {
+            for (TenantRead tenant : permit.tenants().all()) {
+                System.out.println(tenant.key() + ": " + tenant.name());
+            }
+        }
+    }
+}
+```
+
+Replace `<YOUR_API_KEY>` with your [environment API key](/overview/get-api-key). For an environment with two tenants, the program prints:
+
+```text
+default: Default Tenant
+acme-corp: Acme Corp
+```
+
+The `stream()` method returns a `Stream<T>`. In Kotlin, a `Paged` works with the functions for an `Iterable`, and `asSequence()` makes them lazy:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.model.AuditLogRead;
+import io.permit.client.model.UserRead;
+import java.util.List;
+
+List<String> keys = permit.users().all().stream().map(UserRead::key).toList();
+List<AuditLogRead> logs = permit.auditLogs().all().stream().limit(5).toList();
+
+System.out.println(keys.size() + " users, " + logs.size() + " audit logs");
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+val keys = permit.users().all().map { it.key() }
+val logs = permit.auditLogs().all().take(5)
+
+println("${keys.size} users, ${logs.size} audit logs")
+```
+
+</TabItem>
+</Tabs>
+
+- **Requests.** `all()` itself sends nothing. The loop asks for a page when it gets there, so `limit(5)` reads one page and not the whole list.
+- **Time limit.** Each page is a call of its own, with its own time limit and retries. A long list can take longer than the timeout of the client.
+- **Another loop.** Each loop and each stream reads the list again from its first page. Keep the result of `toList()` if you need the items twice.
+- **Memory.** `toList()` and `sorted()` hold every item. For a large list, handle each item in a `for` loop.
+- **Threads.** Use an iterator or a stream in one thread. To process the items in parallel, hand them to an executor from the loop.
+
+## Read one page with `list` \{#read-one-page}
+
+`list()` returns a `Page<T>`. This code reads the second page of 50 users:
+
+```java
+import io.permit.client.ListOptions;
+import io.permit.client.Page;
+import io.permit.client.UserListOptions;
+import io.permit.client.model.UserRead;
+
+ListOptions second = ListOptions.builder().page(2).perPage(50).build();
+Page<UserRead> page = permit.users().list(UserListOptions.builder().page(second).build());
+
+for (UserRead user : page.items()) {
+    System.out.println(user.key());
+}
+System.out.println("Page " + page.page() + ", " + page.totalCount() + " users in total");
+```
+
+For an environment with 51 users, the code prints the last user and the counts:
+
+```text
+user-51
+Page 2, 51 users in total
+```
+
+`ListOptions` says which page to read. A list with filters has options of its own, such as `UserListOptions`, and takes the `ListOptions` in its `page()` method. A list without filters takes the `ListOptions` itself: `permit.projects().list(second)`.
+
+| Method of the `ListOptions` builder | Default | Description |
+|---|---|---|
+| `page(int)` | `1` | The number of the page, from 1. For `all()`, it is the first page to read. |
+| `perPage(int)` | Not set | The number of items on a page. If you don't set it, `list()` returns the default number of the API, 30, and `all()` asks for the largest page that the list allows. |
+
+A number below 1 throws an `IllegalArgumentException`.
+
+| Method of `Page<T>` | Returns |
+|---|---|
+| `items()` | A list with the items of the page, which can't change. A page after the last one has no items. |
+| `page()` | The number of the page. |
+| `totalCount()` | A `Long` with the number of items on all pages, or null when the API doesn't report it. |
+
+To get the number of pages, divide the total by the page size, and round up: `(total + perPage - 1) / perPage`.
+
+## Page size limits \{#page-size}
+
+| List | Largest `perPage` |
+|---|---|
+| `permit.roleAssignments()`: `list()`, `all()`, `listDetailed()`, and `allDetailed()` | 1,000 |
+| All other lists | 100 |
+
+`list()` sends `perPage` as you give it. Above the limit, the Permit API lowers the number, or answers with status 422, and the call throws a `ValidationException`. `all()` lowers a `perPage` that is above the limit.
+
+Audit logs have a second limit: the Permit API serves only the first 10,000 logs of a list. See [Read audit logs](/sdk/java/environment-administration#audit-logs).
+
+## Ask whether a list has items \{#empty}
+
+`hasNext()` of the iterator reads the first page. The loop after it starts with that page, and doesn't read it again:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.UserListOptions;
+import io.permit.client.model.UserRead;
+import java.util.Iterator;
+
+UserListOptions admins = UserListOptions.builder().role("admin").build();
+Iterator<UserRead> found = permit.users().all(admins).iterator();
+
+if (!found.hasNext()) {
+    System.out.println("Nobody has the role admin");
+}
+while (found.hasNext()) {
+    System.out.println(found.next().key());
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.UserListOptions
+
+val admins = UserListOptions.builder().role("admin").build()
+val found = permit.users().all(admins).iterator()
+
+if (!found.hasNext()) {
+    println("Nobody has the role admin")
+}
+for (user in found) {
+    println(user.key())
+}
+```
+
+</TabItem>
+</Tabs>
+
+```text
+jane@permit.io
+```
+
+## Count the items of a list \{#counts}
+
+`totalCount()` needs one request, whatever the length of the list. Ask for one item, because only the count matters:
+
+```java
+import io.permit.client.ListOptions;
+import io.permit.client.TenantListOptions;
+import io.permit.client.UserListOptions;
+
+ListOptions one = ListOptions.builder().perPage(1).build();
+
+UserListOptions users = UserListOptions.builder().page(one).build();
+System.out.println("Users: " + permit.users().list(users).totalCount());
+
+TenantListOptions tenants =
+    TenantListOptions.builder().page(one).includeTotalCount(true).build();
+System.out.println("Tenants: " + permit.tenants().list(tenants).totalCount());
+```
+
+```text
+Users: 2
+Tenants: 3
+```
+
+| List | Count |
+|---|---|
+| `users()`, `tenants().listTenantUsers()`, `userInvites()`, `auditLogs()`, `apiKeys()`, `resourceRelations()`, `groups()`, and `accessRequests()` | `totalCount()` is set. |
+| `tenants()`, `roles()`, `resources()`, `roleAssignments()`, and `conditionSets()` | `totalCount()` is null, unless you set `includeTotalCount(true)`. The API marks this parameter as deprecated. |
+| `roleAssignments()`, `relationshipTuples()`, and `resourceInstances()` | `listDetailed()` sets `totalCount()`. |
+| `projects()`, `environments()`, `pdps()`, `conditionSetRules()`, `proxyConfigs()`, `userAttributes()`, `policyGuards()`, and the actions, action groups, attributes, and roles of a resource | The API reports no count. Use `all().stream().count()`, which reads every page. |
+
+## Filter a list \{#filters}
+
+The options of a list have a method for each filter, and `list()` and `all()` take the same options:
+
+```java
+import io.permit.client.RoleAssignmentListOptions;
+import io.permit.client.model.RoleAssignmentRead;
+import java.util.List;
+
+RoleAssignmentListOptions options = RoleAssignmentListOptions.builder()
+    .tenants(List.of("acme-corp"))
+    .roles(List.of("admin", "editor"))
+    .build();
+
+for (RoleAssignmentRead assignment : permit.roleAssignments().all(options)) {
+    System.out.println(assignment.user() + " is " + assignment.role());
+}
+```
+
+```text
+jane@permit.io is admin
+john@permit.io is editor
+```
+
+| List | Options | Filters |
+|---|---|---|
+| `users()` | `UserListOptions` | `search()` (part of a key, an email, a first name, or a last name), `searchOperator()` (`SearchOperator.CONTAINS`, `STARTSWITH`, or `ENDSWITH`), `role()` (a role in any tenant) |
+| `tenants()` | `TenantListOptions` | `search()` (part of a key or a name), `attributeEquals()` |
+| `tenants().listTenantUsers()` | `TenantUserListOptions` | `search()`, `role()` (a role in the tenant) |
+| `roleAssignments()` | `RoleAssignmentListOptions` | `users()`, `roles()`, `tenants()` (lists of up to 100 keys or IDs), `resource()`, `resourceInstance()` |
+| `resources()` | `ResourceListOptions` | `search()` (part of a key or a name), `attributeEquals()`, `includeBuiltIn()` (`true` adds the resources that Permit defines) |
+| `roles()` | `RoleListOptions` | `search()` (part of a key or a name), `attributeEquals()` |
+| `resourceInstances()` | `ResourceInstanceListOptions` | `tenant()`, `resource()`, `search()`. In `list()` and `all()`, `search()` takes up to 25 texts and finds a part of a key. In `listDetailed()` and `allDetailed()`, it takes up to 100 and finds equal keys only. |
+| `relationshipTuples()` | `RelationshipTupleListOptions` | `tenant()`, `subject()`, `relation()`, `objectKey()`, `subjectType()`, `objectType()` |
+| `conditionSets()` | `ConditionSetListOptions` | `type()`, `search()` |
+| `conditionSetRules()` | `ConditionSetRuleListOptions` | `userSet()`, `permission()` (the key of the action alone, such as `read`), `resourceSet()` |
+| `userInvites()` | `UserInviteListOptions` | `tenant()`, `role()`, `search()` |
+| `groups()` | `GroupListOptions` | `tenant()`, `resource()`, `search()` |
+| `apiKeys()` | `ApiKeyListOptions` | `objectType()`, `projectId()` |
+| `auditLogs()` | `AuditLogListOptions` | `users()`, `tenant()`, `action()`, `resources()`, `decision()`, `queryType()`, `pdpId()`, `from()`, `to()`, `between()` |
+
+Several filters of one call all have to match. Inside a list of values, one match is enough.
+
+In most lists, a filter that names something that doesn't exist gives an empty list and no exception. Check the spelling before you read an empty list as "there are none". One list is different: `permit.roleAssignments()` throws a `NotFoundException` for a `resource()` or a `resourceInstance()` that doesn't exist. Together with `resourceInstance()`, name at most one tenant.
+
+### Filters without a value \{#blank-filters}
+
+A null filter throws a `NullPointerException`, and a blank text throws an `IllegalArgumentException`, because without the filter the call would list everything. This matters when the value comes from a lookup that found nothing. Three cases don't throw:
+
+| Filter | What it does |
+|---|---|
+| `role("")` of `UserListOptions` and `TenantUserListOptions` | Finds the users who have no role. |
+| `search("")` of `UserListOptions` | Finds every user. |
+| An empty list, such as `tenants(List.of())` | Doesn't filter. |
+
+:::warning An empty list of values lists everything
+`RoleAssignmentListOptions.builder().tenants(List.of())` returns the role assignments of all tenants. If your code shows the tenants that an admin manages, and the admin manages none, handle the empty list before the call.
+:::
+
+This method returns nothing for an empty list, and never the role assignments of other tenants:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.RoleAssignmentListOptions;
+import io.permit.client.model.RoleAssignmentRead;
+import java.util.List;
+
+List<RoleAssignmentRead> assignmentsIn(List<String> tenants) {
+    if (tenants.isEmpty()) {
+        return List.of();
+    }
+    RoleAssignmentListOptions options =
+        RoleAssignmentListOptions.builder().tenants(tenants).build();
+    return permit.roleAssignments().all(options).stream().toList();
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.RoleAssignmentListOptions
+import io.permit.client.model.RoleAssignmentRead
+
+fun assignmentsIn(tenants: List<String>): List<RoleAssignmentRead> {
+    if (tenants.isEmpty()) return emptyList()
+    val options = RoleAssignmentListOptions.builder().tenants(tenants).build()
+    return permit.roleAssignments().all(options).toList()
+}
+```
+
+</TabItem>
+</Tabs>
+
+To pass a filter only when it has a value, call its method inside an `if`:
+
+```java
+import io.permit.client.UserListOptions;
+
+String role = System.getenv("ROLE");
+
+UserListOptions.Builder options = UserListOptions.builder().search("permit.io");
+if (role != null) {
+    options.role(role);
+}
+permit.users().all(options.build()).forEach(user -> System.out.println(user.key()));
+```
+
+### Filter by attribute \{#filter-by-attribute}
+
+The lists of tenants, roles, resources, and the actions and action groups of a resource have `attributeEquals(name, value)`. Call it once for each attribute. An object has to match all of them. A value is a text, a number, `true`, or `false`:
+
+```java
+import io.permit.client.TenantListOptions;
+
+TenantListOptions gold = TenantListOptions.builder()
+    .attributeEquals("tier", "gold")
+    .attributeEquals("seats", 10)
+    .build();
+
+permit.tenants().all(gold).forEach(tenant -> System.out.println(tenant.key()));
+```
+
+The API compares the values as text, and upper and lower case are different: `"Gold"` doesn't find `"gold"`, `true` also finds the text `"true"`, and `10` doesn't find a value that was stored as `10.0`.
+
+## Handle a list that changes or fails \{#changes-and-errors}
+
+- **A changing list.** When someone creates or deletes an item during the loop, other items can move to another page. The loop can then miss an item or give it twice. For a sync job, compare by key, and make each step safe to repeat.
+- **Deleting during a loop.** Read the keys into a list first, and delete after that. Otherwise each delete moves the rest of the list.
+- **An exception in the middle.** A page that fails after its retries throws a `PermitException` from the loop. The items before it were already given to your code. An exception never looks like the end of the list.
+- **Rate limits.** Each page counts toward the [API rate limits](/api/api-with-cli#rate-limiting). A loop over many pages can throw a `RateLimitedException`.
+
+This code deletes the users of a test run, and collects the keys before the delete:
+
+```java
+import io.permit.client.UserListOptions;
+import io.permit.client.model.SearchOperator;
+import io.permit.client.model.UserRead;
+import java.util.List;
+
+UserListOptions options = UserListOptions.builder()
+    .search("test-")
+    .searchOperator(SearchOperator.STARTSWITH)
+    .build();
+List<String> keys = permit.users().all(options).stream().map(UserRead::key).toList();
+
+if (!keys.isEmpty()) {
+    permit.users().bulkDelete(keys);
+}
+System.out.println("Deleted " + keys.size() + " users");
+```
+
+`search()` also looks at emails and names, so check the keys before you delete anything in an environment that you didn't create for tests. For a long list of keys, see [Split a large set into several calls](/sdk/java/bulk-operations#split-a-large-set).
+
+## Related pages
+
+- [Bulk operations with the Java SDK](/sdk/java/bulk-operations)
+- [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries)
+- [List role assignments from the PDP](/sdk/java/container-pdp-queries#local-role-assignments)
+- [Java SDK API reference](https://permitio.github.io/permit-java/): the filters of every list.

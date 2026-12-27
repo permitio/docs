@@ -1,0 +1,284 @@
+---
+sidebar_position: 1.05
+title: Manage users and roles with the .NET SDK
+sidebar_label: Users and roles
+description: "Create tenants, users, roles, and resources from .NET code, assign roles, remove users, run a setup more than once, and clear or keep a stored value."
+---
+
+The Permit.io .NET SDK has a service for each part of the Permit API, such as `permit.Users` and `permit.Roles`. This page is for .NET developers who create users, tenants, roles, and resources from code. It describes version 2 of the SDK.
+
+The examples use a client named `permit`. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The types of the requests are in the namespace `PermitSDK.Api`.
+
+| Service | Holds | Pages |
+|---|---|---|
+| `permit.Users` | The users of your application, and their roles | [Sync](/sdk/dotnet/user/SyncUser), [create](/sdk/dotnet/user/CreateUser), [get](/sdk/dotnet/user/GetUser), [list](/sdk/dotnet/user/ListUsers), [update](/sdk/dotnet/user/UpdateUser), [delete](/sdk/dotnet/user/DeleteUser), [assign a role](/sdk/dotnet/role/AssignRole), [unassign a role](/sdk/dotnet/role/UnassignRole), [list the roles of a user](/sdk/dotnet/role/ListAssignedRoles) |
+| `permit.Tenants` | The customers or teams that users belong to | [Create](/sdk/dotnet/tenant/CreateTenant), [get](/sdk/dotnet/tenant/GetTenant), [list](/sdk/dotnet/tenant/ListTenants), [update](/sdk/dotnet/tenant/UpdateTenant), [list users](/sdk/dotnet/tenant/ListTenantUsers), [add a user](/sdk/dotnet/tenant/AddUser), [remove a user](/sdk/dotnet/tenant/RemoveUser), [delete](/sdk/dotnet/tenant/DeleteTenant) |
+| `permit.Roles` | The roles that apply in a tenant | [Create](/sdk/dotnet/role/CreateRole), [get](/sdk/dotnet/role/GetRole), [list](/sdk/dotnet/role/ListRoles), [update](/sdk/dotnet/role/UpdateRole), [assign permissions](/sdk/dotnet/role/AssignPermissions), [delete](/sdk/dotnet/role/DeleteRole) |
+| `permit.Resources` and the services for its parts | The types of objects that you protect, with their actions, roles, and relations | [Manage resources](/sdk/dotnet/resource) |
+| `permit.ResourceInstances`, `permit.RelationshipTuples` | Single objects, and how they belong together | [Resource instances](/sdk/dotnet/resource-instance), [relationship tuples](/sdk/dotnet/relationship-tuple) |
+| `permit.RoleAssignments` | All role assignments of the environment | [List](/sdk/dotnet/role/ListAssignedRoles), [assign and unassign in bulk](/sdk/dotnet/bulk-operations#bulk-role-assignments) |
+| `permit.Groups` | Groups of users that share roles | [Manage user groups](/sdk/dotnet/groups) |
+
+For every service and method, see the [reference of calls](/sdk/dotnet/reference-of-calls).
+
+## Assign roles in a tenant \{#roles-in-a-tenant}
+
+Create the tenant once, for example when a customer signs up. Sync the user, and assign a role in the tenant:
+
+```csharp
+using PermitSDK.Api;
+
+await permit.Tenants.CreateAsync(new TenantCreate { Key = "acme", Name = "Acme" });
+
+await permit.Users.SyncAsync(new UserCreate { Key = "jane@permit.io", Email = "jane@permit.io" });
+await permit.Users.AssignRoleAsync(
+    "jane@permit.io",
+    new UserRoleCreate { Role = "viewer", Tenant = "acme" }
+);
+
+await foreach (var assignment in permit.Users.ListAllAssignedRolesAsync("jane@permit.io"))
+{
+    Console.WriteLine($"{assignment.Role} in {assignment.Tenant}");
+}
+```
+
+In an environment with the role `viewer`, the example prints:
+
+```text
+viewer in acme
+```
+
+- **`Tenants.CreateAsync`** throws a `PermitConflictException` if the tenant exists.
+- **`Users.SyncAsync`** creates the user, or updates the user with this key. Call it at each sign-in. If the key is an email, as in this example, confirm the email first. Otherwise a visitor can sign up with the email of somebody else, and gets that person's access.
+- **`Users.AssignRoleAsync`** succeeds also when the user has the role already. The role, the user, and the tenant must exist. Otherwise the call throws a `PermitNotFoundException`.
+
+The policy decision point (PDP) gets the role from Permit a moment after `AssignRoleAsync` returns. If your program checks at once, see [Facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp).
+
+### Create a tenant only if it doesn't exist \{#create-once}
+
+A sign-up can run twice, for example when a user sends a form again. If your application makes the keys of the tenants, treat the exception as a success:
+
+```csharp
+using PermitSDK;
+using PermitSDK.Api;
+
+async Task<string> EnsureTenant(string key, string name)
+{
+    try
+    {
+        await permit.Tenants.CreateAsync(new TenantCreate { Key = key, Name = name });
+        return "created";
+    }
+    catch (PermitConflictException)
+    {
+        return "exists already";
+    }
+}
+
+Console.WriteLine(await EnsureTenant("acme", "Acme"));
+```
+
+For a tenant that exists, the example prints:
+
+```text
+exists already
+```
+
+:::warning Never take the key from the form
+If the customer types the key, for example as a company name, the exception can mean the tenant of another customer. The new user then gets a role in that tenant. Use a key that your application makes, such as the ID of the customer in your database.
+:::
+
+## Remove a user \{#remove-a-user}
+
+Choose the call by what the user loses:
+
+| Call | What the user loses |
+|---|---|
+| [`permit.Users.UnassignRoleAsync`](/sdk/dotnet/role/UnassignRole) | One role in one tenant. After the last role there, also counting the roles on its resource instances, the user no longer belongs to the tenant. |
+| [`permit.Tenants.RemoveUserAsync`](/sdk/dotnet/tenant/RemoveUser) | The membership in one tenant, with all roles there. A user who is in no other tenant is deleted. |
+| [`permit.Users.DeleteAsync`](/sdk/dotnet/user/DeleteUser) | Everything. The user no longer exists in Permit. |
+
+This example takes the user out of the tenant, with all roles there:
+
+```csharp
+await permit.Tenants.RemoveUserAsync("acme", "john@permit.io");
+```
+
+The PDP can still allow the user for a moment after each of these calls, until the change reaches it. Only `UnassignRoleAsync` can wait for a container PDP. See [Facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp).
+
+## Assign a role on one object \{#roles-on-objects}
+
+A resource role applies to one resource instance, such as one document, and not to the whole tenant. The resource `document` and its role `editor` must exist. With a `Tenant`, the call also creates the resource instance if there is none:
+
+```csharp
+using PermitSDK;
+using PermitSDK.Api;
+
+await permit.Users.AssignRoleAsync(
+    "sam@permit.io",
+    new UserRoleCreate { Role = "editor", ResourceInstance = "document:report-7", Tenant = "acme" }
+);
+
+var options = new RoleAssignmentListOptions { ResourceInstance = "document:report-7" };
+await foreach (var assignment in permit.RoleAssignments.ListAllAsync(options))
+{
+    Console.WriteLine($"{assignment.User} is {assignment.Role} of {assignment.ResourceInstance}");
+}
+```
+
+```text
+sam@permit.io is editor of document:report-7
+```
+
+A check has to name the object and its tenant, so that the role counts: `new Resource("document") { Key = "report-7", Tenant = "acme" }`. See [Assign a resource role to a user](/sdk/dotnet/role/AssignResourceRole).
+
+To give one role to many users, put them in a [group](/sdk/dotnet/groups). To let a role on a folder reach the documents in it, [derive the role](/sdk/dotnet/resource#role-derivation), and connect the objects with [relationship tuples](/sdk/dotnet/relationship-tuple).
+
+## Create resources and roles \{#resources-and-roles}
+
+You can create resources and roles in the Policy Editor of the Permit dashboard or in code. A permission of a role is a resource and one of its actions:
+
+```csharp
+using PermitSDK.Api;
+
+await permit.Resources.CreateAsync(
+    new ResourceCreate
+    {
+        Key = "invoice",
+        Name = "Invoice",
+        Actions = new Dictionary<string, ActionBlockEditable> { ["read"] = new(), ["pay"] = new() },
+    }
+);
+await permit.Roles.CreateAsync(
+    new RoleCreate { Key = "accountant", Name = "Accountant", Permissions = ["invoice:read"] }
+);
+var role = await permit.Roles.AssignPermissionsAsync("accountant", ["invoice:pay"]);
+Console.WriteLine(string.Join(", ", role.Permissions!));
+```
+
+```text
+invoice:read, invoice:pay
+```
+
+| Call | Effect on the permissions of the role |
+|---|---|
+| `permit.Roles.AssignPermissionsAsync` | Adds permissions, and keeps the others. |
+| `permit.Roles.RemovePermissionsAsync` | Removes permissions, and keeps the others. |
+| `permit.Roles.UpdateAsync` with `Permissions` | Replaces all permissions. |
+
+The resource must exist before a role names it. A permission with an unknown resource or action throws an exception.
+
+### Run the setup more than once \{#setup-as-code}
+
+`CreateAsync` throws a `PermitConflictException` in the second run. For a program that sets up each environment, use the calls that create or replace:
+
+```csharp
+using PermitSDK.Api;
+
+await permit.Resources.ReplaceAsync(
+    "invoice",
+    new ResourceReplace
+    {
+        Name = "Invoice",
+        Actions = new Dictionary<string, ActionBlockEditable> { ["read"] = new(), ["pay"] = new() },
+    }
+);
+var result = await permit.Roles.BulkReplaceAsync([
+    new RoleCreateBulk
+    {
+        Key = "accountant",
+        Name = "Accountant",
+        Permissions = ["invoice:read", "invoice:pay"],
+    },
+    new RoleCreateBulk { Key = "auditor", Name = "Auditor", Permissions = ["invoice:read"] },
+]);
+Console.WriteLine($"created: {string.Join(", ", result.Created)}");
+Console.WriteLine($"replaced: {string.Join(", ", result.Updated)}");
+```
+
+In an environment that has only the role `accountant`, the example prints:
+
+```text
+created: auditor
+replaced: accountant
+```
+
+:::warning A replace removes what you leave out
+`Resources.ReplaceAsync` deletes every action that the definition doesn't name, together with the permissions that use it. `Roles.BulkReplaceAsync` removes the permissions that the item of a role doesn't name. See [Replace a resource](/sdk/dotnet/resource#replace-a-resource) and [Bulk roles](/sdk/dotnet/bulk-operations#bulk-roles).
+:::
+
+For the environment that the program sets up, see [Administer environments](/sdk/dotnet/environment-administration).
+
+## Clear or keep a value \{#clear-a-value}
+
+In an update, a property that you leave out keeps its stored value, and so does one that you set to `null`. To remove a value, set its `Clear` property:
+
+```csharp
+using PermitSDK.Api;
+
+// Changes the first name, removes the last name, and keeps the email.
+var user = await permit.Users.UpdateAsync(
+    "john@permit.io",
+    new UserUpdate { FirstName = "Johnny", ClearLastName = true }
+);
+Console.WriteLine($"{user.FirstName}, {user.LastName ?? "no last name"}, {user.Email}");
+```
+
+```text
+Johnny, no last name, john@permit.io
+```
+
+- **Both at once.** An update that sets a property and also clears it throws an `ArgumentException`, and the client sends nothing.
+- **Attributes.** New attributes in an update or a sync replace all stored attributes, so send every attribute that has to stay. See [Change one attribute of a user](/sdk/dotnet/user/UpdateUser#change-one-attribute).
+- **Definitions.** An attribute that a rule of attribute-based access control (ABAC) reads needs a definition. See [Define user attributes](/sdk/dotnet/user/user-attributes-and-invites).
+
+## Read lists \{#lists}
+
+A method whose name starts with `ListAll` returns every item, and asks for the next page when your loop gets there. The method without `All` returns one page:
+
+```csharp
+using PermitSDK;
+
+var page = await permit.Users.ListAsync(new UserListOptions { Role = "viewer", PerPage = 50 });
+Console.WriteLine($"{page.Items.Count} viewers on the page");
+
+await foreach (var user in permit.Users.ListAllAsync())
+{
+    Console.WriteLine($"{user.Key}: {user.Email ?? "no email"}");
+}
+```
+
+In an environment with two users, who both have the role `viewer` in a tenant, the example prints:
+
+```text
+2 viewers on the page
+john@permit.io: john@permit.io
+sam@permit.io: sam@permit.io
+```
+
+For counts, page sizes, filters by attribute, and lists that change while you read them, see [Lists and pagination](/sdk/dotnet/lists-and-pagination).
+
+## Personal data in logs \{#hidden-values}
+
+`ToString()` of a result shows `[REDACTED]` for names, email addresses, attributes, and credentials. The properties hold the real values:
+
+```csharp
+var user = await permit.Users.GetAsync("john@permit.io");
+Console.WriteLine($"the text has the name: {user.ToString().Contains("Doe")}");
+Console.WriteLine($"the property has it: {user.LastName == "Doe"}");
+```
+
+```text
+the text has the name: False
+the property has it: True
+```
+
+`ToString()` still shows the key, so use keys that say nothing about a person if your logs must not have such data. A credential, such as the secret of an API key, has the type `Secret`. Read it with `Reveal()`. See [Redaction](/sdk/dotnet/configuration#redaction).
+
+## Next steps
+
+- [Sync a user with the .NET SDK](/sdk/dotnet/user/SyncUser).
+- [Permission checks with the .NET SDK](/sdk/dotnet/permission-checks).
+- [Bulk operations with the .NET SDK](/sdk/dotnet/bulk-operations).
+- [Facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp), to see a change in the next check.
+- [.NET SDK reference](https://permitio.github.io/permit-dotnet/): every service and its methods.

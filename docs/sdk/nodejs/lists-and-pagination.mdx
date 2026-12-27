@@ -1,0 +1,223 @@
+---
+sidebar_position: 1.07
+title: Lists and pagination in the Node.js SDK
+sidebar_label: Lists and pagination
+description: "Read one page or every page of a list with the Node.js SDK, count its items, filter it, and avoid a filter that lists everything."
+---
+
+A list method of the Permit.io Node.js SDK, such as `permit.api.users.list()`, returns one page. This reference is for Node.js and TypeScript developers who read users, tenants, role assignments, or other objects from backend code. It describes `permitio` 3.2.0.
+
+The examples assume a `Permit` client named `permit`, as set up in [Check permissions with the Node.js SDK](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client). Lists go to the Permit API and need no policy decision point (PDP).
+
+## Read one page \{#read-one-page}
+
+Every list takes `page` and `perPage`. This code reads the second page of 50 users:
+
+```ts
+const result = await permit.api.users.list({ page: 2, perPage: 50 });
+
+for (const user of result.data) {
+  console.log(user.key);
+}
+console.log(`${result.total_count} users on ${result.page_count} pages`);
+```
+
+For an environment with 51 users, the code prints the last user and the counts:
+
+```text
+user-51
+51 users on 2 pages
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `page` | `number` | `1` | The number of the page, from 1. |
+| `perPage` | `number` | `100` | The number of items on a page. |
+
+A page after the last one is empty, and isn't an error.
+
+### Page or array \{#result-shapes}
+
+Some lists resolve to a page object with the counts, and others to an array:
+
+| Result | Lists |
+|---|---|
+| An object with `data`, `total_count`, and `page_count` | `users`, `tenants.listTenantUsers()`, `groups`, `auditLogs`, `apiKeys`, `userInvites`, `accessRequests`, and every `listDetailed()` |
+| An array | `tenants`, `roles`, `resources`, `roleAssignments`, `resourceInstances`, `relationshipTuples`, `conditionSets`, `conditionSetRules`, `projects`, `environments`, `organizations`, `members`, `proxyConfigs`, `userAttributes`, and the actions, action groups, attributes, relations, and roles of a resource |
+
+`tenants`, `roles`, `resources`, and `roleAssignments` resolve to a page object too if you pass `includeTotalCount: true`. See [Count the items of a list](#counts).
+
+A list never resolves to `null`. An empty array and a page object are both true in JavaScript, so compare the length:
+
+```ts
+const editors = await permit.api.users.list({ role: "editor" });
+
+if (editors.data.length === 0) {
+  console.log("Nobody has the role editor");
+}
+```
+
+In an environment without an editor, the code prints:
+
+```text
+Nobody has the role editor
+```
+
+## Read every page \{#read-every-page}
+
+The SDK doesn't read the next page by itself. This generator asks for a page when the loop gets there, and stops after a page that isn't full:
+
+```ts title="src/every-item.ts"
+const PER_PAGE = 100;
+
+type Paging = { page: number; perPage: number };
+
+export async function* everyItem<T>(readPage: (paging: Paging) => Promise<T[]>) {
+  for (let page = 1; ; page += 1) {
+    const items = await readPage({ page, perPage: PER_PAGE });
+    yield* items;
+    if (items.length < PER_PAGE) return;
+  }
+}
+```
+
+Give it a function that reads one page. For a list with a page object, return its `data`:
+
+```ts
+import { everyItem } from "./every-item.js";
+
+let tenants = 0;
+for await (const tenant of everyItem((paging) => permit.api.tenants.list(paging))) {
+  if (tenant.key) tenants += 1;
+}
+console.log(`${tenants} tenants`);
+
+const emails: string[] = [];
+for await (const user of everyItem(async (paging) => (await permit.api.users.list(paging)).data)) {
+  if (user.email) emails.push(user.email);
+}
+console.log(emails);
+```
+
+For an environment with 103 tenants and 2 users, the code sends two requests for the tenants and one for the users, and prints:
+
+```text
+103 tenants
+[ 'john@permit.io', 'jane@permit.io' ]
+```
+
+- **An error in the middle.** A page that fails throws out of the loop. The items before it were already given to your code. An error never looks like the end of the list.
+- **A changing list.** When someone creates or deletes an item during the loop, other items can move to another page. The loop can then miss an item or give it twice. For a sync job, compare by key, and make each step safe to repeat.
+- **Deleting during a loop.** Collect the keys first, and delete after that. Otherwise each delete moves the rest of the list.
+- **Rate limits.** Each page counts toward the [API rate limits](/api/api-with-cli#rate-limiting). See [Wait when there are too many requests](/sdk/nodejs/errors-and-retries#rate-limits).
+- **Operation approvals.** A page of `permit.elements.operationApprovals.list()` can have fewer items than `perPage` and still not be the last. Read up to its `page_count`. See [Operation approvals](/sdk/nodejs/early-access#operation-approvals).
+
+## Page size limits \{#page-size}
+
+| List | Largest `perPage` |
+|---|---|
+| `permit.api.roleAssignments.list()` and `listDetailed()`, and `permit.api.users.getAssignedRoles()` | 1,000 |
+| All other lists | 100 |
+
+The SDK sends `perPage` as you give it. Above the limit, the Permit API answers with status 422, and the call throws a `PermitApiError`.
+
+Audit logs have a second limit: the Permit API serves only the first 10,000 logs of a list. See [Audit logs](/sdk/nodejs/environment-administration#audit-logs).
+
+## Count the items of a list \{#counts}
+
+`total_count` needs one request, whatever the length of the list:
+
+```ts
+const users = await permit.api.users.list({ perPage: 1 });
+console.log(`Users: ${users.total_count}`);
+
+const tenants = await permit.api.tenants.list({ perPage: 1, includeTotalCount: true });
+console.log(`Tenants: ${tenants.total_count}`);
+
+const tuples = await permit.api.relationshipTuples.listDetailed({ perPage: 1 });
+console.log(`Relationship tuples: ${tuples.total_count}`);
+```
+
+```text
+Users: 2
+Tenants: 3
+Relationship tuples: 0
+```
+
+Write `true` in the call, and not a variable of the type `boolean`. With a variable, TypeScript can't know the result, so its type is an array or a page object, and you have to ask with `Array.isArray()`.
+
+For role assignments and resource instances, `listDetailed()` has the counts and the details of the user, the tenant, and the role or the resource.
+
+## Filter a list \{#filters}
+
+Filters are options of the same call. Several filters all have to match:
+
+```ts
+const found = await permit.api.users.list({ search: "jane", role: "viewer" });
+console.log(found.data.map((user) => user.key));
+
+const assignments = await permit.api.roleAssignments.list({
+  tenant: "acme-corp",
+  role: ["admin", "editor"],
+});
+for (const assignment of assignments) {
+  console.log(`${assignment.user} is ${assignment.role}`);
+}
+```
+
+```text
+[ 'jane@permit.io' ]
+john@permit.io is editor
+```
+
+| List | Filters |
+|---|---|
+| `users` | `search` (in keys, emails, and names), `searchOperator` (`SearchOperator.Contains`, `Startswith`, or `Endswith`), `role` |
+| `tenants` | `search` (in keys and names) |
+| `tenants.listTenantUsers()` | `tenantKey` (required), `search`, `role` |
+| `roleAssignments` | `user`, `role`, `tenant` (one key or ID, or an array of up to 100), `resource`, `resourceInstance` |
+| `resources` | `search`, `typeAttributes`, `includeBuiltIn` (`true` adds the resources that Permit defines) |
+| `roles`, `conditionSets` | `search` |
+| `resourceInstances` | `tenant`, `resource`, `search` (an array of keys, without the resource type). `list()` also finds a part of a key. `listDetailed()` finds whole keys only. |
+| `relationshipTuples` | `tenant`, `subject`, `relation`, `object`, `subjectType`, `objectType` |
+| `groups` | `tenant`, `resource`, `search` |
+| `auditLogs` | See [Audit logs](/sdk/nodejs/environment-administration#audit-logs) |
+
+- **An array** matches any of its values.
+- **`role: ""`** in a list of users finds the users who have no role.
+- **`includeResourceInstanceRoles: true`** in a list of users adds the roles on single objects to each user.
+- **`resourceInstance`** is `type:key`, such as `document:report-7`. Name at most one tenant with it.
+- **`proxyFactsViaPdp`.** A container PDP older than 0.9.17 uses only the last value of an array. The call doesn't throw, and the list has too few items. Make one call for each value, or update the container.
+
+### A filter without a value lists everything \{#blank-filters}
+
+A filter that is `undefined` counts as left out, and so does an empty array. This matters when the value comes from a lookup that found nothing:
+
+```ts
+const managedTenants: string[] = [];
+
+const all = await permit.api.roleAssignments.list({ tenant: managedTenants });
+console.log(`Without a check: ${all.length}`);
+
+const managed =
+  managedTenants.length === 0
+    ? []
+    : await permit.api.roleAssignments.list({ tenant: managedTenants });
+console.log(`With a check: ${managed.length}`);
+```
+
+For somebody who manages no tenant, the first call returns the role assignments of every tenant, and the code prints:
+
+```text
+Without a check: 3
+With a check: 0
+```
+
+Check the value before the call, above all if the result is shown to a user or decides what your code deletes.
+
+## Related pages
+
+- [Manage users and roles with the Node.js SDK](/sdk/nodejs/users-and-roles)
+- [Bulk requests with the Node.js SDK](/sdk/nodejs/bulk-requests-examples)
+- [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries)
+- [Read the role assignments of a container PDP](/sdk/nodejs/container-pdp-queries#get-local-role-assignments)

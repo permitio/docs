@@ -1,0 +1,392 @@
+---
+sidebar_position: 1.4
+title: Permission checks with the Go SDK
+sidebar_label: Permission checks
+description: "Check one object or many, filter a slice, show what a user can do, and pass tenants, attributes, and a context to each check from Go."
+---
+
+The Permit.io Go SDK sends each permission check to a policy decision point (PDP). This page is for Go developers who need more than one `client.Check()` call, for example to guard a function, to filter a list, or to show the right buttons. It describes version 2 of the SDK, `github.com/permitio/permit-golang/v2`.
+
+The examples use a `client` from `permit.New()` and a `ctx` of type `context.Context`, and run inside a function that returns an `error`. See [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+
+| Question | Call | PDP |
+|---|---|---|
+| Can the user do this? | [`client.Check`](#check) | Any |
+| Which of these checks pass? | [`client.BulkCheck`](#bulk-check) | Any |
+| Which items of this slice can the user see? | [`permit.FilterObjects`](#filter-objects) | Any |
+| What can the user do? | [`client.UserPermissions`](#user-permissions) | Any |
+| In which tenants does the user have a role? | [`client.UserTenants`](/sdk/golang/container-pdp-queries#user-tenants) | Any |
+| Who can do this? | [`client.AuthorizedUsers`](/sdk/golang/container-pdp-queries#authorized-users) | Any |
+| In which tenants can the user do this? | [`client.AllTenantsCheck`](/sdk/golang/container-pdp-queries#all-tenants-check) | Container PDP only |
+| Can the user send this HTTP request? | [`client.CheckURL`](/sdk/golang/container-pdp-queries#check-url) | Container PDP only |
+| Which role assignments does the PDP hold? | [`client.LocalRoleAssignmentsAll`](/sdk/golang/container-pdp-queries#local-role-assignments) | Container PDP only |
+| An AuthZEN evaluation or search | [`client.AuthZEN`](/sdk/golang/authzen) | Any |
+
+Each call returns an `error` when it fails. A `false` or an empty result with a `nil` error always comes from the PDP. See [Errors of a check](#errors).
+
+"Container PDP only" means a PDP that you run yourself. See [Calls that each PDP serves](/sdk/golang/container-pdp-queries#pdp-support).
+
+## Check one object \{#check}
+
+`client.Check()` asks whether a user can do an action on a resource:
+
+```go
+john := permit.User{
+	Key:        "john@permit.io",
+	Attributes: map[string]any{"department": "finance"},
+}
+report := permit.Resource{Type: "document", Key: "report-7", Tenant: "acme-corp"}
+
+allowed, err := client.Check(ctx, john, "read", report)
+if err != nil {
+	return err
+}
+if allowed {
+	fmt.Println("John can read the report")
+} else {
+	fmt.Println("John can't read the report")
+}
+```
+
+When John has a role in the tenant `acme-corp` that grants `read` on `document`, the code prints:
+
+```text
+John can read the report
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | In an HTTP handler, pass `r.Context()`. A deadline in `ctx` replaces the [timeout](/sdk/golang/errors-and-retries#deadlines) of the call. |
+| `user` | `permit.User` | The user. `Key` is required. See [Fields of a user](#user-fields). |
+| `action` | `string` | The key of the action, such as `read`. |
+| `resource` | `permit.Resource` | The resource type or one object. `Type` is required. See [Fields of a resource](#resource-fields). |
+| `opts` | `...permit.CheckOption` | [`permit.WithDecisionContext()`](#context) passes a context. |
+
+### Name the object and the tenant \{#resource-forms}
+
+A resource is a type, such as `document`, or one object of a type, which Permit calls a resource instance:
+
+| Resource | What the check is about |
+|---|---|
+| `permit.Resource{Type: "document"}` | The resource type, in the default tenant |
+| `permit.Resource{Type: "document", Tenant: "acme-corp"}` | The resource type, in the tenant `acme-corp` |
+| `permit.Resource{Type: "document", Key: "report-7", Tenant: "acme-corp"}` | One resource instance, in the tenant `acme-corp` |
+
+A check of the type doesn't count the roles that the user has on single objects. If your policy has roles on resource instances, name the object.
+
+:::warning An empty Key or Tenant changes the question
+The SDK can't tell an empty field from a field that you left out. An empty `Key` turns the check of one object into a check of its type, and an empty `Tenant` into a check in the [default tenant](/sdk/golang/configuration#default-tenant). A role in that tenant can then allow an action that you meant to deny. When a key or a tenant comes from a variable, return an error for an empty value before you call `client.Check()`.
+:::
+
+The PDP counts the roles that the user has in the tenant you name, and doesn't check that the object belongs to it. With a wrong tenant, a role in that tenant can allow an object of another one. Take the tenant from the record of the object in your database, and not from the request of the user:
+
+```go
+john := permit.User{Key: "john@permit.io"}
+for _, tenant := range []string{"acme-corp", "globex"} {
+	allowed, err := client.Check(ctx, john, "read",
+		permit.Resource{Type: "document", Key: "report-7", Tenant: tenant})
+	if err != nil {
+		return err
+	}
+	fmt.Println(tenant, allowed)
+}
+```
+
+For a user who has a role in `acme-corp` only, the code prints:
+
+```text
+acme-corp true
+globex false
+```
+
+### Fields of a user \{#user-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `Key` | `string` | Required. The key of the user in Permit. |
+| `Attributes` | `map[string]any` | Attributes for attribute-based access control (ABAC) rules. The values can be any JSON values. |
+| `Email`, `FirstName`, `LastName` | `string` | Data about the user for your own policy code. To change what Permit stores, [update the user](/sdk/golang/user/Update). |
+
+### Fields of a resource \{#resource-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `Type` | `string` | Required. The key of the resource type. |
+| `Key` | `string` | The key of the object. Leave it out to ask about the type. |
+| `Tenant` | `string` | The key of the tenant. Leave it out for the default tenant of the client. |
+| `Attributes` | `map[string]any` | Attributes for ABAC rules. |
+| `Context` | `map[string]any` | Data about the resource for your own policy code. |
+
+A container PDP knows the attributes that Permit stores for users, tenants, and resource instances. Send only the attributes that Permit doesn't store, or that change with each request. The attributes of a check don't change what Permit has stored. The Cloud PDP doesn't evaluate ABAC rules: it denies a check that only such a rule allows, and returns no error.
+
+### Guard a function \{#guard}
+
+Do the work only after the check returned `true` and a `nil` error. This function deletes a report for a user:
+
+```go
+type Report struct{ ID, Tenant string }
+
+var ErrDenied = errors.New("permission denied")
+
+func deleteReport(ctx context.Context, client *permit.Client, userKey string, report Report) error {
+	if report.ID == "" || report.Tenant == "" {
+		return errors.New("the report has no ID or no tenant")
+	}
+	allowed, err := client.Check(ctx, permit.User{Key: userKey}, "delete",
+		permit.Resource{Type: "document", Key: report.ID, Tenant: report.Tenant})
+	if err != nil {
+		return fmt.Errorf("check permission: %w", err)
+	}
+	if !allowed {
+		return ErrDenied
+	}
+	// Delete the report from your own database here.
+	fmt.Println(userKey, "deleted", report.ID)
+	return nil
+}
+```
+
+The caller tells a denial from a failed check with `errors.Is`:
+
+```go
+report := Report{ID: "report-7", Tenant: "acme-corp"}
+for _, user := range []string{"jane@permit.io", "john@permit.io"} {
+	err := deleteReport(ctx, client, user, report)
+	switch {
+	case errors.Is(err, ErrDenied):
+		fmt.Println(user, "can't delete the report")
+	case err != nil:
+		fmt.Println("the report is not deleted:", err)
+	}
+}
+```
+
+When Jane has a role that grants `delete` and John doesn't, the code prints:
+
+```text
+jane@permit.io deleted report-7
+john@permit.io can't delete the report
+```
+
+When the PDP doesn't run, nobody deletes the report, and the code prints a line such as this one for each user:
+
+```text
+the report is not deleted: check permission: permit: is_allowed_allowed_post: POST /allowed: dial tcp 127.0.0.1:7766: connect: connection refused
+```
+
+For the same guard as HTTP middleware and as a gRPC interceptor, see [Check permissions in Go web frameworks](/sdk/golang/web-frameworks).
+
+## Check many permissions in one request \{#bulk-check}
+
+`client.BulkCheck()` sends different checks in one request, and returns the decisions in the order of the checks:
+
+```go
+john := permit.User{Key: "john@permit.io"}
+report := permit.Resource{Type: "document", Key: "report-7", Tenant: "acme-corp"}
+
+decisions, err := client.BulkCheck(ctx, []permit.CheckRequest{
+	{User: john, Action: "read", Resource: report},
+	{User: john, Action: "delete", Resource: report},
+})
+if err != nil {
+	return err
+}
+fmt.Println("read:", decisions[0], "delete:", decisions[1])
+```
+
+```text
+read: true delete: false
+```
+
+A `permit.CheckRequest` has the fields `User`, `Action`, `Resource`, and `Context`. The checks can have different users, actions, resources, and tenants.
+
+- **One decision for each check.** With a `nil` error, the slice has as many decisions as you sent checks. A reply with fewer or more decisions is an error that matches `permit.ErrMalformedDecision`.
+- **An error covers all checks.** When the call fails, the slice is `nil`, and you have no decision for any of the checks. Read `err` before you use an index.
+- **An argument error names the check.** For a user without a key, the error says `BulkCheck: checks[1].user`, and the SDK sends no request.
+- **An empty list.** For no checks, the SDK sends no request and returns an empty slice. A loop that looks for a denial finds none in an empty slice, so handle an empty list before you allow anything.
+- **Limits.** All the checks share one timeout. Split a list with thousands of checks. The Cloud PDP has a [rate limit](/concepts/pdp/cloud-pdp-capabilities#rate-limits) for bulk checks.
+
+## Filter a slice of objects \{#filter-objects}
+
+`permit.FilterObjects()` returns the items that the user can act on, with one request. It is a function of the package, not a method, and takes a slice of any type. Your function returns the check for each item:
+
+```go
+type report struct{ ID, Title, Tenant string }
+
+reports := []report{
+	{ID: "report-7", Title: "Budget", Tenant: "acme-corp"},
+	{ID: "report-8", Title: "Salaries", Tenant: "globex"},
+}
+reports = slices.DeleteFunc(reports, func(r report) bool { return r.ID == "" || r.Tenant == "" })
+readable, err := permit.FilterObjects(ctx, client, reports, func(r report) permit.CheckRequest {
+	return permit.CheckRequest{
+		User:     permit.User{Key: "john@permit.io"},
+		Action:   "read",
+		Resource: permit.Resource{Type: "document", Key: r.ID, Tenant: r.Tenant},
+	}
+})
+if err != nil {
+	return err
+}
+for _, r := range readable {
+	fmt.Println(r.Title)
+}
+```
+
+For a user who can read documents in `acme-corp` only, the code prints:
+
+```text
+Budget
+```
+
+The code leaves out a record without an ID or a tenant, because [an empty field changes the question](#resource-forms): the PDP checks such a record as a type, or in the default tenant.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | The context of the request. |
+| `c` | `*permit.Client` | The client. |
+| `items` | `[]T` | The items to filter, such as records of your database. |
+| `check` | `func(item T) permit.CheckRequest` | Returns the check of one item. The SDK calls it once for each item, in order. |
+| `opts` | `...permit.CheckOption` | [`permit.WithDecisionContext()`](#context) passes a context that all the checks share. |
+
+The function returns a new slice with your own items, in the order of `items`. When the call fails, it returns `nil` and an error, and never a part of the list. For an empty slice, it returns an empty slice and sends no request.
+
+Split a long slice with `slices.Chunk`, and join the results:
+
+```go
+keys := make([]string, 1200)
+for i := range keys {
+	keys[i] = fmt.Sprintf("report-%d", i)
+}
+var readable []string
+for chunk := range slices.Chunk(keys, 500) {
+	part, err := permit.FilterObjects(ctx, client, chunk, func(key string) permit.CheckRequest {
+		return permit.CheckRequest{
+			User:     permit.User{Key: "john@permit.io"},
+			Action:   "read",
+			Resource: permit.Resource{Type: "document", Key: key, Tenant: "acme-corp"},
+		}
+	})
+	if err != nil {
+		return err
+	}
+	readable = append(readable, part...)
+}
+fmt.Println(len(readable), "of", len(keys))
+```
+
+For a user who can read every report, the code sends three requests and prints:
+
+```text
+1200 of 1200
+```
+
+Filter after you read a page of records from your database, and not the whole table. For lists that are too large for this, see [Data filtering](/how-to/enforce-permissions/data-filtering).
+
+## Show what a user can do \{#user-permissions}
+
+`client.UserPermissions()` returns the permissions and the roles of a user, by object. Use it to show or hide parts of a user interface:
+
+```go
+const tenant = "acme-corp"
+
+permissions, err := client.UserPermissions(ctx, permit.User{Key: "john@permit.io"},
+	permit.WithTenants(tenant))
+if err != nil {
+	return err
+}
+inTenant := permissions["__tenant:"+tenant].Permissions
+fmt.Println("show the edit button:", slices.Contains(inTenant, "document:update"))
+fmt.Println("show the delete button:", slices.Contains(inTenant, "document:delete"))
+```
+
+For a user with the role `editor` in the tenant, the code prints:
+
+```text
+show the edit button: true
+show the delete button: false
+```
+
+A key of the map names the object: `__tenant:acme-corp` stands for a whole tenant, and `document:report-7` for one resource instance. When an object has no entry, Go gives an empty `permit.ObjectPermissions`, so the code needs no other check. The fields are:
+
+| Field | Type | Description |
+|---|---|---|
+| `Permissions` | `[]string` | The permissions, as `<resource_type>:<action>`. |
+| `Roles` | `[]string` | The keys of the roles of the user on the object, or `nil` when the reply has none. |
+| `Tenant` | `*permit.TenantDetails` | The tenant, with `Key` and `Attributes`, or `nil` when the reply has none. |
+| `Resource` | `*permit.ResourceDetails` | The resource instance, with `Type`, `Key`, and `Attributes`. `nil` for the permissions in a tenant, and when the reply has none. |
+
+These options narrow the result. Each needs at least one key, and an option without keys returns an error that matches `permit.ErrInvalidConfig`, so an empty list never returns everything:
+
+| Option | Returns only the permissions |
+|---|---|
+| `permit.WithTenants("acme-corp")` | In these tenants |
+| `permit.WithResources("document:report-7")` | On these resource instances |
+| `permit.WithResourceTypes("document")` | On objects of these types. The type of a tenant is `__tenant`. |
+
+The result is for the user interface, and `permit.WithTenants()` only narrows it. Call `client.Check()` again on the server before you do the work. To include what ABAC rules grant, see [Get a user's permissions with a context](/sdk/golang/container-pdp-queries#user-permissions).
+
+## Pass a context \{#context}
+
+A context is extra data for [custom policy code](/integrations/gitops/custom_policy/), such as the IP address of a request. `permit.WithDecisionContext()` gives it to a call:
+
+```go
+allowed, err := client.Check(ctx, permit.User{Key: "john@permit.io"}, "read",
+	permit.Resource{Type: "document", Tenant: "acme-corp"},
+	permit.WithDecisionContext(map[string]any{"ip": "192.0.2.7"}))
+if err != nil {
+	return err
+}
+fmt.Println(allowed)
+```
+
+The PDP gets `"context": {"ip": "192.0.2.7"}` next to the user, the action, and the resource. For an ABAC rule, send the value in the `Attributes` of the user or the resource.
+
+In `client.BulkCheck()` and `permit.FilterObjects()`, the option gives all the checks a shared context. The SDK merges the `Context` of each check over it, and the value of the check wins:
+
+```go
+john := permit.User{Key: "john@permit.io"}
+document := permit.Resource{Type: "document", Tenant: "acme-corp"}
+
+decisions, err := client.BulkCheck(ctx,
+	[]permit.CheckRequest{
+		{User: john, Action: "read", Resource: document},
+		{User: john, Action: "update", Resource: document,
+			Context: map[string]any{"network": map[string]any{"vpn": true}}},
+	},
+	permit.WithDecisionContext(map[string]any{"network": map[string]any{"ip": "192.0.2.7"}}),
+)
+if err != nil {
+	return err
+}
+fmt.Println(decisions)
+```
+
+The first check gets `{"network": {"ip": "192.0.2.7"}}`, and the second `{"network": {"ip": "192.0.2.7", "vpn": true}}`. The SDK merges only values of the type `map[string]any`. A map of another type, such as `map[string]string`, replaces the shared value.
+
+When a call gets the option more than once, the last one wins, and the contexts aren't merged.
+
+## Errors of a check \{#errors}
+
+| Error | Cause |
+|---|---|
+| Matches `permit.ErrInvalidConfig` | The user has no `Key`, the resource has no `Type`, or an option isn't valid. The SDK sends no request. |
+| A `*permit.Error` with `StatusCode` `0` | No PDP answers at the PDP URL. |
+| Matches `context.DeadlineExceeded` | The PDP didn't answer before the timeout or the deadline of `ctx`. |
+| Matches `permit.ErrUnauthorized` or `permit.ErrForbidden` | The PDP doesn't accept the API key. Start the PDP container with the API key of the client. |
+| A `*permit.Error` with `StatusCode` `500` or another error status | The PDP answered with an error, for example because it hasn't loaded its policy yet. See [Error statuses](/sdk/golang/troubleshooting#statuses). |
+| Matches `permit.ErrContainerPDPOnly` | The client uses the Cloud PDP for a call that only a container PDP serves. |
+| Matches `permit.ErrRateLimited` | Too many requests, after the retries. |
+| Matches `permit.ErrMalformedDecision` | The PDP answered, and the reply holds no decision. |
+
+No error is a permission. The `bool` is `false` with every error, but an answer such as "access denied" hides the failure from you. Log the error, and answer as in [A failed check is not a denial](/sdk/golang/errors-and-retries#check-errors). The SDK sends a failed check again before it returns the error, because a check changes nothing. See [Retries](/sdk/golang/errors-and-retries#retries).
+
+If a check returns `false` and you expect `true`, see [A check returns false](/sdk/golang/troubleshooting#denied).
+
+## Next steps
+
+- [Check permissions in Go web frameworks](/sdk/golang/web-frameworks).
+- [Query a container PDP with the Go SDK](/sdk/golang/container-pdp-queries).
+- [Handle errors and retries in the Go SDK](/sdk/golang/errors-and-retries).
+- [Test Go code that checks permissions](/sdk/golang/testing).
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).

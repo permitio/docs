@@ -1,0 +1,330 @@
+---
+sidebar_position: 9
+title: Troubleshoot the Python SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of an error message or a wrong decision in the Python SDK: no reply from the PDP, status 401 to 500, a check that returns False, a check that always allows, and old data."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Find the message or the symptom that you see, with its cause and its fix. This reference is for Python developers whose call to Permit.io raises an error, or whose permission check gives another result than expected. It describes version 4 of the `permit` package.
+
+## Find the failing part \{#find-the-cause}
+
+An application talks to two servers: the Permit API, which stores your data, and the policy decision point (PDP), which answers the checks. This program asks both:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+# permit_doctor.py
+import asyncio
+import os
+from importlib.metadata import version
+
+from permit import Permit, PermitError
+
+
+async def main() -> None:
+    async with Permit(
+        token=os.environ["PERMIT_API_KEY"],
+        pdp=os.environ.get("PERMIT_PDP_URL", "http://localhost:7766"),
+        pdp_timeout=5,
+        api_timeout=10,
+    ) as permit:
+        print("permit", version("permit"), "with", permit.config.api_url, "and", permit.config.pdp)
+        try:
+            users = await permit.api.users.list(per_page=1)
+            print("API: the environment of the key has", users.total_count, "users")
+        except PermitError as error:
+            print(f"API: {type(error).__name__}: {error}")
+        try:
+            print("PDP: the decision is", await permit.check("john@permit.io", "read", "document"))
+        except PermitError as error:
+            print(f"PDP: {type(error).__name__}: {error}")
+
+
+asyncio.run(main())
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+# permit_doctor.py
+import os
+from importlib.metadata import version
+
+from permit import PermitError
+from permit.sync import Permit
+
+
+def main() -> None:
+    with Permit(
+        token=os.environ["PERMIT_API_KEY"],
+        pdp=os.environ.get("PERMIT_PDP_URL", "http://localhost:7766"),
+        pdp_timeout=5,
+        api_timeout=10,
+    ) as permit:
+        print("permit", version("permit"), "with", permit.config.api_url, "and", permit.config.pdp)
+        try:
+            users = permit.api.users.list(per_page=1)
+            print("API: the environment of the key has", users.total_count, "users")
+        except PermitError as error:
+            print(f"API: {type(error).__name__}: {error}")
+        try:
+            print("PDP: the decision is", permit.check("john@permit.io", "read", "document"))
+        except PermitError as error:
+            print(f"PDP: {type(error).__name__}: {error}")
+
+
+main()
+```
+
+</TabItem>
+</Tabs>
+
+Run it where your application runs, with the same environment variables. When both servers answer, it prints lines like these:
+
+```text
+permit 4.0.1 with https://api.permit.io and http://localhost:7766
+API: the environment of the key has 2 users
+PDP: the decision is True
+```
+
+- **The first line** shows the addresses that the client uses. The SDK reads no environment variables, so your code has to pass them. See [Configure the Python SDK](/sdk/python/configuration#settings).
+- **An error in the line `API`** means that the API key or the way to the Permit API is wrong. See [Errors of the Permit API](#api-errors).
+- **An error in the line `PDP`** has its explanation in [No answer from the PDP](#no-reply) or [The PDP refuses the check](#pdp-statuses).
+- **The decision is `False`,** and you expected `True`. See [A check returns False](#denied).
+
+To see each request and each answer, [turn on the logs of the SDK](/sdk/python/configuration#logs).
+
+## No answer from the PDP \{#no-reply}
+
+`permit.check()` raises a `PermitConnectionError` when it gets no decision. When nothing listens at the address, the message starts like this:
+
+```text
+Permit SDK got error: Cannot connect to host localhost:7766 ssl:default [Connect call failed ('127.0.0.1', 7766)],
+and cannot connect to the PDP container, please check your configuration and make sure it's running at http://localhost:7766 and accepting requests.
+```
+
+| Text in the message | Cause | Fix |
+|---|---|---|
+| `Connect call failed` | Nothing listens at this address and port. | Start the PDP, and compare the port with the one that `docker ps` shows. See [Run the PDP](/overview/run-pdp). |
+| `Connect call failed`, and your application runs in a container | `localhost` is the container of the application. | Use the name of the PDP container in the Docker network and its internal port, such as `http://permit-pdp:7000`. |
+| `Name or service not known` or `nodename nor servname provided` | The host name doesn't exist, or DNS can't find it from this machine. | Check the host name in the setting `pdp`. |
+| `CERTIFICATE_VERIFY_FAILED` | The server has a certificate that this machine doesn't trust. | Pass an `ssl_context` with your certificate authority. See [Trust a private certificate authority](/sdk/python/configuration#tls). |
+| `permit.check() timed out after 1 s waiting for the PDP` | The server accepted the connection and didn't answer within `pdp_timeout`. | Read the logs of the PDP. For the limits, see [Timeouts](/sdk/python/configuration#timeouts). |
+| `running at localhost:7766`, without `http://` | The address has no scheme. | Set `pdp` to `http://localhost:7766`. |
+
+If a check waits for minutes and then fails, the client has no `pdp_timeout`. The default is 300 seconds.
+
+:::warning No answer is not a denial, and never a permission
+`permit.check()` raises when the PDP can't be reached. Code that catches the error and goes on opens access. See [Deny access when a check fails](/sdk/python/errors-and-retries#deny-on-failure).
+:::
+
+## The PDP refuses the check \{#pdp-statuses}
+
+These errors are a `PermitConnectionError` too. The message has the status and the body of the answer:
+
+| Text in the message | Cause | Fix |
+|---|---|---|
+| `unexpected status code: 401`, or the same with 403 | The PDP runs with the API key of another environment, or with an old one. | Start the PDP with the API key that the client has. |
+| `unexpected status code: 500` | A container that has started hasn't loaded its policy yet, or the PDP failed. | Wait for the [health check](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints). If the error stays, read the logs of the container. |
+| `Permit SDK got an error: 501` | The Cloud PDP can't evaluate this check, for example because it needs attribute-based access control (ABAC) rules. | Use a container PDP. See [Calls that each PDP serves](/sdk/python/container-pdp-queries#pdp-support). |
+| `which only the container PDP serves` | The client uses the Cloud PDP for a call that it doesn't have. | Set `pdp` to a container PDP. |
+| `the answer is not a JSON object whose "allow" is true or false` | Another program listens at the address, or a proxy changed the answer. | Open the address with `curl`, and check the port of the PDP. |
+
+## Errors of the Permit API \{#api-errors}
+
+A call of `permit.api` raises one of these errors. The message has the text of the API, and often a request ID:
+
+| Error | Text in the message | Cause and fix |
+|---|---|---|
+| `PermitApiError` | `401 API Error` | The Permit API doesn't accept the API key. Copy the key again, and check that no space or line break is at its end. |
+| `PermitContextError` | `requires an API Key with access level` | The call needs a project or organization API key. See [API key levels](/sdk/python/environment-administration#api-key-levels). |
+| `PermitContextError` | `requires an api context of ENVIRONMENT` | The API key belongs to a project or to the organization. [Select an environment](/sdk/python/environment-administration#select-an-environment). |
+| `PermitContextChangeError` | `You cannot set an SDK context` | The client hasn't made an API call yet, or the key has no access to this environment. Make one call before you set the context, such as `permit.api.environments.list("my-project")`. |
+| `PermitApiDetailedError` | Status 403 in `status_code` | The key has the level and not the access, for example a key that can only read. |
+| `PermitNotFoundError` | `Error (NOT_FOUND)` | No object has this key in the environment of the API key. Compare the key and the environment with the Permit dashboard. |
+| `PermitApiError` | `404 API Error: {'detail': 'Not Found'}` | The setting `api_url` has a wrong path. Remove it to use the default. |
+| `PermitAlreadyExistsError` | `Error (DUPLICATE_ENTITY)` | An object with this key exists. Update it. For users, call [`users.sync()`](/sdk/python/user/sync), which creates or updates. |
+| `PermitValidationError` | `(value_error.extra)` | The dictionary has a field that the API doesn't know, for example a misspelled name. The line before it names the field. |
+| `PermitApiError` | `429 API Error` | Too many requests. Wait, and repeat the call. See [Repeat a request](/sdk/python/errors-and-retries#retries). |
+| `PermitApiDetailedError` | Status 424 in `status_code` | The change is saved, and it didn't reach the PDP in time. See [Send facts through the PDP](/sdk/python/configuration#facts-via-pdp). |
+| `PermitConnectionError` | `Cannot connect to host api.permit.io` | This machine can't reach the Permit API. The SDK ignores `HTTP_PROXY` and `HTTPS_PROXY`. |
+
+## A check returns False \{#denied}
+
+`False` is a decision: the PDP got the check, and no rule allows it. This code shows which roles Permit stores for the user, and which permissions the PDP knows:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+user = "jane@permit.io"
+
+for found in await permit.api.users.get_assigned_roles(user):
+    print(f"Permit: {found.role} on {found.resource_instance or found.tenant}")
+
+permissions = await permit.get_user_permissions(user)
+for name, entry in permissions.items():
+    print(f"PDP: {name} allows {', '.join(entry['permissions'])}")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+user = "jane@permit.io"
+
+for found in permit.api.users.get_assigned_roles(user):
+    print(f"Permit: {found.role} on {found.resource_instance or found.tenant}")
+
+permissions = permit.get_user_permissions(user)
+for name, entry in permissions.items():
+    print(f"PDP: {name} allows {', '.join(entry['permissions'])}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+Permit: viewer on acme-corp
+PDP: __tenant:acme-corp allows document:read
+```
+
+| What you see | Cause | Fix |
+|---|---|---|
+| No line with `Permit:` | The user has no role, or the role belongs to another user key, such as an email in place of an ID. | [Assign the role](/sdk/python/user/assign-role) to the key that your check sends. |
+| A role in another tenant than the check | A check without a tenant asks about the tenant `default`. | Name the tenant: `{"type": "document", "tenant": "acme-corp"}`. |
+| `Permit:` has the role, and `PDP:` has nothing | The PDP doesn't have the change yet, or it runs with the API key of another environment. | Wait a few seconds, and run the code again. Then compare the API keys. See [A change has no effect](#old-data). |
+| `PDP:` doesn't have the action | The role doesn't grant it, or the check has another spelling, such as `Read` in place of `read`. | Correct the role in the Policy Editor, or the action in the check. |
+| `PDP:` has the permission, and the check still returns `False` | The check names another resource type, instance, or tenant. | Compare the check with the entry in the audit log, and your dictionary with [the fields of a resource](/sdk/python/permission-checks#resource-fields). |
+| The permission comes from an attribute rule | The Cloud PDP doesn't evaluate ABAC rules. | Use a container PDP. See [Include ABAC rules in a query](/sdk/python/container-pdp-queries#abac). |
+
+The **Audit Log** screen of the Permit dashboard shows each check with its user, action, resource, tenant, and decision. With [Debug Mode](/how-to/use-audit-logs/debug-mode) on, the entry of a denied check also has a code. Each code has a page with its fix:
+
+| Code | Meaning |
+|---|---|
+| [`user_not_synced`](/how-to/use-audit-logs/errors/user_not_synced) | Permit has no user with this key. |
+| [`no_such_tenant`](/how-to/use-audit-logs/errors/no_such_tenant) | The environment has no tenant with this key. |
+| [`no_such_resource`](/how-to/use-audit-logs/errors/no_such_resource), [`no_such_action`](/how-to/use-audit-logs/errors/no_such_action) | The policy doesn't have this resource type, or the resource doesn't have this action. |
+| [`no_user_roles`](/how-to/use-audit-logs/errors/no_user_roles) | The user has no role. |
+| [`no_role_in_tenant`](/how-to/use-audit-logs/errors/no_role_in_tenant) | The user has a role in another tenant only. |
+| [`no_permission`](/how-to/use-audit-logs/errors/no_permission) | No role of the user grants the action. |
+| [`cloud_pdp_not_supporting_abac`](/how-to/use-audit-logs/errors/cloud_pdp_not_supporting_abac) | The policy has ABAC rules, and the check went to the Cloud PDP. |
+
+If your check isn't in the audit log, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+
+## A check always allows \{#always-allowed}
+
+If every user gets access, look for these mistakes in your code:
+
+| Mistake | Why it allows everybody | Fix |
+|---|---|---|
+| `if permit.check(...)` with the asyncio client | Without `await`, the call returns a coroutine, which always counts as true. The log has `RuntimeWarning: coroutine 'Permit.check' was never awaited`. | Write `if await permit.check(...)`. See [Find a check without await](/sdk/python/testing#unawaited). |
+| `except Exception:` around the check, and then the action | An error of the PDP opens access. | [Deny access when a check fails](/sdk/python/errors-and-retries#deny-on-failure). |
+| `all(await permit.bulk_check(checks))` with an empty list | `all([])` is `True`. | Handle an empty list first. See [Check many permissions in one request](/sdk/python/permission-checks#bulk-check). |
+
+If a check allows an object of another tenant, look at the tenant that your code sends. The PDP doesn't compare it with the tenant of the stored object. Take the tenant from the record of the object, and not from the request of the user. If the record has no tenant, deny the request, because the check would ask about the default tenant. See [Name the tenant](/sdk/python/permission-checks#tenant).
+
+## A change has no effect \{#old-data}
+
+You assign a role, and the next check still returns `False`. The Permit API saves the change first, and the PDP gets it a moment later. If your program checks right after a write, send the write through a container PDP and wait for it:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import Permit
+
+permit = Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766", proxy_facts_via_pdp=True)
+
+with permit.wait_for_sync(timeout=10, policy="fail") as synced:
+    await synced.api.users.assign_role(
+        {"user": "jane@permit.io", "role": "editor", "tenant": "acme-corp"}
+    )
+print(await permit.check("jane@permit.io", "write", {"type": "document", "tenant": "acme-corp"}))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit.sync import Permit
+
+permit = Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766", proxy_facts_via_pdp=True)
+
+with permit.wait_for_sync(timeout=10, policy="fail") as synced:
+    synced.api.users.assign_role(
+        {"user": "jane@permit.io", "role": "editor", "tenant": "acme-corp"}
+    )
+print(permit.check("jane@permit.io", "write", {"type": "document", "tenant": "acme-corp"}))
+```
+
+</TabItem>
+</Tabs>
+
+```text
+True
+```
+
+If the PDP doesn't have the change after minutes, its connection to Permit is broken, or it runs with the API key of another environment. Read the logs of the container, and compare the API keys.
+
+## Mistakes with asyncio and the sync client \{#asyncio}
+
+| Message | Cause | Fix |
+|---|---|---|
+| `coroutine 'Permit.check' was never awaited` | A check has no `await`, so it lets everybody in. | Add `await`. |
+| `object bool can't be used in 'await' expression`, or `'bool' object can't be awaited` from Python 3.14 on | The code awaits the sync client. | Import `Permit` from `permit`, or remove `await`. |
+| `permit.sync.Permit is a blocking client` | `async with` got the sync client. | Import `Permit` from `permit`, or use `with`. |
+| `'Permit' object does not support the context manager protocol` | `with` got the asyncio client. | Use `async with`. |
+| `asyncio.run() cannot be called from a running event loop` | The code runs in a notebook or in an `async def` function, where a loop runs already. | Await the call without `asyncio.run()`. |
+| `Unclosed client session` | The program ended without closing the client. | See [Close the client](/sdk/python/configuration#close). |
+
+## Mistakes in the call \{#arguments}
+
+With these errors, the SDK sent no request:
+
+| Message | Fix |
+|---|---|
+| `KeyError: 'PERMIT_API_KEY'` | The environment variable isn't set in this process. A variable in your shell doesn't reach a container or a service that starts on its own. |
+| `1 validation error for PermitConfig`, for `token` | The API key is `None` or missing. Read it with `os.environ["PERMIT_API_KEY"]`, which fails with the name of the variable. |
+| `'str' object has no attribute 'proxy_facts_via_pdp'` | The API key was passed without its name. Write `Permit(token=...)`. |
+| `pdp holds an '@'` | Remove the user name and the password from the URL. |
+| `argument after ** must be a mapping, not int` | The user of a check is a number. Convert the ID: `str(user.id)`. The same text with `NoneType` means that your code has no user. Deny access, and don't check. |
+| `permit.check() got invalid resource string: a:b:c` | Write the resource as a dictionary with `type` and `key`. |
+| `1 validation error for ResourceInput`, for `type` | The dictionary of the resource has no `type`. |
+| `user_key must not be empty, '.' or '..', nor have a '/'` | A key in the path of a request can't have these characters. Use the ID of the object, or another key. |
+| `Missing required argument` and `Unexpected keyword argument` | The call takes one dictionary, such as `assign({"user": ..., "role": ..., "tenant": ...})`. |
+| `value is not a valid email address` | Correct the email, or leave the field out. |
+
+A `pydantic.ValidationError` names the argument by its position: `1.email` is the field `email` of the first argument. For how to read it, see [Mistakes in the call](/sdk/python/errors-and-retries#argument-errors).
+
+## The package doesn't install or import \{#install}
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| pip installs version 3 or older | The Python version is older than 3.11. | Use Python 3.11 or later, or [stay on version 3](/sdk/python/usage-example#stay-on-3x). |
+| pip reports a conflict of `pydantic` | Another package needs pydantic 1. | Update that package. Version 4 of the SDK needs pydantic 2.10 or later. |
+| `cannot import name 'PermitException'`, or `object has no attribute 'get_user'` | The code uses names of version 3. | See [Upgrade the Python SDK from version 3 to 4](/sdk/python/upgrade-from-v3). |
+| `No module named 'permit'` | The program runs with another Python than the one that has the package. | Run `python -m pip show permit` with the Python of your program. |
+
+## Get help \{#support}
+
+Send these to [Permit support](https://io.permit.io/slack), or add them to an [issue of the Python SDK](https://github.com/permitio/permit-python/issues):
+
+- The class and the message of the error. It can repeat a value that you sent, such as an email, so read it before you post it in public.
+- The request ID, which is in the message, and in `id` of a `PermitApiDetailedError`. Permit finds the request by this ID.
+- The output of [`permit_doctor.py`](#find-the-cause), and the versions of Python and the PDP container.
+
+Don't send your API key, and don't send logs of the level `debug` without reading them first.
+
+## Next steps
+
+- [Handle errors and retries in the Python SDK](/sdk/python/errors-and-retries)
+- [Configure the Python SDK](/sdk/python/configuration)
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

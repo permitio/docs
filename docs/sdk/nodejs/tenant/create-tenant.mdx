@@ -1,14 +1,17 @@
 ---
 title: Create a tenant with the Node.js SDK
 sidebar_label: Create a tenant
-description: "Create a tenant, with optional attributes, in a Permit.io environment with the Node.js SDK."
+description: "Create a tenant, with optional attributes, in a Permit.io environment with the Node.js SDK, and give its first user a role."
 ---
 
 `permit.api.tenants.create()` creates a tenant in the Permit.io environment that your Node.js SDK client is connected to. A tenant is an isolated group of users and resources, such as one customer organization in a multi-tenant app. This reference is for backend developers who create tenants from code, for example when a customer signs up.
 
+Each environment starts with one tenant, `default`.
+
 ## Prerequisites
 
-- A `permit` client created with an API key for the environment. See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client) and [Get your API key](/overview/get-api-key).
+- The `permitio` package, version 3 or later, and the `PERMIT_API_KEY` environment variable with your [environment API key](/overview/get-api-key). See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- An ES module for the examples, because they use `await` outside a function: a `.ts` file with `"type": "module"` in `package.json`, or an `.mjs` file.
 
 ## Method signature
 
@@ -16,7 +19,7 @@ description: "Create a tenant, with optional attributes, in a Permit.io environm
 |---|---|
 | `permit.api.tenants.create` | `create<Attributes extends object = object>(tenantData: TenantCreate): Promise<TenantRead<Attributes>>` |
 
-In TypeScript, pass a type argument to type the `attributes` of the result, for example `permit.api.tenants.create<{ plan: string }>(tenant)`. The SDK doesn't check the attribute values at run time.
+In TypeScript, pass a type argument to type the `attributes` of the result, for example `permit.api.tenants.create<{ tier: string }>(tenant)`. The SDK doesn't check the values at run time. See [TypeScript types for attribute values](/sdk/nodejs/user/user-attributes-and-invites#attribute-types).
 
 `permit.api.createTenant()` is deprecated in version 2.x, and version 3.0 removes it. Call `permit.api.tenants.create()` instead. See [Upgrading from 2.x](/sdk/nodejs/quickstart-nodejs#upgrading-from-2x).
 
@@ -26,31 +29,109 @@ The method takes one argument: a `TenantCreate` object. Pass the object itself, 
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `key` | `string` | Yes | Unique, URL-friendly identifier of the tenant (a slug). Use the key in permission checks and later API calls. |
+| `key` | `string` | Yes | Unique identifier of the tenant: ASCII letters, digits, `-`, and `_`. Use the key in permission checks and later API calls. You can't change it later. |
 | `name` | `string` | Yes | Display name of the tenant. |
-| `description` | `string` | No | Longer description of the tenant. |
-| `attributes` | `object` | No | Tenant attributes that attribute-based access control (ABAC) policies can evaluate. |
+| `description` | `string` or `null` | No | Longer description of the tenant. |
+| `attributes` | `object` or `null` | No | Tenant attributes that attribute-based access control (ABAC) policies can evaluate. |
+
+A tenant key can't hold a dot, a space, or an `@`. If your customers have a domain as their ID, turn `acme.com` into a key such as `acme-com`, and keep the domain as an attribute.
 
 ## Example
 
-Create a tenant with the key `acme`.
+```ts
+import { Permit } from "permitio";
 
-```js
-const response = await permit.api.tenants.create({
-  key: "acme",
-  name: "Acme",
+const permit = new Permit();
+
+const tenant = await permit.api.tenants.create<{ tier: string; seats: number }>({
+  key: "initech",
+  name: "Initech",
+  description: "Customer since 2026",
+  attributes: { tier: "gold", seats: 25 },
 });
+
+console.log(`${tenant.key}: ${tenant.name}`);
+console.log("Seats:", tenant.attributes?.seats);
 ```
+
+```text
+initech: Initech
+Seats: 25
+```
+
+The next examples use the same `permit` client.
+
+## Give the first user a role in the tenant \{#first-user}
+
+A tenant has no users at the start. Sync the user who signed up, and assign a role in the tenant:
+
+```ts
+const user = "jane@permit.io";
+
+await permit.api.tenants.create({ key: "initech", name: "Initech" });
+await permit.api.users.sync({ key: user, email: user });
+await permit.api.users.assignRole({ user, role: "admin", tenant: "initech" });
+
+const { data } = await permit.api.tenants.listTenantUsers({ tenantKey: "initech" });
+console.log(data.map(({ key }) => key));
+```
+
+```text
+[ 'jane@permit.io' ]
+```
+
+## Create a tenant that may exist \{#existing-tenant}
+
+`permit.api.tenants.create()` throws when the key is taken, also when the existing tenant is the same in every field. A signup that can run twice handles it like this:
+
+```ts
+import { ApiErrorCode, PermitApiError } from "permitio";
+
+try {
+  await permit.api.tenants.create({ key: "acme-corp", name: "Acme Corp" });
+} catch (error) {
+  if (error instanceof PermitApiError && error.errorCode === ApiErrorCode.DuplicateEntity) {
+    const tenant = await permit.api.tenants.get("acme-corp");
+    console.log("Exists since before:", tenant.name);
+  } else {
+    throw error;
+  }
+}
+```
+
+```text
+Exists since before: Acme Corp
+```
+
+:::warning Take the tenant key from your own database
+Status `409` doesn't say who created the tenant. If a visitor can choose the tenant key, the visitor can enter the key of another customer. Code that goes on after the error and assigns a role, as in [Give the first user a role in the tenant](#first-user), then gives the visitor access to that customer's tenant.
+:::
 
 ## Return value
 
-The method resolves to a `TenantRead` object: the fields you sent, plus `id`, `organization_id`, `project_id`, `environment_id`, `created_at`, `updated_at`, and `last_action_at`. The `description` and `attributes` fields can be `null`.
+The method resolves to a `TenantRead` object: the fields you sent, plus `id`, `organization_id`, `project_id`, `environment_id`, `created_at`, `updated_at`, and `last_action_at`. [Get a tenant](/sdk/nodejs/tenant/get-tenant#tenant-fields) describes each field.
 
-If the Permit API returns an error status code, `permit.api.tenants.create()` throws a `PermitApiError`.
+## Errors
+
+| Error | Cause |
+|---|---|
+| `PermitApiError` with `status` `409` | A tenant with this key exists. |
+| `PermitApiError` with `status` `422` | A field failed the validation of the Permit API, such as a dot in the key. `validationErrors` names the fields. |
+| `PermitApiError` without a `status` | No answer arrived, and the change can be made all the same. `code` holds the reason, such as `ECONNRESET`. |
+| `PermitApiError` with `status` `401` or `403` | The API key has no access to the environment. |
+| `PermitContextError` | The SDK can't read what the API key gives access to, and doesn't send the call. The key is wrong, the Permit API can't be reached, or the key is for a project or an organization and no [environment is selected](/sdk/nodejs/environment-administration#select-an-environment). |
+
+The SDK never sends `create()` a second time by itself. After an error without a `status`, or with a `status` of `500` or higher, the tenant can exist already. A second `create()` then throws with `status` `409`, which the example above handles.
+
+The SDK also writes one log line at the `error` level for each request that fails. The outputs on this page leave it out. See [Logging](/sdk/nodejs/configuration#logging) and [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries).
+
+A policy decision point (PDP) gets the tenant a moment after `create()` resolves. To wait until a container PDP has it, see [Wait for one write](/how-to/manage-data/local-facts-uploader#operation-specific-configuration).
 
 ## Related pages
 
 - [Update a tenant with the Node.js SDK](/sdk/nodejs/tenant/update-tenant)
 - [List tenants with the Node.js SDK](/sdk/nodejs/tenant/list-tenants)
+- [Add a user to a tenant with the Node.js SDK](/sdk/nodejs/tenant/add-tenant-user)
+- [Create tenants in bulk](/sdk/nodejs/bulk-requests-examples#bulk-create-tenants)
 - [Multi-tenant authorization](/concepts/multi-tenant-authorization)
 - [Create tenant API endpoint](https://api.permit.io/v2/redoc#tag/Tenants/operation/create_tenant)

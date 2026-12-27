@@ -1,10 +1,12 @@
 ---
 title: List users with the Java SDK
 sidebar_label: permit.users().list()
-description: "Reference for permit.users().list() in the Java SDK: signatures of list() and all(), filters and pages, example, return value, and exceptions."
+description: "Reference for permit.users().list() and all() in the Java SDK, which read the users of an environment by page or in one loop."
 ---
 
-`permit.users().list()` fetches one page of the users in your Permit environment, and `permit.users().all()` reads every page. This reference is for Java developers who read Permit users from code. The examples use version 3 of the SDK, `io.permit:permit-java`, and assume an initialized `Permit` client named `permit`, as set up in [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+`permit.users().list()` fetches one page of the users in your Permit.io environment, and `permit.users().all()` reads every page. This reference is for Java developers who read Permit users from backend code. It describes version 3 of the SDK, `io.permit:permit-java`.
+
+Both methods can search for users and filter them by role. To list the users of one tenant, use [`permit.tenants().listTenantUsers()`](/sdk/java/tenant/list-users).
 
 ## Signature
 
@@ -17,19 +19,52 @@ description: "Reference for permit.users().list() in the Java SDK: signatures of
 
 ## Parameters
 
-Create the options with `UserListOptions.builder()`. Every option is optional.
+Create the options with `UserListOptions.builder()`. Every option is optional, and a user has to match all the filters that you set.
 
-| Builder method | Type | Description |
-|---|---|---|
-| `page()` | `ListOptions` | The page number, starting at 1, and the number of results per page, such as `ListOptions.builder().page(2).perPage(50).build()`. The defaults are page `1` and `30` results. The maximum is `100` results. |
-| `search()` | `String` | Lists only the users whose key, email, first name, or last name contains the text. |
-| `searchOperator()` | `SearchOperator` | Where the search text has to be: `CONTAINS` (default), `STARTSWITH`, or `ENDSWITH`. |
-| `role()` | `String` | Lists only the users who have this role in a tenant. An empty string lists the users who have no role. |
-| `includeResourceInstanceRoles()` | `boolean` | Whether each user also has their roles on resource instances. Defaults to `false`. |
+| Builder method | Type | Default | Description |
+|---|---|---|---|
+| `page()` | `ListOptions` | Page 1 | The page number, starting at 1, and the number of results per page, such as `ListOptions.builder().page(2).perPage(50).build()`. `list()` fetches 30 results without `perPage()`, and at most 100. `all()` starts at the page, and asks for 100 results with each request unless you set a smaller number. |
+| `search()` | `String` | No filter | Lists only the users whose key, email address, first name, or last name contains the text, in upper or lower case. An empty text doesn't filter. |
+| `searchOperator()` | `SearchOperator` | `CONTAINS` | Where the search text has to be: `SearchOperator.CONTAINS`, `SearchOperator.STARTSWITH`, or `SearchOperator.ENDSWITH`. |
+| `role()` | `String` | No filter | Lists only the users who have the role with this key or ID in a tenant. Roles on resource instances don't count. An empty string lists the users who have no role at all, also none on a resource instance. |
+| `includeResourceInstanceRoles()` | `boolean` | `false` | Whether `resourceInstanceRoles()` in the tenants of each user is filled. |
+
+`UserListOptions` and `ListOptions` are in the package `io.permit.client`, and `SearchOperator` is in `io.permit.client.model`.
 
 ## Example \{#implementation}
 
-The example prints the key of every user, then fetches page 2 with 50 users per page.
+The program prints the key of every user with the role `viewer`. Set the environment variable `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key):
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.UserListOptions;
+import io.permit.client.model.UserRead;
+
+public class ListViewers {
+    public static void main(String[] args) {
+        try (Permit permit = Permit.fromEnv()) {
+            UserListOptions viewers = UserListOptions.builder().role("viewer").build();
+
+            for (UserRead user : permit.users().all(viewers)) {
+                System.out.println(user.key());
+            }
+        }
+    }
+}
+```
+
+For two viewers, the program prints:
+
+```text
+john@permit.io
+sam@permit.io
+```
+
+`all()` itself sends no request. The loop requests a page when it reaches the page, so each step of the loop can throw a `PermitException`. A second loop over the same value reads the list again from the first page.
+
+## Fetch one page \{#one-page}
+
+This code fetches up to 50 users whose key, email address, or name contains the text `permit.io`. With `permit` as in [the first example](#implementation):
 
 ```java
 import io.permit.client.ListOptions;
@@ -37,14 +72,63 @@ import io.permit.client.Page;
 import io.permit.client.UserListOptions;
 import io.permit.client.model.UserRead;
 
-for (UserRead user : permit.users().all()) {
-    System.out.println(user.key());
-}
-
-Page<UserRead> secondPage = permit.users().list(
+Page<UserRead> page = permit.users().list(
     UserListOptions.builder()
-        .page(ListOptions.builder().page(2).perPage(50).build())
+        .search("permit.io")
+        .page(ListOptions.builder().page(1).perPage(50).build())
         .build());
+
+System.out.println(page.items().size() + " of " + page.totalCount() + " users");
+page.items().forEach(user -> System.out.println(user.key()));
+```
+
+```text
+2 of 2 users
+john@permit.io
+sam@permit.io
+```
+
+## Collect users with a stream \{#stream}
+
+`Paged` has a `stream()`. This code collects the email addresses of all users who have one. A stream that stops early, for example after `limit()`, doesn't request the remaining pages:
+
+```java
+import io.permit.client.model.UserRead;
+import java.util.List;
+import java.util.Objects;
+
+List<String> addresses = permit.users().all().stream()
+    .map(UserRead::email)
+    .filter(Objects::nonNull)
+    .toList();
+
+System.out.println(addresses);
+```
+
+```text
+[john@permit.io]
+```
+
+## Delete the users that a list returns \{#delete-while-listing}
+
+This code deletes the users who have no role in any tenant or on any resource instance. Read the whole list with `stream().toList()` before you delete. If you delete inside a loop over `all()`, each deleted user moves the later users towards the pages that the loop has read already, and some of them stay:
+
+```java
+import io.permit.client.UserListOptions;
+import io.permit.client.model.UserRead;
+import java.util.List;
+
+UserListOptions noRole = UserListOptions.builder().role("").build();
+List<UserRead> withoutRole = permit.users().all(noRole).stream().toList();
+
+for (UserRead user : withoutRole) {
+    permit.users().delete(user.key());
+}
+System.out.println("Users deleted: " + withoutRole.size());
+```
+
+```text
+Users deleted: 2
 ```
 
 ## Return value
@@ -53,23 +137,38 @@ Page<UserRead> secondPage = permit.users().list(
 
 | Method | Type | Description |
 |---|---|---|
-| `items()` | `List<UserRead>` | The users on the page. The list is empty after the last page. |
+| `items()` | `List<UserRead>` | The users on the page. The list is empty after the last page. [UserRead fields](/sdk/java/user/get#userread-fields) lists the methods of `UserRead`. |
 | `page()` | `int` | The number of the page. |
 | `totalCount()` | `Long` | The number of users on all pages together. |
 
-`all()` returns a `Paged` object (`io.permit.client.Paged`). Read it with a `for` loop or with `stream()`. The SDK requests a page when the loop reaches it, so an exception can also come from inside the loop.
+`all()` returns a `Paged` object (`io.permit.client.Paged`). Read it with a `for` loop or with `stream()`. It has no count.
 
 ## Exceptions
 
-All exceptions are unchecked. A failed call throws a `PermitException` or one of its subclasses, which are in the `io.permit.client` package. A mistake in the call throws a standard Java exception. For the full list, see [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries).
+All exceptions are unchecked. Those of the SDK are in the package `io.permit.client`.
 
-| Exception | Thrown when |
-|---|---|
-| `IllegalStateException` | The client doesn't know the environment, for example because the API key belongs to a whole organization or project. Name the environment with [`scope()`](/sdk/java/configuration#scope). |
-| `PermitException` | The call fails in another way, for example because the API key isn't valid or the Permit API can't be reached. |
+| Exception | HTTP status | Thrown when |
+|---|---|---|
+| `ValidationException` | 422 | `perPage()` of `list()` is above 100. |
+| `IllegalArgumentException` | No request | `page()` or `perPage()` of `ListOptions` is below 1, or the text of a `SearchOperator` is blank. |
+| `NullPointerException` | No request | A builder method got null. |
+| `IllegalStateException` | No request | The client doesn't know the environment, for example because the API key belongs to a whole organization or project. Name the environment with [`scope()`](/sdk/java/configuration#scope). |
+| `PermitException` | Any | The call failed in another way, for example because the API key isn't valid or the Permit API can't be reached. |
+
+The client sends the request again after status 429, 500, 502, 503, or 504 and after a lost connection. [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries) lists the exceptions that every call can throw. [Lists and pagination](/sdk/java/lists-and-pagination) describes pages for every list of the SDK.
+
+## What often goes wrong \{#common-mistakes}
+
+- **Only 30 users come back.** `list()` returns one page. Use `all()` for every user.
+- **An empty search text returns every user.** `search("")` doesn't filter. If the text comes from a form and an empty field must show nothing, check the text before you call `list()`.
+- **`role()` misses a user.** The filter counts roles in tenants only. For roles on resource instances, use [a list of role assignments](/sdk/java/role/get-assigned-roles#by-role).
+- **`role("")` returns fewer users than expected.** It leaves out users who have a role on a resource instance only.
+- **Code reads the list to allow an action.** A list is a snapshot of stored data. Use [`permit.check()`](/sdk/java/permission-checks) to allow or deny an action.
 
 ## Related methods
 
 - [Fetch a user with the Java SDK](/sdk/java/user/get)
 - [Sync a user with the Java SDK](/sdk/java/user/sync)
+- [List the users of a tenant with the Java SDK](/sdk/java/tenant/list-users)
 - [List tenants with the Java SDK](/sdk/java/tenant/list)
+- [Create, replace, or delete many users in one request](/sdk/java/bulk-operations#bulk-users)

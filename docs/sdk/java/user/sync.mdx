@@ -1,10 +1,10 @@
 ---
 title: Sync a user with the Java SDK
 sidebar_label: permit.users().sync()
-description: "Reference for permit.users().sync() in the Java SDK: create or update a user by key, with signature, fields, example, return value, and exceptions."
+description: "Reference for permit.users().sync() in the Java SDK, which creates a user or updates the user with the same key, for example at sign-in."
 ---
 
-`permit.users().sync()` creates a user in your Permit environment, or updates the user if a user with the same key already exists. Call `sync()` when a user signs up or signs in to your application, so the policy decision point (PDP) can evaluate permission checks for that user. This reference is for Java developers who connect their authentication system to Permit. The examples use version 3 of the SDK, `io.permit:permit-java`, and assume an initialized `Permit` client named `permit`, as set up in [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+`permit.users().sync()` creates a user in your Permit.io environment, or updates the user if a user with the same key already exists. Call `sync()` when a user signs up or signs in to your application, so the policy decision point (PDP) can evaluate permission checks for that user. This reference is for Java developers who connect their authentication system to Permit. It describes version 3 of the SDK, `io.permit:permit-java`.
 
 :::note
 `sync()` adds the role assignments that you pass, and never removes one. To remove a role, call [`permit.users().unassignRole()`](/sdk/java/role/unassign-role). To add a role to an existing user, call [`permit.users().assignRole()`](/sdk/java/role/assign-role).
@@ -28,64 +28,161 @@ The SDK sends the user as an HTTP `PUT` request to the user's key.
 
 | Field | Builder method | Type | Required | Description |
 |---|---|---|---|---|
-| `key` | `builder(key)` | `String` | Yes | A unique ID by which Permit identifies the user in permission checks. Pass the same key to `permit.check()`. Use any value that is unique in your system, such as an email address or a UUID. |
+| `key` | `builder(key)` | `String` | Yes | A unique ID by which Permit identifies the user in permission checks. Pass the same key to `permit.check()`. Use a value that never changes in your system, such as the user ID from your identity provider. |
 | `email` | `email()` | `String` | No | The email address of the user. It doesn't have to be unique, because the key identifies the user. |
 | `firstName` | `firstName()` | `String` | No | The first name of the user. |
 | `lastName` | `lastName()` | `String` | No | The last name of the user. |
 | `attributes` | `attributes()` | `Map<String, ?>` | No | User attributes for attribute-based access control (ABAC) policies. |
 | `roleAssignments` | `roleAssignments()` | `List<UserRoleCreate>` | No | Roles to add to the user. See [UserRoleCreate fields](/sdk/java/user/create#userrolecreate-fields). |
 
-For an existing user, the fields that you leave out keep their values. If you pass attributes, they replace all attributes that the user has.
-
 Attribute values are strings, numbers, booleans, `List`, `Map`, or null. A value of another type, such as a `LocalDate`, throws an `IllegalArgumentException`. So does a number outside the range from -2^63 to 2^64-1. Send a larger number as text.
+
+### What a sync changes on an existing user \{#existing-user}
+
+| Field | You set it | You don't set it |
+|---|---|---|
+| `email`, `firstName`, `lastName` | The value replaces the stored value. | The stored value stays. |
+| `attributes` | The map replaces all stored attributes. An empty map removes them. | The stored attributes stay. |
+| `roleAssignments` | The user gets these roles, and keeps the roles that the user has. | The roles stay. |
+
+A sync never clears the email address or a name. To clear one, use [`permit.users().update()`](/sdk/java/user/update).
 
 ## Example \{#implementation}
 
-The example syncs a user with a key, an email address, a first and last name, and attributes, then reads the result.
+The program syncs the user `john@permit.io` with an email address, names, and an attribute, then reads the result. Set the environment variable `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key):
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.UserSyncResult;
+import io.permit.client.model.UserCreate;
+import java.util.Map;
+
+public class SyncUser {
+    public static void main(String[] args) {
+        try (Permit permit = Permit.fromEnv()) {
+            UserSyncResult result = permit.users().sync(
+                UserCreate.builder("john@permit.io")
+                    .email("john@permit.io")
+                    .firstName("John")
+                    .lastName("Smith")
+                    // optional attributes for attribute-based access control
+                    .attributes(Map.of("department", "finance"))
+                    .build());
+
+            String outcome = result.created() ? " is a new user" : " was updated";
+            System.out.println(result.user().key() + outcome);
+        }
+    }
+}
+```
+
+For a user who doesn't exist yet, the program prints:
+
+```text
+john@permit.io is a new user
+```
+
+A second run prints `john@permit.io was updated`.
+
+## Give every user a first role \{#first-role}
+
+`roleAssignments()` adds roles, and assigning a role that the user has already changes nothing. So a sync can give every user a basic role at each sign-in. With `permit` as in [the first example](#implementation):
 
 ```java
 import io.permit.client.UserSyncResult;
 import io.permit.client.model.UserCreate;
-import io.permit.client.model.UserRead;
-import java.util.Map;
+import io.permit.client.model.UserRoleCreate;
+import java.util.List;
 
 UserSyncResult result = permit.users().sync(
-    UserCreate.builder("auth0|john")
-        .email("john@permit.io")
-        .firstName("John")
-        .lastName("Smith")
-        // optional attributes for attribute-based access control
-        .attributes(Map.of("age", 50, "fav_color", "red"))
+    UserCreate.builder("sam@permit.io")
+        .email("sam@permit.io")
+        .roleAssignments(List.of(UserRoleCreate.builder("viewer").tenant("acme-corp").build()))
         .build());
 
-UserRead user = result.user();
-boolean wasCreated = result.created();
+result.user().roles().forEach(held ->
+    System.out.println(result.user().key() + " is " + held.role() + " in " + held.tenant()));
 ```
+
+```text
+sam@permit.io is viewer in acme-corp
+```
+
+If an administrator removed this role from the user, the next sign-in gives the role back. Assign the role only at sign-up if administrators must be able to remove it.
+
+## Decide what happens to a sign-in when the sync fails \{#sync-fails}
+
+A sync that fails throws a `PermitException`. A user who exists in Permit can sign in without a sync, because Permit keeps the stored data. Log the failure and go on. A new user without a sync has no roles, so the permission checks deny. The check has its own `catch`, because a check without a decision must not allow anything:
+
+```java
+import io.permit.client.PermitException;
+import io.permit.client.Resource;
+import io.permit.client.User;
+import io.permit.client.model.UserCreate;
+
+try {
+    permit.users().sync(UserCreate.builder("john@permit.io").email("john@permit.io").build());
+    System.out.println("Synced");
+} catch (PermitException e) {
+    System.out.println("Not synced: " + e.operation());
+}
+
+boolean allowed = false;
+try {
+    Resource document = Resource.of("document").inTenant("acme-corp");
+    allowed = permit.check(User.of("john@permit.io"), "edit", document);
+} catch (PermitException e) {
+    System.out.println("No decision: " + e.operation());
+}
+System.out.println(allowed ? "Allowed" : "Denied");
+```
+
+For a user who has no role with the permission, the code prints:
+
+```text
+Synced
+Denied
+```
+
+If the PDP can't be reached, the code prints `No decision: check` and `Denied`.
 
 ## Return value
 
 `sync()` returns a `UserSyncResult` object (`io.permit.client.UserSyncResult`):
 
-| Method | Returns |
-|---|---|
-| `user()` | The synced user as a `UserRead` object. |
-| `created()` | `true` if the call created the user (HTTP status 201). `false` if the call updated an existing user. It can also be `false` when a retry of the same call finds the user that the first attempt created, so don't depend on it for a step that must run for every new user. |
+| Method | Type | Returns |
+|---|---|---|
+| `user()` | `UserRead` | The user after the sync. [UserRead fields](/sdk/java/user/get#userread-fields) lists its methods. |
+| `created()` | `boolean` | `true` if the call created the user (HTTP status 201). `false` if the call updated an existing user. It can also be `false` when a retry of the same call finds the user that the first attempt created, so don't depend on it for a step that must run for every new user. |
 
 ## Exceptions
 
-All exceptions are unchecked. A failed call throws a `PermitException` or one of its subclasses, which are in the `io.permit.client` package. A mistake in the call throws a standard Java exception. For the full list, see [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries).
+All exceptions are unchecked. Those of the SDK are in the package `io.permit.client`.
 
-| Exception | Thrown when |
-|---|---|
-| `IllegalArgumentException` | The key is blank, or can't be part of a URL path, for example because it holds a slash. The SDK sends no request. |
-| `ConflictException` | A role assignment names a resource instance that is in another tenant. |
-| `NotFoundException` | A role assignment names a role, tenant, or resource that doesn't exist. |
-| `IllegalStateException` | The client doesn't know the environment, for example because the API key belongs to a whole organization or project. Name the environment with [`scope()`](/sdk/java/configuration#scope). |
-| `PermitException` | The call fails in another way, for example because the API key isn't valid or the Permit API can't be reached. |
+| Exception | HTTP status | Thrown when |
+|---|---|---|
+| `ConflictException` | 409 | A role assignment names a resource instance that is in another tenant. |
+| `NotFoundException` | 404 | A role assignment names a role, tenant, or resource that doesn't exist. |
+| `PermitApiException` | 400 | A role assignment names a resource instance that doesn't exist, and gives no tenant or the ID of a tenant. Give the key of the tenant. |
+| `ValidationException` | 422 | A field isn't valid, such as an email address without `@`. `errors()` lists the fields. |
+| `IllegalArgumentException` | No request | The key is blank, or can't be part of a URL path, for example because it holds a slash. Or an attribute has a value that the client can't send. Or the tenant or the resource instance of a role assignment is blank. |
+| `NullPointerException` | No request | A builder method got null. |
+| `IllegalStateException` | No request | The client doesn't know the environment, for example because the API key belongs to a whole organization or project. Name the environment with [`scope()`](/sdk/java/configuration#scope). |
+| `PermitException` | Any | The call failed in another way, for example because the API key isn't valid or the Permit API can't be reached. |
+
+A sync is safe to repeat. The client sends the request again after status 409, 429, 500, 502, 503, or 504 and after a lost connection. Status 409 is included because two syncs of the same new user can run at the same time. [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries) lists the exceptions that every call can throw.
+
+## What often goes wrong \{#common-mistakes}
+
+- **Attributes disappear.** The map in `attributes()` replaces all stored attributes. If other code sets attributes too, leave `attributes()` out of the sync at sign-in, or send all of them.
+- **The user has no roles after the first sync.** A sync without `roleAssignments()` gives no role, and the checks deny. [Assign a role](/sdk/java/role/assign-role).
+- **The check after the sync still denies.** Permit sends the change to the PDP after the call returns. If you [send facts through the PDP](/sdk/java/configuration#facts-via-pdp), the call waits for the user, but a role in `roleAssignments()` can arrive later. To wait for a role, assign it with [`permit.users().assignRole()`](/sdk/java/role/assign-role#wait-for-the-pdp).
+- **Two users become one.** The key decides which user is updated. Take the key from the session that you authenticated, and never from a request parameter. If the key is an email address, sync only a person who has confirmed the address. Otherwise anybody who signs up with it gets the roles of that user.
 
 ## Related methods
 
 - [Create a user with the Java SDK](/sdk/java/user/create)
+- [Update a user with the Java SDK](/sdk/java/user/update)
 - [Assign a role to a user with the Java SDK](/sdk/java/role/assign-role)
 - [Delete a user with the Java SDK](/sdk/java/user/delete)
 - [Sync users](/how-to/sync-users)

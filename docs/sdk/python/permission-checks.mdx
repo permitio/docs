@@ -1,0 +1,691 @@
+---
+sidebar_position: 1.02
+title: Check permissions with the Python SDK
+sidebar_label: Permission checks
+description: "Check one object or many from Python, filter a list, list a user's permissions and tenants, find who has access, and check URLs, with the asyncio and the sync client."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+The Permit.io Python SDK sends each permission check to a policy decision point (PDP). This page is for Python developers who need more than one `permit.check()` call, for example to filter a list or to show who has access. It describes version 4 of the `permit` package.
+
+The examples assume an initialized client named `permit`, as set up in [Create a client](/sdk/python/configuration#create-a-client). Run the asyncio examples inside an `async` function.
+
+| Question | Method | PDP |
+|---|---|---|
+| May the user do this? | [`permit.check()`](#check) | Any |
+| Which of these checks pass? | [`permit.bulk_check()`](#bulk-check) | Any |
+| Which objects of this list may the user see? | [`permit.filter_objects()`](#filter-objects) | Any |
+| What may the user do? | [`permit.get_user_permissions()`](#user-permissions) | Any |
+| In which tenants does the user have a role? | [`permit.get_user_tenants()`](#user-tenants) | Any |
+| In which tenants may the user do this? | [`permit.check_all_tenants()`](#all-tenants) | Container PDP only |
+| Who may do this? | [`permit.authorized_users()`](#authorized-users) | Any |
+| May the user send this HTTP request? | [`permit.check_url()`](#check-url) | Container PDP only |
+| Which role assignments does the PDP hold? | [`permit.pdp_api.role_assignments.list()`](#local-role-assignments) | Container PDP only |
+
+Each of these methods raises an error when it fails, so `False` and an empty result always come from the PDP. See [Errors of a check](#errors).
+
+"Container PDP only" means a PDP that you run yourself. See [Calls that each PDP serves](/sdk/python/container-pdp-queries#pdp-support).
+
+## Check one object \{#check}
+
+`permit.check()` asks whether a user may do an action on a resource, and returns `True` or `False`:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+user = {"key": "john@permit.io", "attributes": {"department": "finance"}}
+report = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+
+if await permit.check(user, "read", report, {"ip": "192.0.2.7"}):
+    print("John may read the report")
+else:
+    print("John may not read the report")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+user = {"key": "john@permit.io", "attributes": {"department": "finance"}}
+report = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+
+if permit.check(user, "read", report, {"ip": "192.0.2.7"}):
+    print("John may read the report")
+else:
+    print("John may not read the report")
+```
+
+</TabItem>
+</Tabs>
+
+When John has a role in the tenant `acme-corp` that grants `read` on `document`, the code prints:
+
+```text
+John may read the report
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `user` | `str` or `dict` | Required | The key of the user, or a dictionary with [the fields of a user](#user-fields). |
+| `action` | `str` | Required | The key of the action, such as `read`. |
+| `resource` | `str` or `dict` | Required | The resource type or one object, as a text or as a dictionary with [the fields of a resource](#resource-fields). |
+| `context` | `dict` or `None` | `None` | Data about the request that only your own policy code can read. The conditions of user sets and resource sets can't read it. For them, send the value as an attribute of the user or the resource. |
+
+:::danger An unawaited check lets everybody in
+On the asyncio client, `permit.check()` without `await` returns a coroutine, and Python treats a coroutine as true. Write `if await permit.check(...)`, and test that a user without the permission is refused. See [Test that access is refused](/sdk/python/testing#unawaited).
+:::
+
+### Name the resource \{#resource-forms}
+
+A resource is a type, such as `document`, or one object of a type, which Permit calls a resource instance:
+
+| Resource | What the check is about |
+|---|---|
+| `"document"` | The resource type, in the default tenant |
+| `"document:report-7"` | One resource instance, in the default tenant |
+| `{"type": "document", "tenant": "acme-corp"}` | The resource type, in the tenant `acme-corp` |
+| `{"type": "document", "key": "report-7", "tenant": "acme-corp"}` | One resource instance, in the tenant `acme-corp` |
+
+A text can have one colon. `"document:a:b"` raises `ValueError`. For a key with a colon, use a dictionary.
+
+A check of the type doesn't count the roles that the user has on single objects. If your policy has roles on resource instances, name the object.
+
+### Name the tenant \{#tenant}
+
+The PDP counts the roles that the user has in the tenant you name, and doesn't check that the object belongs to it. With a wrong tenant, a role in that tenant can allow an object of another one. Take the tenant from the record of the object in your database, and not from the request of the user:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+document = {"type": "document", "key": "report-7"}
+
+for tenant in ("acme-corp", "globex"):
+    allowed = await permit.check("jane@permit.io", "read", {**document, "tenant": tenant})
+    print(f"{tenant}: {allowed}")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+document = {"type": "document", "key": "report-7"}
+
+for tenant in ("acme-corp", "globex"):
+    allowed = permit.check("jane@permit.io", "read", {**document, "tenant": tenant})
+    print(f"{tenant}: {allowed}")
+```
+
+</TabItem>
+</Tabs>
+
+For a user who has a role in `acme-corp` only, the code prints:
+
+```text
+acme-corp: True
+globex: False
+```
+
+A resource without a tenant is checked in the default tenant of the client, which is `default` unless you change it. The user can have other roles there, so deny the request when a record has no tenant. See [Default tenant](/sdk/python/configuration#default-tenant).
+
+### Fields of a user \{#user-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `key` | `str` | Required. The key of the user in Permit. |
+| `attributes` | `dict` | Attributes for the rules of attribute-based access control (ABAC). |
+| `email`, `first_name`, `last_name` | `str` | Data that only your own policy code can read. To change the email that ABAC rules read, [update the user](/sdk/python/user/update). |
+
+The SDK sends an empty user key to the PDP like any other key. When nobody is logged in, deny the request without a check.
+
+### Fields of a resource \{#resource-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `type` | `str` | Required. The key of the resource type. |
+| `key` | `str` | The key of the object. Leave it out to ask about the type. |
+| `tenant` | `str` | The key of the tenant. Leave it out for the default tenant. |
+| `attributes` | `dict` | Attributes for ABAC rules. |
+| `context` | `dict` | Data that only your own policy code can read. |
+
+- **Attributes.** In a container PDP, the attributes that you send win over the stored ones of the same name. They count for that check only, and don't change what Permit has stored. The Cloud PDP doesn't evaluate ABAC rules.
+- **Tenant.** In an application with more than one tenant, every resource needs its `tenant`. If a record has no tenant, deny the request before you check.
+- **`None` as the `key`** asks about the type, and not about an object. Check that the record exists before you build the resource from it.
+- **Numbers** become texts, so `{"type": "document", "key": 7}` is the document `7`. A user that isn't in a dictionary must be a text: write `str(user.id)`.
+
+Build the resource in one function of your application, and use this function for every check. The names of the fields are then in one place, and one test covers them.
+
+### Guard an action \{#guard}
+
+Do the work only after the check returned `True`. An error of the check ends the function before the work, and a report without a tenant is refused:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+async def delete_report(user_key: str, report: dict) -> str:
+    resource = {"type": "document", "key": report["id"], "tenant": report["tenant"]}
+    if not report["tenant"] or not await permit.check(user_key, "delete", resource):
+        return f"{user_key} may not delete {report['id']}"
+
+    # Delete the report from your own database here.
+    return f"{user_key} deleted {report['id']}"
+
+
+report = {"id": "report-7", "tenant": "default"}
+print(await delete_report("john@permit.io", report))
+print(await delete_report("jane@permit.io", report))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+def delete_report(user_key: str, report: dict) -> str:
+    resource = {"type": "document", "key": report["id"], "tenant": report["tenant"]}
+    if not report["tenant"] or not permit.check(user_key, "delete", resource):
+        return f"{user_key} may not delete {report['id']}"
+
+    # Delete the report from your own database here.
+    return f"{user_key} deleted {report['id']}"
+
+
+report = {"id": "report-7", "tenant": "default"}
+print(delete_report("john@permit.io", report))
+print(delete_report("jane@permit.io", report))
+```
+
+</TabItem>
+</Tabs>
+
+When John has a role that grants `delete` and Jane doesn't, the code prints:
+
+```text
+john@permit.io deleted report-7
+jane@permit.io may not delete report-7
+```
+
+For the same guard in a web application, see [Use the Python SDK with FastAPI, Django, and Flask](/sdk/python/web-frameworks).
+
+## Check many permissions in one request \{#bulk-check}
+
+`permit.bulk_check()` sends different checks in one request, and returns the answers in the order of the checks:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+report = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+
+may_read, may_delete = await permit.bulk_check(
+    [
+        {"user": "john@permit.io", "action": "read", "resource": report},
+        {"user": "john@permit.io", "action": "delete", "resource": report},
+    ]
+)
+print(f"read: {may_read}, delete: {may_delete}")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+report = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+
+may_read, may_delete = permit.bulk_check(
+    [
+        {"user": "john@permit.io", "action": "read", "resource": report},
+        {"user": "john@permit.io", "action": "delete", "resource": report},
+    ]
+)
+print(f"read: {may_read}, delete: {may_delete}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+read: True, delete: False
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `checks` | `list` of `dict` | Required | The checks. |
+| `context` | `dict` or `None` | `None` | Data about the request, for all checks. |
+
+Each check is a dictionary with these fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `user` | `str` or `dict` | Required. The same as in [`permit.check()`](#check). |
+| `action` | `str` | Required. The key of the action. |
+| `resource` | `str` or `dict` | Required. A resource without a tenant is checked in the default tenant. |
+| `context` | `dict` | Data about the request, for this check only. The SDK merges it with the `context` of the method, and the value of the check wins. |
+
+The checks can have different users, actions, resources, and tenants. The method returns a list with one `True` or `False` for each check.
+
+- **An error covers all checks.** If the PDP can't answer one of the checks, the whole call raises, and you get no answer for the others.
+- **An empty list.** Skip the call when you have no checks, because the SDK sends a request for an empty list too. Don't call `all()` on an empty result: `all([])` is `True` in Python.
+- **Limits.** The PDP limits the size of a request and the time for it. Split a list with thousands of checks. The Cloud PDP also has a lower [rate limit](/concepts/pdp/cloud-pdp-capabilities#rate-limits) for bulk checks than for single checks.
+
+## Filter a list of objects \{#filter-objects}
+
+`permit.filter_objects()` returns the entries of a list that the user may act on, with one request. Each entry is a dictionary with the [fields of a resource](#resource-fields), and can have more fields of your own:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+reports = [
+    {"type": "document", "key": "report-7", "tenant": "acme-corp", "title": "Budget"},
+    {"type": "document", "key": "report-8", "tenant": "globex", "title": "Salaries"},
+]
+
+readable = await permit.filter_objects("john@permit.io", "read", {}, reports)
+print([report["title"] for report in readable])
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+reports = [
+    {"type": "document", "key": "report-7", "tenant": "acme-corp", "title": "Budget"},
+    {"type": "document", "key": "report-8", "tenant": "globex", "title": "Salaries"},
+]
+
+readable = permit.filter_objects("john@permit.io", "read", {}, reports)
+print([report["title"] for report in readable])
+```
+
+</TabItem>
+</Tabs>
+
+For a user who may read documents in `acme-corp` only, the code prints:
+
+```text
+['Budget']
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `user` | `str` or `dict` | Required | The same as in [`permit.check()`](#check). |
+| `action` | `str` | Required | The key of the action. |
+| `context` | `dict` | Required | Data about the request, for all entries. Pass `{}` if you have none. It comes before the list. |
+| `resources` | `list` of `dict` | Required | The entries to filter. A text such as `"document:report-7"` isn't possible here. |
+
+The method returns a list with your own dictionaries, in the order of the list. The SDK sends only `type`, `key`, `tenant`, `attributes`, and `context` to the PDP.
+
+### Filter records and long lists \{#filter-records}
+
+To filter records of your database, send one check for each record with `permit.bulk_check()`, and split a long list. This function keeps the records that the user may read, and leaves out a record without a tenant:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from itertools import batched
+
+
+async def readable(user_key: str, records: list[dict]) -> list[dict]:
+    found = []
+    with_tenant = [r for r in records if r["tenant"]]
+    for part in batched(with_tenant, 500):
+        checks = [
+            {
+                "user": user_key,
+                "action": "read",
+                "resource": {"type": "document", "key": r["id"], "tenant": r["tenant"]},
+            }
+            for r in part
+        ]
+        answers = await permit.bulk_check(checks)
+        found += [r for r, allowed in zip(part, answers, strict=True) if allowed]
+    return found
+
+
+records = [{"id": f"report-{n}", "tenant": "acme-corp"} for n in range(1200)]
+print(len(await readable("john@permit.io", records)), "of", len(records))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from itertools import batched
+
+
+def readable(user_key: str, records: list[dict]) -> list[dict]:
+    found = []
+    with_tenant = [r for r in records if r["tenant"]]
+    for part in batched(with_tenant, 500):
+        checks = [
+            {
+                "user": user_key,
+                "action": "read",
+                "resource": {"type": "document", "key": r["id"], "tenant": r["tenant"]},
+            }
+            for r in part
+        ]
+        answers = permit.bulk_check(checks)
+        found += [r for r, allowed in zip(part, answers, strict=True) if allowed]
+    return found
+
+
+records = [{"id": f"report-{n}", "tenant": "acme-corp"} for n in range(1200)]
+print(len(readable("john@permit.io", records)), "of", len(records))
+```
+
+</TabItem>
+</Tabs>
+
+For a user who may read every report, the code sends three requests and prints:
+
+```text
+1200 of 1200
+```
+
+`itertools.batched()` needs Python 3.12 or later. On Python 3.11, use a slice of the list for each part.
+
+Filter after you read a page of records from your database, and not the whole table. For lists that are too large for this, see [Data filtering](/how-to/enforce-permissions/data-filtering).
+
+## List what a user may do \{#user-permissions}
+
+`permit.get_user_permissions()` returns a dictionary with the permissions by object. Use it to show or hide parts of a user interface:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+found = await permit.get_user_permissions("john@permit.io", tenants=["acme-corp"])
+
+for name, entry in found.items():
+    print(f"{name}: {', '.join(entry['permissions'])} ({', '.join(entry['roles'])})")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+found = permit.get_user_permissions("john@permit.io", tenants=["acme-corp"])
+
+for name, entry in found.items():
+    print(f"{name}: {', '.join(entry['permissions'])} ({', '.join(entry['roles'])})")
+```
+
+</TabItem>
+</Tabs>
+
+For a user with the role `editor` in the tenant and the role `reviewer` on one document, the code prints:
+
+```text
+__tenant:acme-corp: document:read, document:write (editor)
+document:report-7: document:read, document:comment (reviewer)
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `user` | `str` or `dict` | Required | The same as in [`permit.check()`](#check). |
+| `tenants` | `list` of `str` | All tenants | Only the permissions in these tenants. |
+| `resources` | `list` of `str` | All objects | Only the permissions on these objects, such as `document:report-7`. |
+| `resource_types` | `list` of `str` | All types | Only the permissions on objects of these types. The type of a tenant is `__tenant`. |
+| `context` | `dict` or `None` | `None` | Flags for the PDP. See [Include ABAC rules in a query](/sdk/python/container-pdp-queries#abac). Your own policy code can't read the context in this call. |
+
+A key of the result names the object: `__tenant:acme-corp` stands for a whole tenant, and `document:report-7` for one resource instance. Each value is a dictionary:
+
+| Field | Type | Description |
+|---|---|---|
+| `permissions` | `list` of `str` | The permissions, such as `document:read`. |
+| `roles` | `list` of `str` | The keys of the roles that the user has in the tenant or on the object. The Cloud PDP can write a role in a tenant as `__tenant#viewer`. |
+| `tenant` | `dict` | The tenant, with `key` and `attributes`. |
+| `resource` | `dict` | The resource instance, with `type`, `key`, and `attributes`. It's missing or `None` for the permissions in a tenant. |
+
+To ask for one permission, read the entry of the tenant. An object without permissions has no entry, so use `get()`:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+found = await permit.get_user_permissions("john@permit.io", tenants=["acme-corp"])
+in_tenant = found.get("__tenant:acme-corp", {}).get("permissions", [])
+
+print("Show the button:", "document:create" in in_tenant)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+found = permit.get_user_permissions("john@permit.io", tenants=["acme-corp"])
+in_tenant = found.get("__tenant:acme-corp", {}).get("permissions", [])
+
+print("Show the button:", "document:create" in in_tenant)
+```
+
+</TabItem>
+</Tabs>
+
+```text
+Show the button: False
+```
+
+- **The filters aren't checks.** They narrow the result. Call `permit.check()` before you do the work.
+- **A list of tenants from your own code.** An empty list doesn't filter. Call the method only when the list has a tenant. If it has none, there is nothing to show.
+- **ABAC rules.** The result holds the permissions from roles. A container PDP adds what ABAC rules grant when a flag in `context` asks for it.
+
+## List the tenants of a user \{#user-tenants}
+
+`permit.get_user_tenants()` returns the tenants in which the user has a role, for example for a menu that switches between them:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+for tenant in await permit.get_user_tenants("john@permit.io"):
+    print(tenant.key)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+for tenant in permit.get_user_tenants("john@permit.io"):
+    print(tenant.key)
+```
+
+</TabItem>
+</Tabs>
+
+```text
+default
+acme-corp
+```
+
+The method takes the `user` and an optional `context`. Your own policy code can't read the context in this call. The method returns a list of `TenantDetails` with these fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `key` | `str` | The key of the tenant. |
+| `attributes` | `dict` | The attributes of the tenant. Empty if it has none. |
+
+The result leaves out a tenant in which the user is a member without a role, and doesn't count roles on single objects. An empty list means that the PDP knows no role of the user in any tenant, or that a container PDP [hasn't loaded its policy yet](/sdk/python/container-pdp-queries#not-loaded).
+
+## Find the tenants in which a user may act \{#all-tenants}
+
+`permit.check_all_tenants()` returns the tenants in which the PDP allows the action. It needs a container PDP:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+tenants = await permit.check_all_tenants("john@permit.io", "delete", "document")
+print([tenant.key for tenant in tenants])
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+tenants = permit.check_all_tenants("john@permit.io", "delete", "document")
+print([tenant.key for tenant in tenants])
+```
+
+</TabItem>
+</Tabs>
+
+```text
+['default']
+```
+
+An empty list means that the PDP allows the action in no tenant, or that it hasn't loaded its policy yet. For the parameters, the result, and a replacement for the Cloud PDP, see [Find the tenants where a user can act](/sdk/python/container-pdp-queries#all-tenants-check).
+
+## Find who may act on an object \{#authorized-users}
+
+`permit.authorized_users()` returns the users who may do an action on a resource, with the roles that allow it:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+report = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+found = await permit.authorized_users("read", report)
+
+for user_key, assignments in found.users.items():
+    print(f"{user_key}: {', '.join(assignment.role for assignment in assignments)}")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+report = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+found = permit.authorized_users("read", report)
+
+for user_key, assignments in found.users.items():
+    print(f"{user_key}: {', '.join(assignment.role for assignment in assignments)}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+john@permit.io: editor
+jane@permit.io: viewer
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `action` | `str` | Required | The key of the action. |
+| `resource` | `str` or `dict` | Required | The same as in [`permit.check()`](#check). |
+| `context` | `dict` or `None` | `None` | Flags for the PDP. Your own policy code can't read the context in this call. |
+
+The method returns an `AuthorizedUsersResult`:
+
+| Field | Type | Description |
+|---|---|---|
+| `resource` | `str` | The resource, such as `document:report-7`, or `document:*` for a type. |
+| `tenant` | `str` | The key of the tenant. |
+| `users` | `dict` | The users by key. Each value is a list of assignments with the fields `user`, `role`, `tenant`, and `resource`. |
+
+- **The tenant.** The PDP doesn't compare the tenant that you pass with the tenant of the stored object. Take it from the record of the object.
+- **Nobody.** If no user may do the action, `users` is empty.
+- **Role names.** A role on one object has its type in front, such as `document#editor`. The Cloud PDP writes a role in a tenant as `__tenant#viewer`.
+- **ABAC rules.** A user whom only an ABAC rule allows is missing, unless you use a container PDP and set a flag. See [Include ABAC rules in a query](/sdk/python/container-pdp-queries#abac).
+- **Not for a decision.** To allow an action, call `permit.check()`. It is one decision, and doesn't build the list of all users.
+
+## Check an HTTP request \{#check-url}
+
+`permit.check_url()` asks whether a user may send an HTTP request. The [URL mapping rules](/how-to/enforce-permissions/url-mapping/url-mapping-check) of your environment turn the method and the URL into an action and a resource. The method needs a container PDP:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+url = "https://app.example.com/documents/report-7"
+
+if await permit.check_url("jane@permit.io", "DELETE", url, "acme-corp"):
+    print("Jane may send the request")
+else:
+    print("No access")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+url = "https://app.example.com/documents/report-7"
+
+if permit.check_url("jane@permit.io", "DELETE", url, "acme-corp"):
+    print("Jane may send the request")
+else:
+    print("No access")
+```
+
+</TabItem>
+</Tabs>
+
+For a user without a role that allows the request, the code prints:
+
+```text
+No access
+```
+
+The PDP checks the resource type of the rule, and not the object in the URL. A role on one document doesn't count, and a role in the tenant counts for every document. To decide about one object, call `permit.check()` with its key and the tenant of its record.
+
+The PDP also denies a URL that no rule matches. For the parameters and the reasons of a `False`, see [Check access to a URL](/sdk/python/container-pdp-queries#check-url).
+
+## Read the role assignments of the PDP \{#local-role-assignments}
+
+`permit.pdp_api.role_assignments.list()` reads the role assignments that a container PDP holds:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+for assignment in await permit.pdp_api.role_assignments.list(tenant_key="acme-corp"):
+    print(f"{assignment.user}: {assignment.role}")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+for assignment in permit.pdp_api.role_assignments.list(tenant_key="acme-corp"):
+    print(f"{assignment.user}: {assignment.role}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+john@permit.io: editor
+jane@permit.io: viewer
+```
+
+A role assignment is data and not a decision. To allow an action, call `permit.check()`. For the filters and the fields, see [List role assignments from the PDP](/sdk/python/container-pdp-queries#local-role-assignments).
+
+## Errors of a check \{#errors}
+
+| Error | Cause |
+|---|---|
+| `PermitConnectionError` | The PDP can't be reached, didn't answer in time, answered with an error status, or sent an answer that holds no decision. The message says which. |
+| `ValueError` | A resource text has more than one colon, or the `pdp` setting has a user name or password in its URL. |
+| `pydantic.ValidationError` | A user without a `key`, a resource without a `type`, or a field with a value of the wrong type. It's also a `ValueError`. |
+| `TypeError` | The user or the resource isn't a text or a dictionary, for example `None`. Or an attribute or the `context` has a value that JSON doesn't have, such as a `datetime` or a `set`. |
+
+`PermitConnectionError` is a `PermitError`. The other three aren't, and come from a mistake in the call. The SDK raises them before it sends anything.
+
+No error is a permission. Deny the action, as in [Deny access when a check fails](/sdk/python/errors-and-retries#deny-on-failure).
+
+If a check returns `False` and you expect `True`, see [A check returns False](/sdk/python/troubleshooting#denied).
+
+## Next steps
+
+- [Handle errors and retries in the Python SDK](/sdk/python/errors-and-retries)
+- [Use the Python SDK with FastAPI, Django, and Flask](/sdk/python/web-frameworks)
+- [Query a container PDP with the Python SDK](/sdk/python/container-pdp-queries)
+- [Test your permission checks in Python](/sdk/python/testing)
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities)

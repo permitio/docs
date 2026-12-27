@@ -1,0 +1,588 @@
+---
+sidebar_position: 1.03
+title: Check permissions in Spring Boot, Ktor, and servlet apps
+sidebar_label: Web frameworks
+description: "Use the Java SDK in a web app: one client for all threads, and checks in Spring Security, Ktor routes, and a servlet filter that deny on failure."
+---
+
+A web app asks Permit.io before it answers a request, and it has to deny the request when there is no answer. This guide is for Java and Kotlin developers who add permission checks to a Spring Boot app, a Ktor app, or an app with plain servlets. It shows where to keep the client, where to put the check, and which HTTP status to send.
+
+To build a Spring Boot app step by step, from the policy to the first check, see the [Spring Boot tutorial](/quick-start/spring-boot).
+
+## Prerequisites
+
+- Version 3 of the SDK, `io.permit:permit-java`, and a running policy decision point (PDP). See [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+- The environment variables `PERMIT_API_KEY` and `PERMIT_PDP_URL`.
+- A login that tells your app who the user is. Permit doesn't authenticate users.
+
+## Create one client for the app \{#client}
+
+Create the client once, when the app starts, use it for every request, and close it when the app stops. The `Permit` client is safe for all threads:
+
+| Where the code runs | What to do |
+|---|---|
+| Spring Boot | Declare the client as a bean, as in [Check permissions with Spring Security](#spring-boot). Spring closes it when the app stops. |
+| Ktor | Create the client in `main()`, and close it on the event `ApplicationStopped`. See [Check permissions in Ktor](#ktor). |
+| Plain servlets | Create and close the client in a `ServletContextListener`. See [Check permissions in a servlet filter](#servlets). |
+| Virtual threads | Nothing. A call to the SDK blocks its thread, and a virtual thread can wait. |
+| Spring WebFlux and other event loops | Move the call to a thread that may block, because a check in an event loop holds up other requests. See [Check without blocking a thread](/sdk/java/permission-checks#async). |
+
+Don't create a client in a controller method or a filter call. Each client opens its own connections, so every request would then wait for a new connection to the PDP.
+
+The examples set `pdpTimeout(Duration.ofSeconds(2))`, which ends a permission check after two seconds. The default is 30 seconds, and for that time a check without an answer holds a thread of your web server. See [Timeouts](/sdk/java/configuration#timeouts).
+
+## Choose where to check \{#where-to-check}
+
+| Place | What it knows | Use it for |
+|---|---|---|
+| [A servlet filter](#servlets) or [a rule for a group of routes](#spring-routes) | The user, the HTTP method, and the path | One rule for every route, such as "who may read documents" |
+| [A controller method](#spring-boot) or [a Ktor route](#ktor) | Also the record from your database, with its tenant | A decision about one object |
+
+You can use both. Whatever the place, send the user a different status for each outcome:
+
+| Outcome | HTTP status |
+|---|---|
+| Nobody is logged in | 401 |
+| `permit.check()` returns `false` | 403 |
+| The call throws a `PermitException`, so there is no decision | 503 |
+
+:::danger Take the user and the tenant from your own data
+Read the user from the session or the verified token, and the tenant from the record. A user key or a tenant in the parameters, the body, or a header of the request is a claim of the caller. With it, a caller can act as somebody else.
+
+The PDP doesn't compare the tenant of a check with the tenant of the stored object. A check with a wrong tenant can allow an object that the user must not see.
+:::
+
+:::warning Confirm the email before you use it as the user key
+If your app doesn't confirm an email, a visitor can sign up with the email of somebody who has access in Permit, and gets that access. An ID that never changes, such as the ID in your database, is a safer user key.
+:::
+
+## Check permissions with Spring Security \{#spring-boot}
+
+Spring Security authenticates the user, and calls your code before a controller method runs. This example is for Spring Boot 4 with Spring Security 7, and needs the starters `spring-boot-starter-webmvc` and `spring-boot-starter-security`. All files are in the package `com.example.documents`.
+
+### 1. Declare the client and turn on method security \{#spring-client}
+
+```java title="SecurityConfiguration.java"
+package com.example.documents;
+
+import io.permit.client.Permit;
+import java.time.Duration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+@EnableMethodSecurity
+public class SecurityConfiguration {
+    @Bean
+    public Permit permit() {
+        return Permit.builder().pdpTimeout(Duration.ofSeconds(2)).build();
+    }
+
+    @Bean
+    public SecurityFilterChain web(HttpSecurity http) throws Exception {
+        return http
+            .authorizeHttpRequests(requests -> requests.anyRequest().authenticated())
+            .httpBasic(Customizer.withDefaults())
+            .build();
+    }
+}
+```
+
+- **The client.** The builder reads `PERMIT_API_KEY` and `PERMIT_PDP_URL`. Spring calls `close()` on the bean when the app stops, because `Permit` is `AutoCloseable`.
+- **`@EnableMethodSecurity`.** Without this annotation, Spring Security ignores `@PreAuthorize`, and every logged-in user gets access.
+- **The login.** `httpBasic()` stands for the login of your app. With a JSON Web Token (JWT), the name of the user is the claim `sub`, unless you configure another claim.
+
+### 2. Write the check for one record \{#spring-check}
+
+This bean loads the record, and asks the PDP with the key and the tenant of the record:
+
+```java title="DocumentAccess.java"
+package com.example.documents;
+
+import io.permit.client.Permit;
+import io.permit.client.Resource;
+import io.permit.client.User;
+import org.springframework.stereotype.Component;
+
+@Component
+public class DocumentAccess {
+    private final Permit permit;
+    private final Documents documents;
+
+    public DocumentAccess(Permit permit, Documents documents) {
+        this.permit = permit;
+        this.documents = documents;
+    }
+
+    public boolean allows(String user, String action, String id) {
+        return documents.find(id)
+            .map(document -> permit.check(User.of(user), action, resourceOf(document)))
+            .orElse(false);
+    }
+
+    static Resource resourceOf(Document document) {
+        return Resource.of("document", document.id()).inTenant(document.tenant());
+    }
+}
+```
+
+`Documents` stands for your repository, and `Document` for your entity: a record with an `id`, a `tenant`, and a `title`. An ID that doesn't exist is denied like a document of somebody else, so the answer doesn't tell which IDs exist.
+
+### 3. Check before the controller method \{#spring-pre-authorize}
+
+The expression in `@PreAuthorize` calls the bean by its name. When it returns `false`, Spring Security answers with status 403, and the method doesn't run:
+
+```java title="DocumentController.java"
+package com.example.documents;
+
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/documents")
+public class DocumentController {
+    private final Documents documents;
+
+    public DocumentController(Documents documents) {
+        this.documents = documents;
+    }
+
+    @GetMapping("/{id}")
+    @PreAuthorize("@documentAccess.allows(authentication.name, 'read', #id)")
+    public String read(@PathVariable String id) {
+        return documents.find(id).orElseThrow().title();
+    }
+
+    @DeleteMapping("/{id}")
+    @PreAuthorize("@documentAccess.allows(authentication.name, 'delete', #id)")
+    public void delete(@PathVariable String id) {
+        documents.delete(id);
+    }
+}
+```
+
+:::warning A method without `@PreAuthorize` runs without a check
+In this controller, a method without the annotation runs for every logged-in user. When you add a method, such as an update, add its check in the same change. Test each method with a user who is denied.
+
+Spring Security checks a method when another bean calls it. A call from one method of the class to another, such as `read(id)` inside `delete()`, runs without the check.
+:::
+
+### 4. Filter a list \{#spring-list}
+
+A list has many records. `filterObjects()` checks them in one request to the PDP, and returns the ones that the user may read:
+
+```java title="DocumentListController.java"
+package com.example.documents;
+
+import io.permit.client.Permit;
+import io.permit.client.User;
+import java.util.List;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class DocumentListController {
+    private final Permit permit;
+    private final Documents documents;
+
+    public DocumentListController(Permit permit, Documents documents) {
+        this.permit = permit;
+        this.documents = documents;
+    }
+
+    @GetMapping("/documents")
+    public List<String> list(Authentication login) {
+        User user = User.of(login.getName());
+        return permit.filterObjects(user, "read", documents.all(), DocumentAccess::resourceOf)
+            .stream().map(Document::title).toList();
+    }
+}
+```
+
+- **Limit the query first.** The PDP gets one check for each record, and a page of results can have fewer records than the limit after the filter.
+- **Leave out records without a tenant.** `inTenant()` throws for a tenant that is null or blank, so one such record stops the whole list with status 500.
+- **Don't call Permit in `@PostFilter`.** That expression runs once for each record, so it sends one request for each.
+
+### 5. Answer when there is no decision \{#spring-errors}
+
+A check without an answer throws a `PermitException`, so the controller method doesn't run. This class turns the exception into status 503, for the checks in `@PreAuthorize` and for the calls inside a controller method:
+
+```java title="PermitErrors.java"
+package com.example.documents;
+
+import io.permit.client.PermitException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+@RestControllerAdvice
+public class PermitErrors {
+    private static final Logger log = LoggerFactory.getLogger(PermitErrors.class);
+
+    @ExceptionHandler(PermitException.class)
+    @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
+    public String noDecision(PermitException e) {
+        log.error("No access, because a call to Permit failed", e);
+        return "Try again later";
+    }
+}
+```
+
+Without this class, Spring Boot answers with status 500. The user has no access in both cases.
+
+:::warning An exception handler for every exception changes the answer
+If your app has an `@ExceptionHandler` for `Exception` or `RuntimeException`, it also gets the `AccessDeniedException` of Spring Security, and a denied user gets the status of that handler. Add a handler for `AccessDeniedException` that throws the exception again.
+:::
+
+### 6. Try it \{#spring-try}
+
+Start the app and the PDP. Send a request as a user who has a role with the permission `read` on `document` in the tenant of the record, and one as a user without it. In this example, both users have the password in `DEMO_PASSWORD`:
+
+```bash
+curl -i -u "john@permit.io:$DEMO_PASSWORD" http://localhost:8080/documents/report-7
+curl -i -u "jane@permit.io:$DEMO_PASSWORD" http://localhost:8080/documents/report-7
+```
+
+The first request returns the title of the document. The second one returns status 403. Stop the PDP and send the first request again: it returns status 503.
+
+Spring Security also refuses a `POST`, `PUT`, or `DELETE` that has no token against cross-site request forgery (CSRF), before your check runs. This example then answers with status 401, and an app that keeps the login in a session answers with status 403. If a user who has the permission is refused, look for the check in the [audit log](/how-to/use-audit-logs/types-and-filtering). Without an entry there, the request stopped before the permission check.
+
+### Check a group of routes with one rule \{#spring-routes}
+
+An `AuthorizationManager` decides about a request before Spring MVC looks for a controller. This rule maps the HTTP method to an action on the type `document`:
+
+```java title="DocumentRoutes.java"
+package com.example.documents;
+
+import io.permit.client.*;
+import java.util.Map;
+import java.util.function.Supplier;
+import org.springframework.security.access.AuthorizationServiceException;
+import org.springframework.security.authorization.*;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
+import org.springframework.stereotype.Component;
+
+@Component
+public class DocumentRoutes implements AuthorizationManager<RequestAuthorizationContext> {
+    private static final Map<String, String> ACTIONS =
+        Map.of("GET", "read", "HEAD", "read", "POST", "create", "DELETE", "delete");
+
+    private final Permit permit;
+
+    public DocumentRoutes(Permit permit) {
+        this.permit = permit;
+    }
+
+    @Override
+    public AuthorizationResult authorize(
+            Supplier<? extends Authentication> login, RequestAuthorizationContext context) {
+        String action = ACTIONS.get(context.getRequest().getMethod());
+        if (action == null) return new AuthorizationDecision(false);
+        User user = User.of(login.get().getName());
+        try {
+            return new AuthorizationDecision(
+                permit.check(user, action, Resource.of("document")));
+        } catch (PermitException e) {
+            throw new AuthorizationServiceException("A call to Permit failed", e);
+        }
+    }
+}
+```
+
+An HTTP method that isn't in the map is denied. Use the rule in the filter chain, after a check that somebody is logged in:
+
+```java title="RouteSecurity.java"
+package com.example.documents;
+
+import static org.springframework.security.authorization.AuthenticatedAuthorizationManager.authenticated;
+import static org.springframework.security.authorization.AuthorizationManagers.allOf;
+
+import org.springframework.context.annotation.*;
+import org.springframework.security.access.AuthorizationServiceException;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+public class RouteSecurity {
+    @Bean
+    public SecurityFilterChain web(HttpSecurity http, DocumentRoutes rule) throws Exception {
+        return http
+            .authorizeHttpRequests(requests -> requests
+                .requestMatchers("/documents/**").access(allOf(authenticated(), rule))
+                .anyRequest().authenticated())
+            .httpBasic(Customizer.withDefaults())
+            .exceptionHandling(errors -> errors.accessDeniedHandler((request, response, e) ->
+                response.sendError(e instanceof AuthorizationServiceException ? 503 : 403)))
+            .build();
+    }
+}
+```
+
+- **One filter chain.** This `web()` bean replaces the one in `SecurityConfiguration`.
+- **`allOf(authenticated(), rule)`.** Without `authenticated()`, the rule also runs for a visitor who isn't logged in, with the user key `anonymousUser`.
+- **The status.** The rule runs before Spring MVC, so `PermitErrors` doesn't see its exceptions. An `AuthorizationServiceException` denies the request, and the `accessDeniedHandler` sends the status 503 for it.
+
+:::warning This rule doesn't protect a single document
+The rule doesn't know the record. It asks about the type `document` in the default tenant of the client, so whoever may read documents there gets past it for `/documents/report-7` and for every other document. Keep the `@PreAuthorize` check of the record.
+:::
+
+## Check permissions in Ktor \{#ktor}
+
+The routes of Ktor are coroutines, and the calls of the SDK block. This example moves each check to the dispatcher for blocking calls, `Dispatchers.IO`. It needs the artifacts `ktor-server-core`, `ktor-server-netty`, `ktor-server-auth`, and `ktor-server-status-pages`.
+
+### 1. Write the check for one record \{#ktor-check}
+
+This function asks the PDP with the key and the tenant of the record. `Document` stands for your entity:
+
+```kotlin title="DocumentAccess.kt"
+package com.example.documents
+
+import io.permit.client.*
+import kotlinx.coroutines.*
+
+class Document(val id: String, val tenant: String, val title: String)
+
+suspend fun Permit.allows(user: String, action: String, document: Document): Boolean {
+    val resource = Resource.of("document", document.id).inTenant(document.tenant)
+    return withContext(Dispatchers.IO) { check(User.of(user), action, resource) }
+}
+```
+
+### 2. Protect the routes \{#ktor-routes}
+
+```kotlin title="Documents.kt"
+package com.example.documents
+
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.*
+import io.ktor.server.auth.*
+import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+import io.permit.client.*
+
+fun Application.documents(permit: Permit, find: suspend (String) -> Document?) {
+    install(StatusPages) {
+        exception<PermitException> { call, cause ->
+            call.application.log.error("No access, because a call to Permit failed", cause)
+            call.respond(HttpStatusCode.ServiceUnavailable)
+        }
+    }
+    routing {
+        authenticate {
+            get("/documents/{id}") {
+                val user = call.principal<UserIdPrincipal>()!!.name
+                val document = find(call.parameters["id"]!!)
+                if (document == null || !permit.allows(user, "read", document)) {
+                    return@get call.respond(HttpStatusCode.Forbidden)
+                }
+                call.respondText(document.title)
+            }
+        }
+    }
+}
+```
+
+- **The user.** Inside `authenticate`, Ktor runs the route only for a logged-in user, and answers everyone else with status 401. If your login uses sessions or JWTs, read the principal of that provider instead of `UserIdPrincipal`.
+- **The record.** `find` stands for your repository. The key and the tenant of the check come from the record, and not from the request. An ID that doesn't exist gets the same status 403 as a document of somebody else.
+- **`return@get`.** It ends the route after the refusal. Without it, the route goes on and sends the document.
+- **`StatusPages`.** It answers with 503 for each route whose check throws a `PermitException`.
+
+:::warning A route without a check runs without a check
+`authenticate` asks only for a login. Add the check together with the route, and test each route with a user who is denied.
+:::
+
+### 3. Create and close the client \{#ktor-client}
+
+```kotlin title="Main.kt"
+package com.example.documents
+
+import io.ktor.server.application.*
+import io.ktor.server.auth.*
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.permit.client.Permit
+import java.time.Duration
+
+val DOCUMENTS = listOf(
+    Document("report-7", "acme-corp", "Report 7"), Document("report-8", "globex", "Report 8"))
+
+fun main() {
+    val permit = Permit.builder().pdpTimeout(Duration.ofSeconds(2)).build()
+    val password = System.getenv("DEMO_PASSWORD")
+
+    embeddedServer(Netty, port = 8080) {
+        monitor.subscribe(ApplicationStopped) { permit.close() }
+        install(Authentication) {
+            basic {
+                validate { if (it.password == password) UserIdPrincipal(it.name) else null }
+            }
+        }
+        documents(permit) { id -> DOCUMENTS.find { it.id == id } }
+    }.start(wait = true)
+}
+```
+
+The login of the example gives every user the same password, so use it only on your own machine. Try the app with the two `curl` commands of [the Spring Boot example](#spring-try): the user with the permission gets the title of the document, and the other one gets status 403. When the PDP doesn't run, both get status 503.
+
+A user with a role in `acme-corp` only gets status 403 for `report-8`, because that document is in `globex`.
+
+## Check permissions in a servlet filter \{#servlets}
+
+A filter sees each request before your servlets do. This example is for Jakarta Servlet 6, for example in Tomcat 11 or Jetty 12. It allows a request only if its servlet and its HTTP method are in a list, and if the PDP allows the matching action.
+
+### 1. Map the request to a permission \{#servlet-map}
+
+```java title="RequestAccess.java"
+package com.example.documents;
+
+import io.permit.client.*;
+import jakarta.servlet.http.HttpServletRequest;
+import java.util.Map;
+
+public class RequestAccess {
+    private static final Map<String, String> ACTIONS =
+        Map.of("GET", "read", "HEAD", "read", "POST", "create", "DELETE", "delete");
+    private static final Map<String, String> RESOURCES = Map.of("/documents", "document");
+
+    private final Permit permit;
+
+    public RequestAccess(Permit permit) {
+        this.permit = permit;
+    }
+
+    public boolean allows(HttpServletRequest request) {
+        String action = ACTIONS.get(request.getMethod());
+        String resource = RESOURCES.get(request.getServletPath());
+        if (action == null || resource == null) return false;
+        return permit.check(User.of(request.getRemoteUser()), action, Resource.of(resource));
+    }
+}
+```
+
+- **A list of what is allowed.** A servlet or an HTTP method that isn't in the list is denied. A new servlet then stays closed until you add it.
+- **The servlet path.** `getServletPath()` is the path that chose the servlet, such as `/documents` for a servlet with the mapping `/documents/*`. Don't compare `getRequestURI()`, because the text of the request can have another form of the same path, such as `//documents` or `/%64ocuments`.
+
+:::warning This check doesn't protect a single document
+The class doesn't know the record. It asks about the type `document` in the default tenant of the client. In the servlet for one document, load the record, and check `Resource.of("document", id).inTenant(tenant)` with the tenant of the record.
+
+If your app has more tenants, take the tenant from the session, and check `Resource.of(resource).inTenant(tenant)`. Your app must then read only the records of that tenant.
+:::
+
+### 2. Write the filter \{#servlet-filter}
+
+```java title="PermitFilter.java"
+package com.example.documents;
+
+import io.permit.client.PermitException;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.*;
+import java.io.IOException;
+
+public class PermitFilter extends HttpFilter {
+    private final transient RequestAccess access;
+
+    public PermitFilter(RequestAccess access) {
+        this.access = access;
+    }
+
+    @Override
+    protected void doFilter(HttpServletRequest request, HttpServletResponse response,
+            FilterChain chain) throws IOException, ServletException {
+        int refusal = refusalOf(request);
+        if (refusal == 0) {
+            chain.doFilter(request, response);
+        } else {
+            response.sendError(refusal);
+        }
+    }
+
+    /** Returns the status for a request that stops here, or 0 for a request that may go on. */
+    private int refusalOf(HttpServletRequest request) {
+        if (request.getRemoteUser() == null) return HttpServletResponse.SC_UNAUTHORIZED;
+        try {
+            return access.allows(request) ? 0 : HttpServletResponse.SC_FORBIDDEN;
+        } catch (PermitException e) {
+            getServletContext().log("No access, because a call to Permit failed", e);
+            return HttpServletResponse.SC_SERVICE_UNAVAILABLE;
+        }
+    }
+}
+```
+
+The `catch` block covers the check and not your servlets, so an error of your app stays an error of your app.
+
+### 3. Register the filter and create the client \{#servlet-listener}
+
+A listener creates the client when the app starts, and closes it when the app stops:
+
+```java title="PermitListener.java"
+package com.example.documents;
+
+import io.permit.client.Permit;
+import jakarta.servlet.*;
+import jakarta.servlet.annotation.WebListener;
+import java.time.Duration;
+import java.util.EnumSet;
+
+@WebListener
+public class PermitListener implements ServletContextListener {
+    private Permit permit;
+
+    @Override
+    public void contextInitialized(ServletContextEvent event) {
+        permit = Permit.builder().pdpTimeout(Duration.ofSeconds(2)).build();
+        event.getServletContext()
+            .addFilter("permit", new PermitFilter(new RequestAccess(permit)))
+            .addMappingForUrlPatterns(EnumSet.of(DispatcherType.REQUEST), true, "/*");
+    }
+
+    @Override
+    public void contextDestroyed(ServletContextEvent event) {
+        permit.close();
+    }
+}
+```
+
+`true` puts the filter after the filters that your app declares in `web.xml` or with annotations, such as the filter of your login. `getRemoteUser()` returns the user of a login that the container or a security filter did. If your login keeps the user in a session, read the session instead.
+
+Try the app with a user who has the permission, with a user who doesn't, and without a PDP. The answers are 200, 403, and 503.
+
+To keep the list of URLs in Permit and not in your code, use [`permit.checkUrl()`](/sdk/java/container-pdp-queries#check-url) with URL mapping rules.
+
+## Check permissions in background jobs \{#jobs}
+
+A job runs after the request, and the user can lose the permission in between. Pass the user key to the job, and check again when the job starts. If the check throws, let the job fail, so that your scheduler or job queue runs it again later. Don't pass "the user was allowed" as an argument.
+
+In a method with `@Async` or in another thread, `SecurityContextHolder` of Spring Security has no user by default. Read the user key in the controller, and pass it as an argument.
+
+## Mistakes to avoid \{#mistakes}
+
+| Mistake | What happens | Do this |
+|---|---|---|
+| `catch (Exception e)` around the check, and then the action | An error of the PDP opens access | Catch `PermitException`, and answer with 503. |
+| `if (permit.check(...)) { ... }` without an `else` that ends the request | The code after the `if` runs for everyone | Return right after the refusal, or check in `@PreAuthorize`. |
+| `permit.check(...)` as a statement of its own | The result is lost, and everyone gets access | Use the result in an `if`. |
+| The tenant of the request or of the logged-in user in a check of one record | A role in that tenant opens a record of another tenant | Take the tenant from the record. |
+| One check, and then a change of the tenant or of another record | The PDP never decided about the new tenant or the other record | Check again with that key and tenant before you save. |
+| `Resource.of("document")` where you mean one document | The PDP answers for the resource type, and not for this document | Name the key and the tenant of the record. |
+| Checks in a loop | One request to the PDP for each record | Use [`filterObjects()` or `bulkCheck()`](/sdk/java/permission-checks#filter-objects). |
+| No `pdpTimeout()` | Each check holds a thread for up to 30 seconds when the PDP doesn't answer | Set a limit that is shorter than the timeout of your web server. |
+
+## Next steps
+
+- [Test code that uses the Java SDK](/sdk/java/testing)
+- [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries)
+- [Manage users and roles with the Java SDK](/sdk/java/users-and-roles)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

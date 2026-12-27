@@ -1,0 +1,504 @@
+---
+sidebar_position: 1.03
+title: Use the Python SDK with FastAPI, Django, and Flask
+sidebar_label: Web frameworks
+description: "Check permissions in FastAPI dependencies, sync and async Django views, and Flask routes with the Python SDK: one client for the app, 403 for a denial, and 503 without a decision."
+---
+
+A web app asks Permit.io before it answers a request, and it has to deny the request when there is no answer. This guide is for Python developers who add permission checks to a FastAPI, Django, or Flask app. It shows where to keep the client, where to put the check, and which HTTP status to send.
+
+To build an app step by step, from the policy to the first check, see the tutorials for [FastAPI](/quick-start/fastapi), [Django](/quick-start/django), and [Flask](/quick-start/flask).
+
+## Prerequisites
+
+- The `permit` package, and a running policy decision point (PDP). See [Check permissions with the Python SDK (asyncio)](/sdk/python/quickstart-python).
+- The environment variables `PERMIT_API_KEY` and `PERMIT_PDP_URL`.
+- A login that tells your app who the user is. Permit doesn't authenticate users.
+
+The commands use a policy with the resource `document` and the actions `read` and `delete`. In the tenant `acme-corp`, `john@permit.io` has a role that grants both, and `jane@permit.io` has no role.
+
+## Choose the client \{#client}
+
+| App | Client | Reason |
+|---|---|---|
+| FastAPI or Starlette, `async def` routes and dependencies | `from permit import Permit` | One event loop serves all requests. |
+| FastAPI, `def` routes | `from permit.sync import Permit` | FastAPI runs them in threads. |
+| Django with sync views | `from permit.sync import Permit` | Each request has its own thread. |
+| Django with async views on an ASGI server | `from permit import Permit` | One event loop serves all requests. |
+| Flask, also with `async def` views | `from permit.sync import Permit` | Flask starts an event loop for each async request, so an asyncio client opens a new connection each time. |
+| Celery and other job queues | `from permit.sync import Permit` | A task is a normal function. |
+
+- Create the client once, at the start of the app, and use it for every request. Each client has its own connections.
+- Set `pdp_timeout`. Without it, a check that gets no answer holds the request for up to 300 seconds. See [Timeouts](/sdk/python/configuration#timeouts).
+- Worker processes, such as those of Gunicorn and Celery, can use a client that the parent process created. Each process opens its own connections.
+
+## Choose the answer for each outcome \{#outcomes}
+
+| Outcome | HTTP status |
+|---|---|
+| Nobody is logged in | 401 |
+| `permit.check()` returns `False` | 403 |
+| The check raises a `PermitConnectionError`, so there is no decision | 503 |
+
+:::danger In async code, await every check
+`if permit.check(...):` without `await` is always true, because a coroutine is true. The route then lets every user in, also when the PDP is down. Python only writes a `RuntimeWarning` to the log. Test each route with a user who is denied. See [Test that access is refused](/sdk/python/testing#unawaited).
+:::
+
+:::danger Take the user and the tenant from your own data
+Read the user from the session or the verified token, and the tenant from the record. A user key or a tenant in the parameters, the body, or a header of the request is a claim of the caller. With it, a caller can act as somebody else.
+
+The PDP doesn't compare the tenant of a check with the tenant of the stored object. A check with a wrong tenant can allow an object that the user must not see.
+
+The SDK checks a resource without a tenant in the [default tenant](/sdk/python/configuration#default-tenant), where the user can have other roles. The apps on this page refuse a record without a tenant, and leave it out of a list.
+:::
+
+:::warning Confirm the email before you use it as the user key
+If your app doesn't confirm an email, a visitor can sign up with the email of somebody who has access in Permit, and gets that access. An ID that never changes, such as the ID in your database, is a safer user key.
+:::
+
+## Check permissions in FastAPI \{#fastapi}
+
+### 1. Add a login \{#fastapi-login}
+
+This dependency returns the key of the logged-in user. It gives every user the same password, so use it only on your own machine:
+
+```python
+# login.py
+import os
+import secrets
+from typing import Annotated
+
+from fastapi import Depends, HTTPException
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+
+def current_user(login: Annotated[HTTPBasicCredentials, Depends(HTTPBasic())]) -> str:
+    password = os.environ["DEMO_PASSWORD"].encode()
+    if not login.username or not secrets.compare_digest(login.password.encode(), password):
+        raise HTTPException(status_code=401, detail="Log in first")
+    return login.username
+```
+
+For a login with JSON Web Tokens, see [Verify the token in a dependency](/quick-start/fastapi#jwt-dependency-code).
+
+### 2. Create the client, and answer a failed check \{#fastapi-client}
+
+```python
+# access.py
+import logging
+import os
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from permit import Permit, PermitConnectionError
+
+permit = Permit(
+    token=os.environ["PERMIT_API_KEY"],
+    pdp=os.environ.get("PERMIT_PDP_URL", "http://localhost:7766"),
+    pdp_timeout=2,
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await permit.close()
+
+
+async def no_decision(request: Request, error: PermitConnectionError) -> JSONResponse:
+    logging.error("No access, because the check failed: %s", error)
+    return JSONResponse({"detail": "Try again later"}, status_code=503)
+```
+
+`lifespan` closes the connections when the app stops. `no_decision` becomes the handler for each failed check in the next step.
+
+### 3. Check in a dependency \{#fastapi-dependency}
+
+A dependency loads the record, checks the permission, and gives the record to the route. A route can't get a report without the check:
+
+```python
+# main.py
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException
+from permit import PermitConnectionError
+
+from access import lifespan, no_decision, permit
+from login import current_user
+
+app = FastAPI(lifespan=lifespan)
+app.add_exception_handler(PermitConnectionError, no_decision)
+
+# The reports by ID. This stands for your database.
+REPORTS = {
+    "7": {"title": "Budget", "tenant": "acme-corp"},
+    "8": {"title": "Salaries", "tenant": "globex"},
+}
+User = Annotated[str, Depends(current_user)]
+
+
+def report_for(action: str):
+    async def dependency(report_id: str, user: User) -> dict:
+        report = REPORTS.get(report_id)
+        if report is None:
+            raise HTTPException(status_code=404, detail="No such report")
+        resource = {"type": "document", "key": f"report-{report_id}", "tenant": report["tenant"]}
+        if not report["tenant"] or not await permit.check(user, action, resource):
+            raise HTTPException(status_code=403, detail="No access")
+        return report
+
+    return Depends(dependency)
+```
+
+Append the routes to `main.py`. Each one names the action that it needs:
+
+```python
+# main.py
+@app.get("/reports/{report_id}")
+async def read_report(report: Annotated[dict, report_for("read")]) -> dict:
+    return {"title": report["title"]}
+
+
+@app.delete("/reports/{report_id}", status_code=204)
+async def delete_report(report_id: str, report: Annotated[dict, report_for("delete")]) -> None:
+    del REPORTS[report_id]
+
+
+@app.get("/reports")
+async def list_reports(user: User) -> list[str]:
+    entries = [
+        {**report, "type": "document", "key": f"report-{report_id}"}
+        for report_id, report in REPORTS.items()
+        if report["tenant"]
+    ]
+    readable = await permit.filter_objects(user, "read", {}, entries)
+    return [entry["title"] for entry in readable]
+```
+
+A list checks all its records in one request with [`permit.filter_objects()`](/sdk/python/permission-checks#filter-objects). It sends only the fields of a resource to the PDP, and not the title. Write `type` and `key` after `**report`, so that a field of the record can't replace them.
+
+### 4. Run it \{#fastapi-run}
+
+```bash
+pip install "permit>=4.0.1,<5" fastapi uvicorn
+export PERMIT_API_KEY='<YOUR_API_KEY>'
+export PERMIT_PDP_URL='http://localhost:7766'
+export DEMO_PASSWORD='only-for-this-test'
+uvicorn main:app --port 8000
+```
+
+Send requests as both users:
+
+```bash
+curl -w ' %{http_code}\n' -u 'john@permit.io:only-for-this-test' http://localhost:8000/reports/7
+curl -w ' %{http_code}\n' -u 'jane@permit.io:only-for-this-test' http://localhost:8000/reports/7
+curl -w ' %{http_code}\n' -u 'john@permit.io:only-for-this-test' http://localhost:8000/reports/8
+curl -w ' %{http_code}\n' -u 'john@permit.io:only-for-this-test' http://localhost:8000/reports
+```
+
+John reads report 7. Jane has no role, and report 8 is in a tenant in which John has no role:
+
+```text
+{"title":"Budget"} 200
+{"detail":"No access"} 403
+{"detail":"No access"} 403
+["Budget"] 200
+```
+
+Stop the PDP, and send the first request again. The app has no decision, so it gives no access:
+
+```text
+{"detail":"Try again later"} 503
+```
+
+:::warning A route without the dependency runs without a check
+FastAPI doesn't know which routes need a permission. When you add a route, add its check in the same change, and test it with a user who is denied. When a route moves a report to another tenant, or changes another report too, check again with that key and tenant before you save.
+:::
+
+## Check permissions in sync Django views \{#django}
+
+### 1. Create the client and one function for all checks \{#django-client}
+
+This example has a Django app named `reports` with this model. `as_resource()` is the only place that turns a report into a resource, so each check has the right tenant. It refuses a report without an account:
+
+```python
+# reports/models.py
+from django.core.exceptions import PermissionDenied
+from django.db import models
+
+
+class Report(models.Model):
+    title = models.CharField(max_length=200)
+    account_key = models.CharField(max_length=100)
+
+    def as_resource(self) -> dict:
+        if not self.account_key:
+            raise PermissionDenied(f"Report {self.pk} has no account")
+        return {"type": "document", "key": f"report-{self.pk}", "tenant": self.account_key}
+```
+
+```python
+# reports/access.py
+import os
+
+from django.core.exceptions import PermissionDenied
+from permit.sync import Permit
+
+permit = Permit(
+    token=os.environ["PERMIT_API_KEY"],
+    pdp=os.environ.get("PERMIT_PDP_URL", "http://localhost:7766"),
+    pdp_timeout=2,
+)
+
+
+def require_permission(user, action: str, report) -> None:
+    if not permit.check(str(user.pk), action, report.as_resource()):
+        raise PermissionDenied
+```
+
+Django answers `PermissionDenied` with status 403. The user key is a text, so convert the ID of the user with `str()`.
+
+### 2. Check in the views \{#django-views}
+
+```python
+# reports/views.py
+from django.contrib.auth.decorators import login_required
+from django.http import HttpResponse, JsonResponse
+from django.shortcuts import get_object_or_404
+from django.views.decorators.http import require_GET, require_POST
+
+from reports.access import permit, require_permission
+from reports.models import Report
+
+
+@require_GET
+@login_required
+def show_report(request, report_id):
+    report = get_object_or_404(Report, pk=report_id)
+    require_permission(request.user, "read", report)
+    return JsonResponse({"title": report.title})
+
+
+@require_POST
+@login_required
+def delete_report(request, report_id):
+    report = get_object_or_404(Report, pk=report_id)
+    require_permission(request.user, "delete", report)
+    report.delete()
+    return HttpResponse(status=204)
+
+
+@require_GET
+@login_required
+def list_reports(request):
+    reports = list(Report.objects.exclude(account_key="").order_by("pk")[:100])
+    user = str(request.user.pk)
+    checks = [{"user": user, "action": "read", "resource": r.as_resource()} for r in reports]
+    answers = permit.bulk_check(checks)
+    readable = [r.title for r, allowed in zip(reports, answers, strict=True) if allowed]
+    return JsonResponse({"reports": readable})
+```
+
+- `login_required` sends a visitor who isn't logged in to the login page, with status 302. For an API, answer with status 401 instead.
+- `list_reports` leaves out the reports without an account, and checks the first 100 others only. A user who can read none of them gets an empty list, even if a later report is readable. With more reports, first narrow the query to the tenants of the user, and add pages.
+
+### 3. Answer a failed check \{#django-errors}
+
+A middleware turns each failed check into status 503. Without it, Django answers with status 500, which gives no access either:
+
+```python
+# reports/middleware.py
+import logging
+
+from django.http import HttpResponse
+from permit import PermitConnectionError
+
+
+class NoDecisionMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return self.get_response(request)
+
+    def process_exception(self, request, exception):
+        if not isinstance(exception, PermitConnectionError):
+            return None
+        logging.error("No access, because the check failed: %s", exception)
+        return HttpResponse("Try again later\n", status=503)
+```
+
+Add `"reports.middleware.NoDecisionMiddleware"` to the end of `MIDDLEWARE` in `settings.py`.
+
+These are the answers for John and Jane, for two reports of `acme-corp` and `globex`:
+
+| Request | John | Jane | John, PDP stopped |
+|---|---|---|---|
+| `GET` the report of `acme-corp` | 200 | 403 | 503 |
+| `GET` the report of `globex` | 403 | 403 | 503 |
+| `POST` the delete of the report of `acme-corp` | 204 | 403 | 503 |
+| `GET` the list | 200, one title | 200, an empty list | 503 |
+
+Django admin and `manage.py` commands don't call these views, so they run without these checks.
+
+## Check permissions in async Django views \{#django-async}
+
+An `async def` view uses the asyncio client. Read the user with `request.auser()`, and await the check:
+
+```python
+# reports/async_views.py
+import os
+
+from django.core.exceptions import PermissionDenied
+from django.http import HttpResponse, JsonResponse
+from django.shortcuts import aget_object_or_404
+from permit import Permit
+
+from reports.models import Report
+
+permit = Permit(
+    token=os.environ["PERMIT_API_KEY"],
+    pdp=os.environ.get("PERMIT_PDP_URL", "http://localhost:7766"),
+    pdp_timeout=2,
+)
+
+
+async def show_report(request, report_id):
+    user = await request.auser()
+    if not user.is_authenticated:
+        return HttpResponse("Log in first\n", status=401)
+
+    report = await aget_object_or_404(Report, pk=report_id)
+    if not await permit.check(str(user.pk), "read", report.as_resource()):
+        raise PermissionDenied
+    return JsonResponse({"title": report.title})
+```
+
+The view answers with 200 for John, 403 for Jane, 401 for a visitor, and 503 without a PDP. The middleware of the sync example works here too.
+
+- Run async views on an ASGI server, such as Uvicorn. On a WSGI server, Django starts an event loop for each request, so the client opens a new connection for each check. Use the sync client there.
+- Don't call the sync client in an `async def` view. It blocks all other requests of the process.
+
+## Check permissions in Flask \{#flask}
+
+In Flask, a function stops the request with `abort(403)`, and an error handler answers when the check fails. This app takes the tenant from the stored report:
+
+```python
+# app.py
+import os
+import secrets
+
+from flask import Flask, abort, g, request
+from permit import PermitConnectionError
+from permit.sync import Permit
+
+permit = Permit(
+    token=os.environ["PERMIT_API_KEY"],
+    pdp=os.environ.get("PERMIT_PDP_URL", "http://localhost:7766"),
+    pdp_timeout=2,
+)
+app = Flask(__name__)
+
+# The reports by ID. This stands for your database.
+REPORTS = {
+    "7": {"title": "Budget", "tenant": "acme-corp"},
+    "8": {"title": "Salaries", "tenant": "globex"},
+}
+
+
+@app.before_request
+def log_in():
+    login, password = request.authorization, os.environ["DEMO_PASSWORD"]
+    if not login or not login.username:
+        abort(401)
+    if not secrets.compare_digest((login.password or "").encode(), password.encode()):
+        abort(401)
+    g.user = login.username
+```
+
+`log_in()` runs before each route. It gives every user the same password, so use it only on your own machine. Append the checks and the routes:
+
+```python
+# app.py
+@app.errorhandler(PermitConnectionError)
+def no_decision(error):
+    app.logger.error("No access, because the check failed: %s", error)
+    return {"detail": "Try again later"}, 503
+
+
+def report_for(action: str, report_id: str) -> dict:
+    report = REPORTS.get(report_id) or abort(404)
+    resource = {"type": "document", "key": f"report-{report_id}", "tenant": report["tenant"]}
+    if not report["tenant"] or not permit.check(g.user, action, resource):
+        abort(403)
+    return report
+
+
+@app.get("/reports/<report_id>")
+def read_report(report_id):
+    return {"title": report_for("read", report_id)["title"]}
+
+
+@app.delete("/reports/<report_id>")
+def delete_report(report_id):
+    report_for("delete", report_id)
+    del REPORTS[report_id]
+    return "", 204
+```
+
+Start the app, and send requests as both users:
+
+```bash
+pip install "permit>=4.0.1,<5" flask
+export PERMIT_API_KEY='<YOUR_API_KEY>'
+export PERMIT_PDP_URL='http://localhost:7766'
+export DEMO_PASSWORD='only-for-this-test'
+flask run --port 8000
+```
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -u 'john@permit.io:only-for-this-test' http://localhost:8000/reports/7
+curl -s -o /dev/null -w '%{http_code}\n' -u 'jane@permit.io:only-for-this-test' http://localhost:8000/reports/7
+curl -s -o /dev/null -w '%{http_code}\n' -u 'john@permit.io:only-for-this-test' http://localhost:8000/reports/8
+```
+
+```text
+200
+403
+403
+```
+
+Without a PDP, each of these requests gets the status 503.
+
+- **`abort()` in the function.** The request ends there, so no code after `report_for()` runs for a user without the permission.
+- **A route without `report_for()`** runs for every logged-in user. Add the check together with the route.
+
+## Check a whole URL space \{#urls}
+
+To keep the list of protected URLs in Permit and not in your code, ask the PDP about the method and the URL of each request with [`permit.check_url()`](/sdk/python/container-pdp-queries#check-url). This check knows the type of the resource, and not the single record. For one record, keep the check in the route.
+
+## Check permissions in background jobs \{#jobs}
+
+A job runs after the request, and the user can lose the permission in between. Pass the user key to the job, and check again when the job starts. If the check raises, let the job fail without doing its work. Many job queues run a failed job again only if you set this up, such as `autoretry_for` in Celery. Don't pass "the user was allowed" as an argument.
+
+## Mistakes to avoid \{#mistakes}
+
+| Mistake | What happens | Do this |
+|---|---|---|
+| `permit.check()` without `await` in async code | Everybody gets access. | Await it, and test with a user who is denied. |
+| `except Exception:` around the check, and then the action | An error of the PDP opens access. | Catch `PermitConnectionError`, and answer with 503. |
+| The tenant of the request or of the logged-in user in a check of one record | A role in that tenant opens a record of another tenant. | Take the tenant from the record. |
+| A check of a record without a tenant | The check asks about the default tenant, where the user can have other roles. | Refuse the record before the check, and leave it out of a list. |
+| A check for `"document"` where you mean one report | The PDP answers for the resource type, and not for this report. | Name the `key` and the `tenant` of the record. |
+| One check, and then a change of the tenant or of another record | The PDP never decided about the new tenant or the other record. | Check again with that key and tenant before you save. |
+| Checks in a loop | One request to the PDP for each record. | Use [`bulk_check()` or `filter_objects()`](/sdk/python/permission-checks#bulk-check). |
+| A client in each request | Each check waits for a new connection. | Create one client for the app. |
+| No `pdp_timeout` | A check can hold a request for 300 seconds. | Set a limit that is shorter than the timeout of your web server. |
+
+## Next steps
+
+- [Test your permission checks in Python](/sdk/python/testing)
+- [Handle errors and retries in the Python SDK](/sdk/python/errors-and-retries)
+- [Manage users and roles with the Python SDK](/sdk/python/users-and-roles)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

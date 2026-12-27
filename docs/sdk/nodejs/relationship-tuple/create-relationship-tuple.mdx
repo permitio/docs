@@ -1,0 +1,167 @@
+---
+title: Create a relationship tuple with the Node.js SDK
+sidebar_label: Create a relationship tuple
+description: "Connect two resource instances with a relation, such as a folder and a document, and give access through the relationship, with the Node.js SDK."
+---
+
+`permit.api.relationshipTuples.create()` connects two resource instances with a relation in the Permit.io environment that your Node.js SDK client is connected to. For example, `folder:finance` `parent` `document:budget` states that the folder `finance` is the parent of the document `budget`. This reference is for backend developers who keep the relationships of a relationship-based access control (ReBAC) policy in step with their application data.
+
+A tuple alone gives nobody access. A role derivation uses the tuple: whoever has a role on the folder gets a role on the documents in it. See [Give access through a relationship](#give-access-through-a-relationship).
+
+## Prerequisites
+
+- The `permitio` package, version 3 or later, and the `PERMIT_API_KEY` environment variable with your [environment API key](/overview/get-api-key). See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- An ES module for the examples, because they use `await` outside a function: a `.ts` file with `"type": "module"` in `package.json`, or an `.mjs` file.
+- A relation on the resource of the object. See [Create a relation](/sdk/nodejs/resource/create-resource#create-a-relation).
+
+## Method signature
+
+| Method | Signature |
+|---|---|
+| `permit.api.relationshipTuples.create` | `create(tuple: RelationshipTupleCreate): Promise<RelationshipTupleRead>` |
+
+## Parameters
+
+The method takes one argument: a `RelationshipTupleCreate` object. Pass the object itself, not a JSON string.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `subject` | `string` | Yes | Resource instance that has the relation to the object, such as `folder:finance`, as an ID or in the format `resource_type:resource_instance_key`. |
+| `relation` | `string` | Yes | Key of a relation that the resource of the object defines, such as `parent`. |
+| `object` | `string` | Yes | The other resource instance, such as `document:budget`, in the same formats. |
+| `tenant` | `string` | If neither instance exists | Key or ID of the tenant that both instances belong to. |
+
+Read a tuple as a sentence: the subject is the relation of the object. `folder:finance` is the `parent` of `document:budget`.
+
+## Example
+
+The example puts the document `roadmap` into the folder `finance`:
+
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit();
+
+const tuple = await permit.api.relationshipTuples.create({
+  subject: "folder:finance",
+  relation: "parent",
+  object: "document:roadmap",
+});
+
+console.log(tuple.subject, tuple.relation, tuple.object);
+console.log("in", tuple.tenant);
+```
+
+```text
+folder:finance parent document:roadmap
+in acme-corp
+```
+
+If the tuple exists already, the method resolves to that tuple and doesn't throw, so your code can run it twice.
+
+## Give access through a relationship \{#give-access-through-a-relationship}
+
+This example lets `sam@permit.io` update the documents of one folder. The policy schema needs two parts, which you create once:
+
+- **A relation:** the resource `document` has the relation `parent` to `folder`.
+- **A role derivation:** the `owner` of a folder is an `editor` of each document in it. See [Create a role derivation](/sdk/nodejs/resource/create-resource#create-a-role-derivation).
+
+The program gives the user the role `owner` on the folder, puts the document `roadmap` into it, and checks two documents. It waits until a container policy decision point (PDP) has both changes:
+
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit({ proxyFactsViaPdp: true });
+const user = "sam@permit.io";
+const folder = "folder:finance";
+
+const users = permit.api.users.waitForSync(5, "fail");
+await users.assignRole({ user, role: "owner", resource_instance: folder });
+
+const tuples = permit.api.relationshipTuples.waitForSync(5, "fail");
+await tuples.create({ subject: folder, relation: "parent", object: "document:roadmap" });
+
+for (const key of ["roadmap", "payroll"]) {
+  const document = { type: "document", key, tenant: "acme-corp" };
+  console.log(`update ${key}:`, await permit.check(user, "update", document));
+}
+```
+
+The document `payroll` isn't in the folder, so the user can't update it:
+
+```text
+update roadmap: true
+update payroll: false
+```
+
+If the PDP can't be reached, `assignRole()` throws a `PermitApiError` and the example ends before the checks. If a change doesn't reach the PDP within the 5 seconds, the call throws a `PermitApiError` with `status` `424`, and Permit has the change all the same. The Cloud PDP doesn't serve facts calls. See [Local facts uploader](/how-to/manage-data/local-facts-uploader).
+
+The role on the document is derived, so [`permit.api.users.getAssignedRoles()`](/sdk/nodejs/role/get-assigned-roles) doesn't list it. When you [delete the tuple](/sdk/nodejs/relationship-tuple/delete-relationship-tuple), the user loses the access to `roadmap` and keeps the role on the folder.
+
+If a check denies a user who should have access, look at these causes:
+
+- **The check has no `key`.** A role on an instance counts only for a check of that instance.
+- **The direction is wrong.** The subject and the object are swapped in the relation or in the tuple.
+- **The derivation doesn't fit.** The role derivation names another role, another resource, or another relation.
+- **A direct role is in the way.** The user has a role directly on the document, and the derivation has the condition [`no_direct_roles_on_object`](/sdk/nodejs/resource/update-resource#update-role-derivations).
+
+## Which instances the call creates \{#missing-instances}
+
+An instance that you name by its resource and key, and that doesn't exist, is created without attributes. What `tenant` does depends on the instances:
+
+| Instances that exist | Effect of `tenant` |
+|---|---|
+| None | Required. Permit creates both instances in the tenant. |
+| One | Permit creates the other instance in the tenant of the first, so leave `tenant` out, or pass that tenant. |
+| Both | Not used. |
+
+In this example, neither the folder `legal` nor the document `contract` exists. It uses the `permit` client of the first example:
+
+```ts
+await permit.api.relationshipTuples.create({
+  subject: "folder:legal",
+  relation: "parent",
+  object: "document:contract",
+  tenant: "globex",
+});
+
+const instances = await permit.api.resourceInstances.list({ tenant: "globex" });
+console.log(instances.map(({ resource, key }) => `${resource}:${key}`));
+```
+
+```text
+[ 'folder:legal', 'document:contract' ]
+```
+
+:::warning A mistyped key creates an instance
+The method doesn't tell you that an instance was missing. A tuple with `document:budgets` creates that document, and the real document `budget` gets no relationship, so users who should have access are denied.
+:::
+
+## Return value
+
+The method resolves to a `RelationshipTupleRead` object with `subject`, `relation`, `object`, `tenant`, and their IDs. [List relationship tuples](/sdk/nodejs/relationship-tuple/list-relationship-tuples#tuple-fields) describes each field.
+
+## Errors
+
+| Error | Cause |
+|---|---|
+| `PermitApiError` with `status` `400` | The two instances are in different tenants, or `subject` or `object` is neither an ID nor in the format `resource_type:resource_instance_key`. |
+| `PermitApiError` with `status` `404` | The resource of the object has no such relation to the resource of the subject. Also when neither instance exists and `tenant` is missing, and when the tenant, a resource type, or an instance that you name by its ID doesn't exist. |
+| `PermitApiError` with `status` `422` | A field failed the validation of the Permit API. `validationErrors` names the fields. |
+| `PermitApiError` without a `status` | No answer arrived, and the change can be made all the same. `code` holds the reason, such as `ECONNRESET`. |
+| `PermitApiError` with `status` `401` or `403` | The API key has no access to the environment. |
+| `PermitContextError` | The SDK can't read what the API key gives access to, and doesn't send the call. The key is wrong, the Permit API can't be reached, or the key is for a project or an organization and no [environment is selected](/sdk/nodejs/environment-administration#select-an-environment). |
+
+The SDK never sends `create()` a second time by itself. You can repeat the call after any failure, because a tuple that exists is not created again.
+
+The SDK also writes one log line at the `error` level for each request that fails. The outputs on this page leave it out. See [Logging](/sdk/nodejs/configuration#logging) and [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries).
+
+To create many tuples in one request, see [Bulk create relationship tuples](/sdk/nodejs/bulk-requests-examples#1-bulk-create-relationship-tuples).
+
+## Related pages
+
+- [Delete a relationship tuple with the Node.js SDK](/sdk/nodejs/relationship-tuple/delete-relationship-tuple)
+- [List relationship tuples with the Node.js SDK](/sdk/nodejs/relationship-tuple/list-relationship-tuples)
+- [Create a resource instance with the Node.js SDK](/sdk/nodejs/resource-instance/create-resource-instance)
+- [How ReBAC policies work](/how-to/build-policies/rebac/overview)
+- [Create relationship tuple API endpoint](https://api.permit.io/v2/redoc#tag/Relationship-tuples/operation/create_relationship_tuple)

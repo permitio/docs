@@ -1,0 +1,422 @@
+---
+sidebar_position: 1.12
+title: Early access APIs in the Java SDK
+sidebar_label: Early access APIs
+description: "Use the early access APIs of Permit from Java and Kotlin: access requests, operation approvals, Permit Elements configurations, and Policy Guards."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+The Java SDK has methods for the parts of the Permit.io API that are in early access: access requests, operation approvals, the configurations of Permit Elements, and Policy Guards. This reference is for Java and Kotlin developers who build approval flows, set up Permit Elements (embeddable UI components) from code, or lock permissions across projects.
+
+The examples assume an initialized `Permit` client named `permit`, as set up in [Check permissions with the Java SDK](/sdk/java/quickstart-java). No call on this page needs a policy decision point (PDP), except the permission check before an approved operation.
+
+## What early access means \{#what-early-access-means}
+
+Permit can change an early access API before it is generally available. The Java SDK follows such a change, also in a minor release. Name an exact version of `io.permit:permit-java` in your build file, and test these calls when you change it.
+
+| Part | What it does | API key and identity |
+|---|---|---|
+| [`permit.accessRequests()`](#access-requests) | Creates, lists, and reviews access requests. | An environment API key. Each call names the user that it acts as. |
+| [`permit.elements()`](#elements-session), except `loginAs()` | Creates, lists, and reviews access requests and operation approvals as a logged-in user. | The token of the user's login replaces the API key. |
+| [`permit.elementsConfigs()`](#elements-configs) | Manages the configurations of Permit Elements. | An environment API key. |
+| [`permit.policyGuards()`](#policy-guards) | Manages Policy Guards. | An organization API key with admin access. |
+| [`permit.groups()`](/sdk/java/groups#list-groups), only the methods that list users, roles, children, or parents | Lists what belongs to a group. | An environment API key. |
+
+The calls for access requests, elements, and configurations act on one environment. With a project or organization API key, [select the environment](/sdk/java/environment-administration#select-an-environment) with `permit.withScope()`.
+
+## Access requests \{#access-requests}
+
+A user who lacks a role can request it. When a reviewer approves the request, Permit assigns the role to the user. The requests belong to an Elements configuration of the type `approval_flow`, which you create in the Permit dashboard or with [`permit.elementsConfigs()`](#elements-configs). For the flow in an application, see [Access Request element](/embeddable-uis/element/access-request).
+
+The first three arguments of each method of `permit.accessRequests()` are strings, in this order:
+
+| Argument | Description |
+|---|---|
+| `config` | The key or ID of the Elements configuration. |
+| `user` | The key or ID of the user that the call acts as: the requester in `create()` and `cancel()`, and the reviewer in `get()`, `approve()`, and `deny()`. |
+| `tenant` | The key or ID of the tenant. The user must be in the tenant. |
+
+In this code, `john@permit.io` requests the role `editor`. Replace `document-access` with the key of your configuration:
+
+```java
+import io.permit.client.model.AccessRequestCreateDetails;
+import io.permit.client.model.AccessRequestRead;
+import io.permit.client.model.AccessRequestUserCreate;
+
+AccessRequestCreateDetails editor =
+    AccessRequestCreateDetails.builder("acme-corp", "editor").build();
+
+AccessRequestRead request = permit.accessRequests().create(
+    "document-access", "john@permit.io", "acme-corp",
+    AccessRequestUserCreate.builder(editor).reason("I write the next report").build());
+System.out.println("The request is " + request.status().value());
+```
+
+```text
+The request is pending
+```
+
+`AccessRequestCreateDetails.builder()` takes the tenant and the role. For a role on one resource instance, add `resource()` and `resourceInstance()`.
+
+This method lets a reviewer approve a request by its ID:
+
+```java
+import io.permit.client.ForbiddenException;
+import io.permit.client.model.AccessRequestRead;
+import io.permit.client.model.AccessRequestReview;
+
+String approve(String reviewer, String requestId) {
+    AccessRequestReview review =
+        AccessRequestReview.builder().reviewerComment("Approved for the launch").build();
+    try {
+        AccessRequestRead reviewed = permit.accessRequests().approve(
+            "document-access", reviewer, "acme-corp", requestId, review);
+        return "The request is " + reviewed.status().value();
+    } catch (ForbiddenException e) {
+        return reviewer + " may not review the request, or it is not pending";
+    }
+}
+```
+
+For the reviewer `jane@permit.io` and the ID of the request, the method returns:
+
+```text
+The request is approved
+```
+
+:::danger Take the user from your session
+`permit.accessRequests()` uses your API key and trusts the user that you pass. Take the user from the authenticated session of your application, and never from the body or the query of a request. Otherwise a user can approve their own access as somebody else.
+:::
+
+### Who can review a request \{#reviewers}
+
+The [permission level](/embeddable-uis/permission-levels) that a role has in the configuration decides what its users can do:
+
+- **Level 1** reviews every request.
+- **Level 2** reviews a request if the requested role doesn't have Level 1 itself.
+- **Level 3** sees only their own requests.
+
+The Permit API refuses a reviewer who made the request, and a request that isn't pending. Both throw a `ForbiddenException`.
+
+### List, deny, and cancel requests \{#list-access-requests}
+
+This code prints the pending requests that `jane@permit.io` can see:
+
+```java
+import io.permit.client.AccessRequestListOptions;
+import io.permit.client.model.RequestStatus;
+
+AccessRequestListOptions pending =
+    AccessRequestListOptions.builder().status(RequestStatus.PENDING).build();
+
+permit.accessRequests().all("document-access", "jane@permit.io", "acme-corp", pending)
+    .forEach(request -> System.out.println(
+        request.requestingUserEmail() + ": " + request.reason()));
+```
+
+```text
+john@permit.io: I write the next report
+```
+
+- **Filters.** `status()` takes `RequestStatus.PENDING`, `APPROVED`, `DENIED`, or `CANCELED`. `role()`, `resource()`, and `resourceInstance()` narrow the list further. A configuration for the instances of a resource needs `resourceInstance()`, and the Permit API answers with status 400 without it.
+- **The user isn't a filter.** It is the user who reads the list, and not the user who made the requests.
+- **`deny()`** takes the same arguments as `approve()`, with an `AccessRequestReviewDeny` as the review.
+- **`cancel()`** withdraws a request as the user who made it. The Permit API refuses it for a user who can't manage users in the configuration. For such a user, call `permit.elements().cancelAccessRequest()` with their [session](#elements-session).
+- **Another role.** An approval always gives the role of the request. `approve()` with a review that has a `role()` throws an `IllegalArgumentException`. To give another role, call `permit.elements().updateAccessRequestReviewer()` before you approve.
+
+## Act as a logged-in user of Permit Elements \{#elements-session}
+
+`permit.elements().loginAs()` logs a user in to Permit Elements in one tenant. The other methods of `permit.elements()` then act as this user with the `elementsToken()` of the login, so the Permit API enforces what the user can do. This method logs a user in and returns the token:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.model.ElementsLogin;
+import io.permit.client.model.Secret;
+
+static Secret tokenOf(Permit permit, String user) {
+    ElementsLogin login = permit.elements().loginAs(user, "acme-corp");
+    Secret token = login.elementsToken();
+    if (token == null) {
+        throw new IllegalStateException("The login of " + user + " failed: " + login.error());
+    }
+    return token;
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.Permit
+import io.permit.client.model.Secret
+
+fun tokenOf(permit: Permit, user: String): Secret {
+    val login = permit.elements().loginAs(user, "acme-corp")
+    return login.elementsToken() ?: error("The login of $user failed: ${login.error()}")
+}
+```
+
+</TabItem>
+</Tabs>
+
+This code uses the method to list the pending access requests that `jane@permit.io` can see:
+
+```java
+import io.permit.client.ElementsAccessRequestListOptions;
+import io.permit.client.model.RequestStatus;
+
+ElementsAccessRequestListOptions pending = ElementsAccessRequestListOptions.builder()
+    .tenant("acme-corp")
+    .status(RequestStatus.PENDING)
+    .build();
+
+permit.elements()
+    .allAccessRequests("document-access", tokenOf(permit, "jane@permit.io"), pending)
+    .forEach(request -> System.out.println(
+        request.requestingUserEmail() + ": " + request.reason()));
+```
+
+```text
+john@permit.io: I write the next report
+```
+
+- **Check the login.** A login that the Permit API refuses throws nothing. The result then has `error()` and `errorCode()`, and no token.
+- **Use an environment API key with write or admin access.** The login uses the environment of the API key, and `permit.withScope()` doesn't change it.
+- **Pass the tenant to each list of access requests.** The token doesn't limit the list to the tenant of the login.
+- **Log in again when the token expires.** The call then throws an `UnauthorizedException`.
+- **Keep the tokens out of your logs.** `elementsToken()` and `redirectUrl()` return `Secret` values, which print as `[REDACTED]`. Call `reveal()` only to send one to the browser of this user.
+
+`loginAs()` itself is generally available. For the login route of an application, see [Log users in to Permit Elements](/embeddable-uis/element-login).
+
+## Operation approvals \{#operation-approvals}
+
+An operation approval lets a user do one sensitive operation on a resource instance after a reviewer approves it. The approval assigns the role `_Approved_` on the instance to the user. For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+
+When you create the first configuration of the type `operation_approval`, Permit adds two roles to its resource. For another resource in the same environment, create both roles yourself:
+
+| Role | Actions | Who has it |
+|---|---|---|
+| `_Reviewer_` | `review`, `approve`, and `deny` | The users to whom you assign it on the resource instance. |
+| `_Approved_` | `operate` | The user whose request was approved. |
+
+The methods take the key of the configuration, and the [token of a login](#elements-session). In this code, `john@permit.io` asks for an approval of the transfer `transfer-1`. The code then makes `jane@permit.io` a reviewer of the transfer:
+
+```java
+import io.permit.client.model.OperationApprovalCreateDetails;
+import io.permit.client.model.OperationApprovalRead;
+import io.permit.client.model.OperationApprovalUserCreate;
+import io.permit.client.model.RoleAssignmentCreate;
+
+OperationApprovalCreateDetails transfer = OperationApprovalCreateDetails
+    .builder("acme-corp", "transfer").resourceInstance("transfer-1").build();
+
+OperationApprovalRead approval = permit.elements().createOperationApproval(
+    "transfer-approvals", tokenOf(permit, "john@permit.io"),
+    OperationApprovalUserCreate.builder(transfer).reason("Pay the supplier").build());
+
+permit.roleAssignments().assign(RoleAssignmentCreate.builder("_Reviewer_", "jane@permit.io")
+    .tenant("acme-corp").resourceInstance("transfer:transfer-1").build());
+System.out.println("The transfer is " + approval.status().value());
+```
+
+```text
+The transfer is pending
+```
+
+`jane@permit.io` then approves the transfer. `approvalId` is the `id()` of the operation approval:
+
+```java
+import io.permit.client.model.OperationApprovalRead;
+import io.permit.client.model.OperationApprovalReview;
+
+OperationApprovalReview review =
+    OperationApprovalReview.builder().reviewerComment("Checked the invoice").build();
+
+OperationApprovalRead reviewed = permit.elements().approveOperationApproval(
+    "transfer-approvals", tokenOf(permit, "jane@permit.io"), approvalId, review);
+System.out.println("The transfer is " + reviewed.status().value());
+```
+
+```text
+The transfer is approved
+```
+
+- **The resource instance.** If it doesn't exist, `createOperationApproval()` creates it.
+- **The reviewer.** A reviewer needs the role `_Reviewer_` on the resource instance, and can't approve their own request. Otherwise the call throws a `ForbiddenException`.
+- **Check before the operation.** Call `permit.check()` with the action `operate` on the resource instance, and do the operation only when it returns `true`. See [Permission checks with the Java SDK](/sdk/java/permission-checks).
+- **The user keeps the role.** Permit doesn't take the role `_Approved_` away after the operation, so the user can repeat it.
+
+For an approval that counts once, take the role away before the operation, and do the operation only if both calls succeed:
+
+```java
+import io.permit.client.Resource;
+import io.permit.client.User;
+import io.permit.client.model.RoleAssignmentRemove;
+
+Resource transfer = Resource.of("transfer", "transfer-1").inTenant("acme-corp");
+if (!permit.check(User.of("john@permit.io"), "operate", transfer)) {
+    throw new IllegalStateException("The transfer is not approved");
+}
+
+permit.roleAssignments().unassign(
+    RoleAssignmentRemove.builder("_Approved_", "john@permit.io", "acme-corp")
+        .resourceInstance("transfer:transfer-1").build());
+System.out.println("Send the money");
+```
+
+```text
+Send the money
+```
+
+A PDP can still return `true` for a moment after the role is gone. A second request then stops at `unassign()`, which throws a `NotFoundException` for a role that the user doesn't have. After a lost connection, `unassign()` can throw the same exception although the user had the role. The operation doesn't run, and the user needs another approval.
+
+### List the operation approvals of a reviewer \{#list-operation-approvals}
+
+`listOperationApprovals()` returns one page of the operation approvals that the user can review. There is no method that reads all pages, because a page can be empty before the last one. Read on until `totalCount()` is reached:
+
+```java
+import io.permit.client.ListOptions;
+import io.permit.client.OperationApprovalListOptions;
+import io.permit.client.Page;
+import io.permit.client.model.OperationApprovalListItem;
+import io.permit.client.model.Secret;
+
+Secret token = tokenOf(permit, "jane@permit.io");
+long total = 1;
+for (int number = 1; (number - 1) * 100L < total; number++) {
+    OperationApprovalListOptions options = OperationApprovalListOptions.builder()
+        .page(ListOptions.builder().page(number).perPage(100).build())
+        .build();
+    Page<OperationApprovalListItem> page =
+        permit.elements().listOperationApprovals("transfer-approvals", token, options);
+    for (OperationApprovalListItem approval : page.items()) {
+        System.out.println(approval.reason() + ": " + approval.status().value());
+    }
+    total = page.totalCount();
+}
+```
+
+```text
+Pay the supplier: approved
+```
+
+## Elements configurations \{#elements-configs}
+
+An Elements configuration holds the settings of one element: its type, the level of each role, and its webhook. This code creates a User Management element in which the role `admin` has Level 1, and prints the levels:
+
+```java
+import io.permit.client.ConflictException;
+import io.permit.client.model.ElementsConfigCreate;
+import io.permit.client.model.ElementsType;
+import io.permit.client.model.PermissionLevelRoleRead;
+import java.util.List;
+import java.util.Map;
+
+Map<String, List<String>> levels =
+    Map.of("LEVEL_1", List.of("admin"), "LEVEL_4", List.of("viewer"));
+ElementsConfigCreate config = ElementsConfigCreate.builder(
+    "team-members", "Team members", ElementsType.USER_MANAGEMENT, Map.of(), levels).build();
+try {
+    permit.elementsConfigs().create(config);
+} catch (ConflictException e) {
+    System.out.println("The environment has a configuration team-members already");
+}
+
+permit.elementsConfigs().get("team-members").rolesToLevels().forEach((level, roles) ->
+    System.out.println(level + ": "
+        + roles.stream().map(PermissionLevelRoleRead::key).toList()));
+```
+
+The code prints each level that has roles, in no particular order:
+
+```text
+LEVEL_1: [admin]
+LEVEL_4: [viewer]
+```
+
+`ElementsConfigCreate.builder()` takes the first five fields, in this order. The others have a method:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| Key, name | `String` | Yes | The key and the display name of the configuration. |
+| Type | `ElementsType` | Yes | `USER_MANAGEMENT`, `AUDIT_LOG`, `APPROVAL_FLOW`, `OPERATION_APPROVAL`, or `APPROVAL_MANAGEMENT`. |
+| Settings | `Map` | Yes | The options of the element, such as its colors. `Map.of()` sets none. |
+| Roles to levels | `Map<String, List<String>>` | Yes | The keys are `LEVEL_1` to `LEVEL_4` and `HIDDEN`. The values are lists with the keys or IDs of roles. |
+| `emailNotifications()` | `boolean` | No | Whether Permit sends emails to users through your email provider. |
+| `webhook()` | `WebhookCreateWithElements` | No | The URL of your endpoint, and the bearer token that Permit sends to it. See [Element webhooks](/embeddable-uis/webhooks). |
+
+- **Read the levels with `get()`.** The results of `create()` and `update()` leave out the roles that didn't have a level before.
+- **An update keeps the other roles.** A role that `update()` doesn't name keeps its level. To take the level away, list the role under `HIDDEN`.
+- **An update replaces the whole webhook.** A webhook without a bearer token removes the token.
+
+## Policy Guards \{#policy-guards}
+
+A Policy Guard applies the same permission rules to every environment of several projects, and locks those permissions. A guard scope names the projects, and its rules name the permissions. An organization has at most one guard scope.
+
+:::warning A guard scope locks the projects
+While a project is in a guard scope, a change to a permission that a rule covers throws a `ForbiddenException`, and you can't delete the project or its environments. For the full list of what Permit locks, see [How Permit applies a Policy Guard](/how-to/policy-guard/policy_guard#how-permit-applies-a-policy-guard).
+:::
+
+This code needs a client with an organization API key with admin access. It creates a guard scope for the project `my-project`, and lets the role `viewer` read documents in every environment of the project:
+
+```java
+import io.permit.client.model.PolicyGuardRuleCreate;
+import io.permit.client.model.PolicyGuardScopeCreate;
+import io.permit.client.model.PolicyGuardScopeDetailCreate;
+import io.permit.client.model.TaskResultPolicyGuardScopeRead;
+import io.permit.client.model.TaskStatus;
+import java.time.Duration;
+import java.util.List;
+
+var project = PolicyGuardScopeDetailCreate.builder("my-project").build();
+permit.policyGuards().createScope(PolicyGuardScopeCreate.builder("baseline")
+    .policyGuardScopeDetails(List.of(project)).build());
+
+TaskResultPolicyGuardScopeRead task = permit.policyGuards().createRule("baseline",
+    PolicyGuardRuleCreate.builder("document", "read", true).roleKey("viewer").build(),
+    Duration.ofSeconds(10));
+if (task.status().equals(TaskStatus.FAILURE)) {
+    throw new IllegalStateException("The rule failed: " + task.error());
+}
+
+permit.policyGuards().allRules("baseline").forEach(rule -> System.out.println(
+    rule.roleKey() + (rule.isAllowed() ? " can " : " can't ")
+        + rule.actionKey() + " " + rule.resourceKey()));
+```
+
+```text
+viewer can read document
+```
+
+- **One guard scope.** `createScope()` throws a `ConflictException` when the organization has a guard scope already.
+- **Rules apply in the background.** The last argument is the longest time that the call waits for the task, up to 60 seconds. A task that failed throws nothing, so check `status()`. When the status is `TaskStatus.PROCESSING`, the task goes on, and the SDK has no method that reads its result later. Check the permission in the guarded environments, for example with `permit.roles().get()`.
+- **User sets.** Name a role with `roleKey()`, or a user set with `userSet(PolicyGuardConditionSet.builder(key, attribute, operator, value).build())`. Give the attribute without a prefix: `team`, and not `user.team`.
+- **Deleting a rule doesn't undo it.** After `deleteRule()`, `disassociateProject()`, or `deleteScope()`, the permissions that the rules gave stay in the projects. Remove them in each environment.
+- **An empty list isn't proof.** With a project or environment API key, `listScopes()` and `allScopes()` return no guard scopes and throw nothing, also when the organization has one.
+- **More projects.** `associateProject()` adds a project to a guard scope, and `disassociateProject()` removes one.
+
+For the rule types, see [Policy Guard API guide](/how-to/policy-guard/policy_guard_api).
+
+## Exceptions of early access calls \{#errors}
+
+| Exception | Cause |
+|---|---|
+| `NullPointerException`, `IllegalArgumentException` | An argument is null or blank, a key holds a `/`, or a value isn't valid. The SDK sends no request. |
+| `UnauthorizedException` | For `permit.accessRequests()`: the user or the tenant doesn't exist, or the user isn't in the tenant. For a method that takes the token of a login: the token expired. |
+| `ForbiddenException` | The level or the role of the user doesn't allow the action, the request isn't pending, or the API key has the wrong level. |
+| `NotFoundException` | The configuration, request, guard scope, or project doesn't exist. |
+| `ConflictException` | The key of the configuration or the rule exists, or the organization has a guard scope. |
+
+After a `PermitConnectionException` or a `ServerException`, the SDK doesn't repeat a review, because the first request may have worked. Read the status of the request before you review it again. See [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries#retries).
+
+## Related pages
+
+- [Permit Elements overview](/embeddable-uis/overview)
+- [Policy Guards](/how-to/policy-guard/policy_guard)
+- [Administer an environment with the Java SDK](/sdk/java/environment-administration)
+- [Java SDK API reference](https://permitio.github.io/permit-java/)

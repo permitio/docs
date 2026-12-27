@@ -4,165 +4,170 @@ sidebar_label: Policy sync script
 description: "Write a Node.js script that creates missing resources and roles in Permit.io and updates the permissions of existing roles with the Node.js SDK."
 ---
 
-Write a Node.js script that defines your resources and roles in code and applies them to a Permit.io environment with the Node.js SDK. The script creates each resource and role that doesn't exist yet, and updates the permissions of roles that already exist. You can run the script again after you change the definitions. This guide is for backend developers who keep the policy schema in source control instead of editing it in the Permit dashboard.
+Write a TypeScript program that defines your resources and roles in code and applies them to a Permit.io environment with the Node.js SDK. The script creates each resource and role that doesn't exist yet, and updates the permissions of roles that already exist. You can run the script again after you change the definitions. This guide is for backend developers who keep the policy schema in source control instead of editing it in the Permit dashboard.
 
 ## Prerequisites
 
-- Node.js 22.13.0 or later, and a project with the `permitio` package installed. See [Install the Permit.io SDK](/sdk/nodejs/quickstart-nodejs#1-install-the-permitio-sdk).
+- Node.js 24, which runs TypeScript files without a build step. With an earlier version from 22.13.0, compile the script with `tsc` first.
+- A project with the `permitio` package installed. See [Install the Permit.io SDK](/sdk/nodejs/quickstart-nodejs#1-install-the-permitio-sdk).
 - An API key for the environment that the script changes. See [Get your API key](/overview/get-api-key).
 
-## Parts of the policy script \{#steps-to-use-the-script}
+## Write the policy script \{#steps-to-use-the-script}
 
-The [full policy script](#attached-the-full-code-for-reference) has four parts, in this order.
+The script is one file with four parts. Create the file `sync-policy.mts`, and add the code of each step to its end.
 
 ### 1. Create a Permit client
 
-The script imports `Permit` from the `permitio` package and creates a client with an API key read from the `PERMIT_API_KEY` environment variable. The script calls only the Permit API, so it needs no PDP URL. The API key selects the environment that the script changes.
+```ts
+import { Permit, PermitApiError, type ResourceCreate } from "permitio";
 
-:::warning An API key in the script changes that environment's policy
-Anyone with your environment API key can change that environment's policy and data through the Permit API. Export the key in the shell that runs the script (`export PERMIT_API_KEY='<YOUR_API_KEY>'`), and don't commit the key to your repository.
+const permit = new Permit({ log: { level: "silent" } });
+```
+
+The client reads the API key from the `PERMIT_API_KEY` environment variable. The API key selects the environment that the script changes. The script calls only the Permit API, so it needs no policy decision point (PDP). The SDK logs are off, because every failure of a call is also thrown.
+
+:::warning The API key can change the policy of its environment
+Anyone with your environment API key can change that environment's policy and data through the Permit API. Pass the key as an environment variable, and don't commit it to your repository.
 :::
 
 ### 2. Define resources and roles \{#define-resources-and-roles}
 
-The script defines two arrays. Each item in `resources` is a `ResourceCreate` object with `key`, `name`, and `actions`. Each item in `roles` is a `RoleCreate` object with `key`, `name`, and `permissions` in the format `resource:action`. The three resources in the script share one `actions` object, because they have the same actions. Define every resource and action that the permissions of your roles reference. For all fields, see [Create a resource with the Node.js SDK](/sdk/nodejs/resource/create-resource) and [Create a role with the Node.js SDK](/sdk/nodejs/role/create-role).
+```ts
+const actions = {
+  create: { name: "Create" },
+  "read-all": { name: "Read all" },
+  delete: { name: "Delete" },
+  export: { name: "Export" },
+};
 
-### 3. Apply the definitions in createPolicy \{#create-policy-function}
+const resources: ResourceCreate[] = [
+  { key: "employee", name: "Employee", actions },
+  { key: "task", name: "Task", actions },
+  { key: "folder", name: "Folder", actions },
+];
 
-The `createPolicy` function loops over both arrays. It reads each resource and role with `permit.api.resources.get()` or `permit.api.roles.get()` and creates the item only when the Permit API returns HTTP `404`. For an existing role, the function compares the role's current permissions with the defined permissions and changes only the difference.
+const roles = [
+  {
+    key: "manager",
+    name: "Manager",
+    description: "Can export and delete employees",
+    permissions: ["employee:export", "employee:delete"],
+  },
+];
+```
 
-### 4. Run createPolicy and log the result \{#running-the-script}
+The three resources share one `actions` object, because they have the same actions. A permission has the format `resource:action`. Define every resource and action that the permissions of your roles name. For all fields, see [Create a resource with the Node.js SDK](/sdk/nodejs/resource/create-resource) and [Create a role with the Node.js SDK](/sdk/nodejs/role/create-role).
 
-The script calls `createPolicy()` and prints `done` when every resource and role is applied. On failure, it prints the error and exits with a nonzero status.
+### 3. Apply the definitions \{#create-policy-function}
 
-## Full policy script \{#attached-the-full-code-for-reference}
+Add a function that creates a missing resource:
 
-The full script defines three resources (`employee`, `task`, and `folder`) with `create`, `read-all`, `delete`, and `export` actions, and a `manager` role. For each resource and role, the script works as follows:
+```ts
+async function ifExists<T>(request: Promise<T>): Promise<T | undefined> {
+  try {
+    return await request;
+  } catch (error) {
+    if (error instanceof PermitApiError && error.status === 404) return undefined;
+    throw error;
+  }
+}
+
+async function syncResource(resource: ResourceCreate): Promise<string> {
+  if (await ifExists(permit.api.resources.get(resource.key))) return "exists";
+  await permit.api.resources.create(resource);
+  return "created";
+}
+```
+
+`ifExists()` accepts only the status 404 as "doesn't exist". Any other error, such as an API key without access, stops the script. The objects that the script wrote before the error stay in the environment.
+
+Add a function that creates a missing role, and changes only the difference in the permissions of a role that exists:
+
+```ts
+async function syncRole(role: (typeof roles)[number]): Promise<string> {
+  const stored = await ifExists(permit.api.roles.get(role.key));
+  if (!stored) {
+    await permit.api.roles.create(role);
+    return "created";
+  }
+
+  const current = stored.permissions ?? [];
+  const added = role.permissions.filter((permission) => !current.includes(permission));
+  const removed = current.filter((permission) => !role.permissions.includes(permission));
+
+  if (added.length > 0) await permit.api.roles.assignPermissions(role.key, added);
+  if (removed.length > 0) await permit.api.roles.removePermissions(role.key, removed);
+  return `${added.length} permissions added, ${removed.length} removed`;
+}
+```
+
+The function adds permissions before it removes others. If the new permissions can't be added, the role keeps the permissions that it had.
+
+### 4. Run the functions and print the result \{#running-the-script}
+
+```ts
+for (const resource of resources) {
+  console.log(`resource ${resource.key}: ${await syncResource(resource)}`);
+}
+for (const role of roles) {
+  console.log(`role ${role.key}: ${await syncRole(role)}`);
+}
+```
+
+The resources come first, because a role can only name a resource that exists. If a call fails, Node.js prints the error and exits with status 1, so a CI/CD job fails too. After you correct the cause, run the script again. It continues with what is missing.
+
+## What the script changes \{#attached-the-full-code-for-reference}
 
 | Item | Exists in Permit | What the script does |
 |---|---|---|
 | Resource | No | Creates the resource with `permit.api.resources.create()`. |
-| Resource | Yes | Logs `resource already exists` and leaves the resource unchanged. The script doesn't update the actions of an existing resource. |
+| Resource | Yes | Leaves the resource unchanged, also when its name or its actions differ from the definition. |
 | Role | No | Creates the role with `permit.api.roles.create()`. |
-| Role | Yes, with the same permissions | Logs `permissions for role: <key> are up to date`. |
-| Role | Yes, with different permissions | Removes the permissions the role has and the definition doesn't with `permit.api.roles.removePermissions()`, then adds the permissions the definition has and the role doesn't with `permit.api.roles.assignPermissions()`. |
+| Role | Yes, with the same permissions | Changes nothing. |
+| Role | Yes, with different permissions | Adds the missing permissions with `permit.api.roles.assignPermissions()`, then removes the ones that the definition doesn't have with `permit.api.roles.removePermissions()`. Leaves the name and the description unchanged. |
 
-The script checks [`PermitApiError.status`](/sdk/nodejs/configuration#errors) so a timeout or an authorization error stops the script before it tries to create the item.
+:::warning The script removes permissions that were added in the dashboard
+Users with the role lose this access when the PDP gets the change. Before the first run in an environment that has a policy, compare its roles with your definitions.
+:::
 
-```js
-const { Permit, PermitApiError } = require('permitio');
+The script deletes no resource and no role, and it doesn't touch a role that your definitions don't name.
 
-// The script calls only the Permit API, so it needs an API key and no PDP URL.
-// Read the API key from the environment instead of hardcoding it in the script.
-const permit = new Permit({
-    token: process.env.PERMIT_API_KEY,
-});
+If you add an action to a resource that exists, the script doesn't create the action, and it stops at a role that uses the action. Add the action first, in the dashboard or with `permit.api.resourceActions.create()`.
 
-// Every resource in this script has the same four actions.
-const actions = {
-    'create': { name: 'create' },
-    'read-all': { name: 'read-all' },
-    'delete': { name: 'delete' },
-    'export': { name: 'export' },
-};
-
-const resources = [
-    { key: 'employee', name: 'Employee', actions },
-    { key: 'task', name: 'Task', actions },
-    { key: 'folder', name: 'Folder', actions },
-];
-
-const roles = [
-    {
-        key: 'manager',
-        name: 'Manager',
-        description: 'Can export and delete employees',
-        permissions: ['employee:export', 'employee:delete'],
-    },
-];
-
-const createPolicy = async () => {
-    // create each resource that does not exist yet
-    for (const resource of resources) {
-        let resourceExists;
-        try {
-            resourceExists = await permit.api.resources.get(resource.key);
-        } catch (err) {
-            if (!(err instanceof PermitApiError) || err.status !== 404) throw err;
-            console.log('no resource: ' + resource.key);
-        }
-
-        if (!resourceExists) {
-            console.log('creating resource: ' + resource.key);
-            await permit.api.resources.create(resource);
-        } else {
-            console.log('resource already exists: ' + resource.key);
-        }
-    }
-
-    // create each role that does not exist yet, and align the permissions of the roles that do
-    for (const role of roles) {
-        let roleExists;
-        try {
-            roleExists = await permit.api.roles.get(role.key);
-        } catch (err) {
-            if (!(err instanceof PermitApiError) || err.status !== 404) throw err;
-            console.log('no role: ' + role.key);
-        }
-
-        if (!roleExists) {
-            console.log('creating role: ' + role.key);
-            await permit.api.roles.create(role);
-            continue;
-        }
-
-        console.log('role already exists: ' + role.key);
-        const current = roleExists.permissions ?? [];
-        const toAdd = role.permissions.filter((permission) => !current.includes(permission));
-        const toRemove = current.filter((permission) => !role.permissions.includes(permission));
-
-        if (toAdd.length === 0 && toRemove.length === 0) {
-            console.log('permissions for role: ' + role.key + ' are up to date');
-            continue;
-        }
-
-        console.log('updating permissions for role: ' + role.key);
-        if (toRemove.length > 0) {
-            await permit.api.roles.removePermissions(role.key, toRemove);
-        }
-        if (toAdd.length > 0) {
-            await permit.api.roles.assignPermissions(role.key, toAdd);
-        }
-    }
-};
-
-createPolicy()
-    .then(() => {
-        console.log('done');
-    })
-    .catch((err) => {
-        console.error(err);
-        process.exitCode = 1;
-    });
-```
+To write the complete definition of a resource, with its actions, use [`permit.api.resources.replace()`](/sdk/nodejs/resource/replace-resource). To write many roles in one request, use `permit.api.roles.bulkCreateOrReplace()`. Both calls remove what the definition of a resource or a role leaves out. See [Run the setup more than once](/sdk/nodejs/users-and-roles#setup-as-code).
 
 ## Verify the policy script \{#notes}
 
-1. Export your API key, save the full CommonJS script as `sync-policy.cjs`, and run it. Replace `<YOUR_API_KEY>` with the API key of the environment you want to change:
+1. Export your API key, and run the script. Replace `<YOUR_API_KEY>` with the API key of the environment that you want to change:
 
    ```bash
    export PERMIT_API_KEY='<YOUR_API_KEY>'
-   node sync-policy.cjs
+   node sync-policy.mts
    ```
 
-   In an empty environment, the first run logs a `no resource: <key>` line and a `creating resource: <key>` line for each of `employee`, `task`, and `folder`, then `no role: manager` and `creating role: manager`, and ends with `done`. The SDK also logs an error line before each `no resource` and `no role` line, because the Permit API answers `404` for an item that doesn't exist. You can ignore these lines.
+   In an empty environment, the script prints:
 
-2. Run the script a second time. The second run logs `resource already exists: <key>` for each resource, `role already exists: manager`, `permissions for role: manager are up to date`, and `done`.
+   ```text
+   resource employee: created
+   resource task: created
+   resource folder: created
+   role manager: created
+   ```
+
+2. Run the script a second time. It finds every object, and changes nothing:
+
+   ```text
+   resource employee: exists
+   resource task: exists
+   resource folder: exists
+   role manager: 0 permissions added, 0 removed
+   ```
 
 3. In the Permit dashboard, open the Policy Editor. The `employee`, `task`, and `folder` resources and the `manager` role appear, and `manager` has the `export` and `delete` permissions on `employee`.
 
 ## Next steps
 
+- [Manage users and roles with the Node.js SDK](/sdk/nodejs/users-and-roles)
 - [Create resources and roles with a Python policy script](/sdk/python/sync-policy-script/sync-policy)
 - [Create a role with the Node.js SDK](/sdk/nodejs/role/create-role)
 - [Build an RBAC policy](/how-to/build-policies/rbac/building-rbac-policy)

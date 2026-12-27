@@ -1,0 +1,505 @@
+---
+sidebar_position: 1.02
+title: Permission checks with the Node.js SDK
+sidebar_label: Permission checks
+description: "Check one object or many, filter a list, list a user's permissions and tenants, find who has access, and guard an action from Node.js."
+---
+
+The Permit.io Node.js SDK sends each permission check to a policy decision point (PDP). This page is for Node.js and TypeScript developers who need more than one `permit.check()` call, for example to filter a list or to show who has access. It describes `permitio` 3.2.0.
+
+The examples are ES modules in TypeScript, and assume a `Permit` client named `permit`, as set up in [Check permissions with the Node.js SDK](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+
+| Question | Method | PDP |
+|---|---|---|
+| May the user do this? | [`permit.check()`](#check) | Any |
+| Which of these checks pass? | [`permit.bulkCheck()`](#bulk-check) | Any |
+| Which objects of this list may the user see? | [`permit.filterObjects()`](#filter-objects) | Any |
+| What may the user do? | [`permit.getUserPermissions()`](#user-permissions) | Any |
+| In which tenants does the user have a role? | [`permit.getUserTenants()`](#user-tenants) | Any |
+| In which tenants may the user do this? | [`permit.checkAllTenants()`](#all-tenants) | Container PDP only |
+| Who may do this? | [`permit.getAuthorizedUsers()`](#authorized-users) | Any |
+| May the user send this HTTP request? | [`permit.checkUrl()`](#check-url) | Container PDP only |
+| Which role assignments does the PDP hold? | [`permit.getLocalRoleAssignments()`](#local-role-assignments) | Container PDP only |
+
+Every method returns a promise. Write `await` in front of each call, because [a promise is never a "no"](#await-every-check). By default, each method throws when it fails, so `false` and an empty result always come from the PDP. See [Errors of a check](#errors).
+
+"Container PDP only" means a PDP that you run yourself. See [Query a container PDP with the Node.js SDK](/sdk/nodejs/container-pdp-queries).
+
+## Check one object \{#check}
+
+`permit.check()` asks whether a user may do an action on a resource, and resolves to `true` or `false`:
+
+```ts
+const user = { key: "john@permit.io", attributes: { department: "finance" } };
+const report = { type: "document", key: "report-7", tenant: "acme-corp" };
+
+const allowed = await permit.check(user, "read", report, { ip: "192.0.2.7" });
+if (allowed) {
+  console.log("John may read the report");
+} else {
+  console.log("John may not read the report");
+}
+```
+
+When John has a role in the tenant `acme-corp` that grants `read` on `document`, the code prints:
+
+```text
+John may read the report
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `user` | `string` or `IUser` | Required. The key of the user, or an object with [the fields of a user](#user-fields). |
+| `action` | `string` | Required. The key of the action, such as `read`. |
+| `resource` | `string` or `IResource` | Required. The resource type or one object, as a string or as an object with [the fields of a resource](#resource-fields). |
+| `context` | `Context` | Optional. Data about the request, for [your own policy code](#context). |
+| `config` | `CheckConfig` | Optional. `timeout` in milliseconds and `throwOnError`, for this call only. See [Options for one call](#call-options). |
+
+### Name the resource \{#resource-forms}
+
+A resource is a type, such as `document`, or one object of a type, which Permit calls a resource instance:
+
+| Resource | What the check is about |
+|---|---|
+| `"document"` | The resource type, in the default tenant |
+| `"document:report-7"` | One resource instance, in the default tenant |
+| `{ type: "document", tenant: "acme-corp" }` | The resource type, in the tenant `acme-corp` |
+| `{ type: "document", key: "report-7", tenant: "acme-corp" }` | One resource instance, in the tenant `acme-corp` |
+
+A string can have one colon. With more, `permit.check()` throws a `PermitError`. If a key has a colon in it, pass an object, such as `{ type: "document", key: "2026:report-7" }`.
+
+A check of the type doesn't count the roles that the user has on single objects. If your policy has roles on resource instances, name the object.
+
+### Name the tenant \{#tenant}
+
+The PDP counts the roles that the user has in the tenant you name, and doesn't check that the object belongs to it. With a wrong tenant, a role in that tenant can allow an object of another one. Take the tenant from the record of the object in your database, and not from the request of the user:
+
+```ts
+const document = { type: "document", key: "report-7" };
+
+const inAcme = await permit.check("john@permit.io", "read", { ...document, tenant: "acme-corp" });
+const inGlobex = await permit.check("john@permit.io", "read", { ...document, tenant: "globex" });
+console.log(`acme-corp: ${inAcme}, globex: ${inGlobex}`);
+```
+
+For a user who has a role in `acme-corp` only, the code prints:
+
+```text
+acme-corp: true, globex: false
+```
+
+A resource without a tenant is checked in the default tenant of the client, which is `default` unless you change `multiTenancy.defaultTenant`. See [Constructor options](/sdk/nodejs/configuration#options). A `null` or empty tenant also means the default tenant, where the user can have other roles. If a record can lack its tenant, refuse such a record before the check, and leave it out of a list.
+
+### Fields of a user \{#user-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `key` | `string` | Required. The key of the user in Permit. |
+| `attributes` | `Record<string, any>` | Attributes for attribute-based access control (ABAC) rules. |
+| `email`, `firstName`, `lastName` | `string` | Data that only your own policy code can read. To change the email that ABAC rules read, [sync the user](/sdk/nodejs/user/sync-user). |
+
+### Fields of a resource \{#resource-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `type` | `string` | Required. The key of the resource type. |
+| `key` | `string` | The key of the object. Leave it out to ask about the type. |
+| `tenant` | `string` | The key of the tenant. Leave it out for the default tenant. |
+| `attributes` | `Record<string, any>` | Attributes for ABAC rules. |
+
+- **Attributes.** In a container PDP, the attributes that you send win over the stored ones of the same name. The attributes count for that check only, and don't change what Permit has stored. The Cloud PDP doesn't evaluate ABAC rules.
+- **A field that is `undefined`** counts as a field that you left out. With an undefined `key`, the check asks about the whole type, and with an undefined `tenant`, about the default tenant. Look up the record first, and deny if it doesn't exist or has no tenant. The TypeScript option `exactOptionalPropertyTypes` reports these values when it compiles.
+- **A wrong field name** isn't an error at run time. With `tenantKey` in place of `tenant`, the check runs in the default tenant. TypeScript reports the name in an object that you write in the call.
+
+## Await every check \{#await-every-check}
+
+A promise is an object, and JavaScript treats every object as true. A check without `await` never refuses anybody:
+
+| Wrong | What happens | Does `tsc` report it? |
+|---|---|---|
+| `if (permit.check(…)) { … }` | The block runs for every user. | Yes, in `strict` mode |
+| `if (!permit.check(…)) return` | The function never returns early, so every user passes the guard. | No |
+| `const allowed = permit.check(…)`, then `if (!allowed) return` | The same: every user passes the guard. | No |
+| `reports.filter(async (report) => await permit.check(…))` | The list keeps every entry, because the callback returns a promise. | No |
+
+Write `await` in front of the call, and use [`permit.filterObjects()`](#filter-objects) for a list. A linter finds the forms that `tsc` misses. For ESLint, turn on `no-misused-promises` and `no-floating-promises` of [typescript-eslint](https://typescript-eslint.io/rules/no-misused-promises/), which are also in its `recommendedTypeChecked` configuration:
+
+```js title="eslint.config.js"
+import { defineConfig } from "eslint/config";
+import tseslint from "typescript-eslint";
+
+export default defineConfig({
+  files: ["**/*.ts"],
+  extends: [tseslint.configs.base],
+  languageOptions: { parserOptions: { projectService: true } },
+  rules: {
+    "@typescript-eslint/no-misused-promises": "error",
+    "@typescript-eslint/no-floating-promises": "error",
+  },
+});
+```
+
+For the wrong forms in the table, ESLint reports `Expected non-Promise value in a boolean conditional`, or `Expected a non-Promise value to be returned` for `filter`. Also write a test in which the user is denied, as in [Test code that uses the Node.js SDK](/sdk/nodejs/testing). A guard without `await` fails that test.
+
+## Guard an action \{#guard}
+
+Do the work only after the check resolved to `true`. The function returns early when the PDP denies, and an error ends it before the work:
+
+```ts
+async function deleteReport(userKey: string, report: { id: string; tenant: string }) {
+  if (!report.tenant) return `${report.id} has no tenant, so nobody may delete it`;
+
+  const resource = { type: "document", key: report.id, tenant: report.tenant };
+  const allowed = await permit.check(userKey, "delete", resource);
+  if (!allowed) {
+    return `${userKey} may not delete ${report.id}`;
+  }
+
+  // Delete the report from your own database here.
+  return `${userKey} deleted ${report.id}`;
+}
+
+const report = { id: "report-7", tenant: "acme-corp" };
+console.log(await deleteReport("john@permit.io", report));
+console.log(await deleteReport("jane@permit.io", report));
+```
+
+When John has a role that grants `delete` and Jane doesn't, the code prints:
+
+```text
+john@permit.io deleted report-7
+jane@permit.io may not delete report-7
+```
+
+For the same guard in a web application, see [Check permissions in Express, Fastify, NestJS, and Next.js](/sdk/nodejs/web-frameworks).
+
+## Check many permissions in one request \{#bulk-check}
+
+`permit.bulkCheck()` sends different checks in one request, and resolves to the answers in the order of the checks:
+
+```ts
+const document = { type: "document", key: "report-7", tenant: "acme-corp" };
+
+const [mayRead, mayDelete] = await permit.bulkCheck([
+  { user: "john@permit.io", action: "read", resource: document },
+  { user: "john@permit.io", action: "delete", resource: document },
+]);
+
+console.log(`read: ${mayRead}, delete: ${mayDelete}`);
+```
+
+```text
+read: true, delete: false
+```
+
+`permit.bulkCheck(checks, context?, config?)` takes an array of objects with these fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `user` | `string` or `IUser` | Required. The same as in [`permit.check()`](#check). |
+| `action` | `string` | Required. The key of the action. |
+| `resource` | `string` or `IResource` | Required. A resource without a tenant is checked in the default tenant. |
+| `context` | `Context` | Optional. Data about the request, for this check only. The SDK merges it with the `context` of the call. |
+
+The checks can have different users, actions, resources, and tenants. The result has exactly one `true` or `false` for each check.
+
+- **An error covers all checks.** If the PDP can't answer one of the checks, the whole call throws, and you get no answer for the others.
+- **An empty list.** `permit.bulkCheck([])` resolves to `[]`, and `[].every(Boolean)` is `true` in JavaScript. Handle an empty list before you call `every()` on the result.
+- **Limits.** The PDP limits the size of a request and the time for it. Split a list with thousands of checks. The Cloud PDP also has a lower [rate limit](/concepts/pdp/cloud-pdp-capabilities#rate-limits) for bulk checks than for single checks.
+
+## Filter a list of objects \{#filter-objects}
+
+`permit.filterObjects()` resolves to the entries of a list that the user may act on, with one request. An entry is a resource, and can have other fields:
+
+```ts
+const reports = [
+  { type: "document", key: "report-7", tenant: "acme-corp", title: "Budget" },
+  { type: "document", key: "report-9", tenant: "globex", title: "Salaries" },
+];
+
+const readable = await permit.filterObjects("john@permit.io", "read", reports);
+for (const report of readable) {
+  console.log(report.title);
+}
+```
+
+For a user who may read documents in `acme-corp` only, the code prints:
+
+```text
+Budget
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `user` | `string` or `IUser` | Required. The same as in [`permit.check()`](#check). |
+| `action` | `string` | Required. The key of the action. |
+| `objects` | Array of `IFilterObject` | Required. Objects with `type`, and optionally `key`, `tenant`, `attributes`, and `context`. Text such as `"document:report-7"` isn't accepted. |
+| `context` | `Context` | Optional. Data about the request, for all entries. |
+| `config` | `CheckConfig` | Optional. See [Options for one call](#call-options). |
+
+The result has your own objects, in the order of the list. The SDK sends only the fields in the table to the PDP, and not your other fields. An empty list resolves to `[]` without a request.
+
+If the rows of your database have other field names, make the resource next to the row. Leave out a row without a tenant:
+
+```ts
+const rows = [
+  { id: 7, name: "Budget", owner: "acme-corp" },
+  { id: 9, name: "Salaries", owner: "globex" },
+];
+
+const readable = await permit.filterObjects(
+  "john@permit.io",
+  "read",
+  rows
+    .filter((row) => row.owner)
+    .map((row) => ({ type: "document", key: `report-${row.id}`, tenant: row.owner, row })),
+);
+
+console.log(readable.map((entry) => entry.row.name));
+```
+
+```text
+[ 'Budget' ]
+```
+
+Split a long list, and join the results. All reports of this sample are in `acme-corp`. When your records are in several tenants, take the tenant from each record:
+
+```ts
+const reports = Array.from({ length: 1200 }, (_, number) => ({
+  type: "document",
+  key: `report-${number}`,
+  tenant: "acme-corp",
+}));
+
+const readable: typeof reports = [];
+for (let start = 0; start < reports.length; start += 500) {
+  const part = reports.slice(start, start + 500);
+  readable.push(...(await permit.filterObjects("john@permit.io", "read", part)));
+}
+
+console.log(`${readable.length} of ${reports.length}`);
+```
+
+For a user who may read every report, the code sends three requests and prints:
+
+```text
+1200 of 1200
+```
+
+Filter after you read a page of records from your database, and not the whole table. For lists that are too large for this, see [Data filtering](/how-to/enforce-permissions/data-filtering).
+
+## List what a user may do \{#user-permissions}
+
+`permit.getUserPermissions()` resolves to an object with the permissions by object. Use it to show or hide parts of a user interface:
+
+```ts
+const found = await permit.getUserPermissions("john@permit.io", ["acme-corp"]);
+
+for (const [object, entry] of Object.entries(found)) {
+  console.log(`${object}: ${entry.permissions.join(", ")} (${entry.roles?.join(", ")})`);
+}
+```
+
+For a user with the role `viewer` in the tenant and the role `editor` on one document, the code prints:
+
+```text
+__tenant:acme-corp: document:read (viewer)
+document:report-7: document:read, document:write (editor)
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `user` | `string` or `IUser` | Required. The same as in [`permit.check()`](#check). |
+| `tenants` | `string[]` | Optional. Only the permissions in these tenants. |
+| `resources` | `string[]` | Optional. Only the permissions on these objects, such as `document:report-7`. |
+| `resource_types` | `string[]` | Optional. Only the permissions on objects of these types. The type of a tenant is `__tenant`. |
+| `config` | Object | Optional. `timeout`, `throwOnError`, and `context`. |
+
+The parameters go by position, so pass `undefined` for a filter that you don't use. A key of the result names the object: `__tenant:acme-corp` stands for a whole tenant, and `document:report-7` for one resource instance. Each value has these fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `permissions` | `string[]` | The permissions, such as `document:read`. |
+| `roles` | `string[]` or `undefined` | The keys of the roles that the user has in the tenant or on the object. The Cloud PDP can write a role in a tenant as `__tenant#viewer`. |
+| `tenant` | Object or `undefined` | The tenant, with `key` and `attributes`. |
+| `resource` | Object or `undefined` | The resource instance, with `type`, `key`, and `attributes`. |
+
+To ask for one permission, read the entry of the tenant. An object without permissions has no entry, so use `?.`:
+
+```ts
+const found = await permit.getUserPermissions("john@permit.io", ["acme-corp"]);
+const inTenant = found["__tenant:acme-corp"]?.permissions ?? [];
+
+console.log(`Show the button: ${inTenant.includes("document:create")}`);
+```
+
+```text
+Show the button: false
+```
+
+- **The filters aren't checks.** They narrow the result. Compare the key of the tenant before you use an entry, and call `permit.check()` before you do the work.
+- **An empty array.** If your list of tenants is empty because the user may see none, don't call the method. With an empty filter, the PDP returns the permissions in all tenants.
+- **ABAC rules.** The result holds the permissions from roles. A container PDP adds what ABAC rules grant when a flag in the `context` asks for it. See [Include ABAC rules in a query](/sdk/nodejs/container-pdp-queries#abac).
+
+## List the tenants of a user \{#user-tenants}
+
+`permit.getUserTenants()` resolves to the tenants in which the user has a role, for example for a menu that switches between them:
+
+```ts
+for (const tenant of await permit.getUserTenants("john@permit.io")) {
+  console.log(tenant.key);
+}
+```
+
+```text
+default
+acme-corp
+```
+
+Each entry has the `key` and the `attributes` of the tenant. The result leaves out a tenant in which the user is a member without a role. For the parameters, see [List the tenants of a user](/sdk/nodejs/container-pdp-queries#get-user-tenants).
+
+## Find the tenants in which a user may act \{#all-tenants}
+
+`permit.checkAllTenants()` resolves to the tenants in which the PDP allows the action. It needs a container PDP:
+
+```ts
+const tenants = await permit.checkAllTenants("john@permit.io", "write", "document");
+
+console.log(tenants.map((tenant) => tenant.key));
+```
+
+```text
+[ 'default', 'acme-corp' ]
+```
+
+An empty array means that the PDP allows the action in no tenant, or that it hasn't loaded its policy yet. For the parameters, the result, and a replacement for the Cloud PDP, see [Check a permission in all tenants with the Node.js SDK](/sdk/nodejs/all-tenants).
+
+## Find who may act on an object \{#authorized-users}
+
+`permit.getAuthorizedUsers()` resolves to the users who may do an action on a resource, with the roles that allow it:
+
+```ts
+const report = { type: "document", key: "report-7", tenant: "acme-corp" };
+const found = await permit.getAuthorizedUsers("read", report);
+
+for (const [user, assignments] of Object.entries(found.users)) {
+  console.log(`${user}: ${assignments.map((assignment) => assignment.role).join(", ")}`);
+}
+```
+
+For two users with a role in the tenant, a container PDP gives this output:
+
+```text
+john@permit.io: editor
+jane@permit.io: viewer
+```
+
+`permit.getAuthorizedUsers(action, resource, context?, config?)` resolves to an object with these fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `resource` | `string` | The resource, such as `document:report-7`. |
+| `tenant` | `string` | The key of the tenant. |
+| `users` | Object | The users by key. Each value is an array of assignments with the fields `user`, `role`, `tenant`, and `resource`. |
+
+- **Tenant.** The PDP doesn't compare the `tenant` with the tenant of the stored object, so take it from the record of the object.
+- **Nobody.** If no user may do the action, `users` is `{}`.
+- **ABAC rules.** The result leaves out a user whom only an ABAC rule allows. A container PDP adds these users when a flag in the `context` asks for it. See [Include ABAC rules in a query](/sdk/nodejs/container-pdp-queries#abac).
+- **Role names.** A role on one object has its type in front, such as `document#editor`. For a role in a tenant, a container PDP writes `viewer`, and the Cloud PDP writes `__tenant#viewer`.
+- **Not for a decision.** To allow an action, call `permit.check()`. It is one decision, and doesn't build the list of all users.
+
+## Check an HTTP request \{#check-url}
+
+`permit.checkUrl()` asks whether a user may send an HTTP request. The [URL mapping rules](/how-to/enforce-permissions/url-mapping/url-mapping-check) of your environment turn the method and the URL into an action and a resource. The method needs a container PDP:
+
+```ts
+const url = "https://app.example.com/documents/report-7";
+
+if (await permit.checkUrl("jane@permit.io", "DELETE", url, { tenant: "acme-corp" })) {
+  console.log("Jane may send the request");
+} else {
+  console.log("No access");
+}
+```
+
+For a user without a role that allows the request, the code prints:
+
+```text
+No access
+```
+
+The check is about the resource type of the rule, and not about the one object in the URL. To decide about one object, call `permit.check()` with its key and its tenant. The PDP also denies a URL that no rule matches. For the parameters, see [Check access to a URL](/sdk/nodejs/container-pdp-queries#check-url).
+
+## Read the role assignments of the PDP \{#local-role-assignments}
+
+`permit.getLocalRoleAssignments()` reads one page of the role assignments that a container PDP holds:
+
+```ts
+for (const assignment of await permit.getLocalRoleAssignments({ tenant: "acme-corp" })) {
+  console.log(`${assignment.user}: ${assignment.role}`);
+}
+```
+
+```text
+john@permit.io: editor
+jane@permit.io: viewer
+```
+
+A role assignment is data and not a decision. To allow an action, call `permit.check()`. For the filters and the pages, see [List role assignments from the PDP](/sdk/nodejs/container-pdp-queries#get-local-role-assignments).
+
+## Send a context \{#context}
+
+The `context` of a check is data about the request, such as an IP address. Only your own policy code can read it. The conditions of user sets and resource sets can't. For them, send the value as an attribute of the user or the resource.
+
+`permit.check()` and `permit.checkAllTenants()` take the context after the resource, `permit.filterObjects()` after the list, and `permit.bulkCheck()` after the checks. In `permit.checkUrl()`, it is the field `context` of `config`.
+
+`permit.getUserPermissions()`, `permit.getAuthorizedUsers()`, and `permit.getUserTenants()` also send a context to the PDP. Your own policy code can't read it in these three calls. The first two have [flags for ABAC rules](/sdk/nodejs/container-pdp-queries#abac) there.
+
+## Options for one call \{#call-options}
+
+The last argument of a check changes the timeout and the error behavior for that call:
+
+```ts
+const allowed = await permit.check(
+  "john@permit.io",
+  "read",
+  { type: "document", tenant: "acme-corp" },
+  {},
+  { timeout: 500, throwOnError: false },
+);
+
+console.log(allowed ? "John may read documents" : "No access");
+```
+
+```text
+John may read documents
+```
+
+If the PDP doesn't answer in 500 milliseconds, the check resolves to `false`, and the code prints `No access`.
+
+| Option | Description |
+|---|---|
+| `timeout` | The time for the call in milliseconds. `0` sets no limit. The default is the `timeout` of the client. |
+| `throwOnError` | With `false`, a failed call resolves to `false` or to an empty result. The default is the `throwOnError` of the client. |
+
+`permit.checkAllTenants()` has no options for one call. See [Behavior of throwOnError](/sdk/nodejs/configuration#throw-on-error) for the result of each method.
+
+## Errors of a check \{#errors}
+
+| Error | Cause |
+|---|---|
+| `PermitError` | An argument is wrong: a resource string with two colons, an invalid `timeout`, or a list with an empty position. The SDK sends nothing. |
+| `PermitConnectionError` | No PDP answers at the `pdp` address, or not within the `timeout`. |
+| `PermitPDPStatusError` | The PDP answered with an error status, or with a reply that holds no decision. `statusCode` has the status. It extends `PermitConnectionError`. |
+
+No error is a permission. Deny the action, as in [Deny access when a check fails](/sdk/nodejs/errors-and-retries#deny-on-failure).
+
+If a check resolves to `false` and you expect `true`, see [A check returns false](/sdk/nodejs/troubleshooting#denied).
+
+## Next steps
+
+- [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries).
+- [Check permissions in Express, Fastify, NestJS, and Next.js](/sdk/nodejs/web-frameworks).
+- [Query a container PDP with the Node.js SDK](/sdk/nodejs/container-pdp-queries).
+- [Test code that uses the Node.js SDK](/sdk/nodejs/testing).
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).

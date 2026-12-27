@@ -1,0 +1,359 @@
+---
+sidebar_position: 9
+title: Troubleshoot the Java SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of an exception or a wrong decision in the Java SDK: no reply from the PDP, status 401 to 500, a check that returns false, and build errors."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Find the message or the symptom that you see, with its cause and its fix. This reference is for Java and Kotlin developers whose call to Permit.io throws an exception, or whose permission check gives another result than expected. It describes version 3 of the SDK, `io.permit:permit-java`.
+
+## Find the failing part \{#find-the-cause}
+
+An application talks to two servers: the Permit API, which stores your data, and the policy decision point (PDP), which answers the checks. This program asks both:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.*;
+import java.util.function.Supplier;
+
+public class PermitDoctor {
+    public static void main(String[] args) {
+        try (Permit permit = Permit.builder().retry(RetryPolicy.none()).build()) {
+            System.out.println(permit);
+            ask("API", () -> "the key is for the environment " + permit.getScope().environment());
+            Resource document = Resource.of("document").inTenant("acme-corp");
+            User john = User.of("john@permit.io");
+            ask("PDP", () -> "the decision is " + permit.check(john, "read", document));
+        }
+    }
+
+    private static void ask(String server, Supplier<String> call) {
+        try {
+            System.out.println(server + ": " + call.get());
+        } catch (PermitException e) {
+            System.out.println(server + ": " + e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.*
+
+fun main() {
+    Permit.builder().retry(RetryPolicy.none()).build().use { permit ->
+        println(permit)
+        ask("API") { "the key is for the environment ${permit.scope.environment()}" }
+        val document = Resource.of("document").inTenant("acme-corp")
+        val john = User.of("john@permit.io")
+        ask("PDP") { "the decision is ${permit.check(john, "read", document)}" }
+    }
+}
+
+private fun ask(server: String, call: () -> String) =
+    try {
+        println("$server: ${call()}")
+    } catch (e: PermitException) {
+        println("$server: ${e.javaClass.simpleName}: ${e.message}")
+    }
+```
+
+</TabItem>
+</Tabs>
+
+Put a user, an action, a resource, and a tenant of your own in the check. Run the program where your application runs, with the same environment variables. When both servers answer, it prints lines like these. The environment is an ID:
+
+```text
+Permit[API https://api.permit.io, PDP http://localhost:7766]
+API: the key is for the environment 40ef0e48-a11f-4963-a229-e396c9f7e7c4
+PDP: the decision is true
+```
+
+- **The first line** shows the addresses that the client uses. If they are wrong, look at `PERMIT_PDP_URL` and `PERMIT_API_URL`, and at the calls of `pdpUrl()` and `apiUrl()` in your code.
+- **An exception in the line `API`** means that the API key or the way to the Permit API is wrong. The environment `null` means that the API key belongs to a project or to the organization.
+- **An exception in the line `PDP`** has its explanation in [No reply](#no-reply) or [Error statuses](#statuses).
+- **The decision is `false`,** and you expected `true`. See [A check returns false](#denied).
+
+### Log each request \{#log-requests}
+
+At the debug level, the client writes a line for each request. The line has no keys, headers, or bodies. With the logging of the JDK, put these lines into a file `logging.properties`:
+
+```properties
+handlers=java.util.logging.ConsoleHandler
+java.util.logging.ConsoleHandler.level=FINE
+io.permit.client.level=FINE
+```
+
+```bash
+java -Djava.util.logging.config.file=logging.properties -jar app.jar
+```
+
+In Spring Boot, set `logging.level.io.permit.client=debug` in `application.properties`. Each attempt gets a line with the call, the status, and the time:
+
+```text
+check POST /allowed: status 200, attempt 1, 2 ms
+get_user GET /v2/facts/{proj_id}/{env_id}/users/{user_id}: status 404, attempt 1, 1 ms
+```
+
+## The client can't be created \{#client}
+
+`build()` and `Permit.fromEnv()` check the settings, and throw an `IllegalArgumentException` for a setting that can't work:
+
+| Message | Cause and fix |
+|---|---|
+| `There is no API key. Set apiKey on the builder, or PERMIT_API_KEY` | The environment variable isn't set in this process, or it is empty. A variable in your shell doesn't reach a container, a service, or an IDE that started before. |
+| `apiKey is empty` | You passed `apiKey("")`, for example from a property without a value. |
+| `apiKey holds a space, a line break or another character that is not valid` | A key that was read from a file often ends with a line break. Call `strip()` on it. |
+| `pdpUrl must start with http:// or https://` | Write `http://localhost:7766`, and not `localhost:7766`. |
+| `pdpUrl needs a valid host and port. Java does not accept an underscore in a host name, ...` | Give the service in Docker Compose a name without an underscore, such as `permit-pdp`. |
+| `waitForSync needs factsViaPdp, because only the PDP container waits` | Add `factsViaPdp(true)`. See [Facts through the PDP](/sdk/java/configuration#facts-via-pdp). |
+| `Set either httpClient or sslContext. The HTTP client has its own TLS settings` | Set the `SSLContext` on your own `HttpClient`. |
+
+When a value comes from an environment variable, the message starts with the name of the variable, such as `PERMIT_PDP_URL must start with http:// or https://`.
+
+A `NullPointerException` with the message `apiKey` means that you passed `apiKey(null)`, for example from `System.getenv("PERMIT_KEY")` with a misspelled name.
+
+## No reply \{#no-reply}
+
+A `PermitConnectionException` means that no complete reply came. The message names the server, and has the exception of the JDK in parentheses:
+
+```text
+check: no reply from the PDP at http://localhost:7766 (ConnectException). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+| Text in the message | Cause | Fix |
+|---|---|---|
+| `(ConnectException)` | Nothing listens at this address and port, or the host name doesn't exist. | Start the PDP, and compare the port with the one that `docker ps` shows. See [Run the PDP](/overview/run-pdp). |
+| `(ConnectException)`, and your application runs in a container | `localhost` is the container of the application. | Use the name of the PDP container in the Docker network and its internal port, such as `http://permit-pdp:7000`. |
+| `(ConnectException)`, and `curl` reaches the PDP at `localhost` | The client uses only the first address of a host name. The PDP listens on the other one. | Set the address itself: `http://127.0.0.1:7766` or `http://[::1]:7766`. |
+| `(ConnectException)`, and the JVM has a proxy | The system properties `http.proxyHost` or `https.proxyHost` name a proxy that doesn't answer. | Correct the proxy, or add the host of the PDP to `http.nonProxyHosts`. See [Proxies and certificates](/sdk/java/configuration#proxies). |
+| `SSLHandshakeException: PKIX path building failed` | The server has a certificate that the JVM doesn't trust. | Set `sslContext()` with your certificate authority. See [Proxies and certificates](/sdk/java/configuration#proxies). |
+| `Unrecognized SSL message, plaintext connection?` | The URL starts with `https://`, and the server speaks HTTP. | Write `http://`. A container PDP serves HTTP unless something in front of it adds TLS. |
+| `HTTP/1.1 header parser received no bytes` | The server closed the connection without a reply. Often, the URL starts with `http://`, and the server speaks HTTPS. | Compare the start of the URL with the server. If it is right, read the logs of the PDP. |
+| `no complete reply from the PDP at ... within 30000 ms` | The server accepted the connection and didn't answer in time. The class is `PermitTimeoutException`. | Read the logs of the PDP. To fail earlier, set [`pdpTimeout()`](/sdk/java/configuration#timeouts). |
+| `a proxy asked for a password`, or `too many authentication attempts` | The proxy needs a user and a password, or the ones that it got are wrong. | See [A proxy with a password](/sdk/java/configuration#proxy-password). |
+| `the thread was interrupted` | Another part of your program canceled the task, for example a `Future.cancel(true)` or a shutdown. | None, if your program did it on purpose. |
+
+:::warning No reply is not a denial, and never a permission
+`permit.check()` throws when the PDP can't be reached. Code that catches the exception and goes on opens access. See [Deny access when a check fails](/sdk/java/errors-and-retries#deny-on-failure).
+:::
+
+## Error statuses \{#statuses}
+
+The message of a `PermitApiException` starts with the name of the operation and the status. After them come the error code, the text of the server, and the ID of the request, if the server sends them:
+
+```text
+get_user: status 404 NOT_FOUND: The requested data could not be found. User 'jane' not found. (request 0b1c)
+```
+
+| Message | Cause | Fix |
+|---|---|---|
+| `status 401. Check that the PDP runs with the same API key as this client`, or the same with 403 | The container runs with the API key of another environment, or with an old one. | Start the container with the API key that the client has. |
+| `status 401` or `403` from another call | The Permit API doesn't accept the API key, or the key isn't allowed to do this. | Copy the key again. For the calls that need more than an environment API key, see [API key levels](/sdk/java/environment-administration#api-key-levels). |
+| `status 404. Only the PDP container serves this call. The cloud PDP does not` | The client uses the Cloud PDP. | Set `pdpUrl()` to a container PDP. See [Query a container PDP with the Java SDK](/sdk/java/container-pdp-queries#pdp-support). |
+| `status 404: Not Found. If the object exists, check the API URL: the API answers an unknown path like this too` | `apiUrl()` has a wrong path. | Remove `apiUrl()` and `PERMIT_API_URL` to use the default. |
+| `status 404 NOT_FOUND` | No object has this key in the environment of the client. | Compare the key and the environment with the Permit dashboard. |
+| `status 409` | An object with the same key exists. | Read or update that object. For users, call [`permit.users().sync()`](/sdk/java/user/sync), which creates or updates. For a tenant, see [Create a tenant only if it doesn't exist](/sdk/java/users-and-roles#create-once). |
+| `status 422` | A field has a value that the API doesn't accept. | Read `errors()` of the `ValidationException`, which names each field. |
+| `status 424`, and `Permit made the change, and it did not reach the PDP within the wait` | The PDP container is slow or lost its connection to Permit. The change is saved. | Wait longer, or read the logs of the container. See [Facts through the PDP](/sdk/java/configuration#facts-via-pdp). |
+| `status 429` | Too many requests, and the retries didn't help. | Wait for `retryAfter()`. Use [bulk methods](/sdk/java/bulk-operations) in place of a loop. |
+| `status 302` or another status from 300 to 399 | The address answers with a redirect, often from `http` to `https`. | Set the URL to the final address. The client doesn't follow redirects. |
+| `status 500` from `check` | A container that has started hasn't loaded its policy yet, or the PDP failed. | Wait for the [health check](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints). If the error stays, read the logs of the container. |
+
+## A check returns false \{#denied}
+
+`false` is a decision: the PDP got the check, and no rule allows it. This program shows which roles Permit stores for the user, and which permissions the PDP knows:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.User;
+import io.permit.client.UserPermissionsQuery;
+import io.permit.client.model.RoleAssignmentRead;
+
+String user = "john@permit.io";
+
+for (RoleAssignmentRead found : permit.users().getAssignedRoles(user)) {
+    String object = found.resourceInstance() != null ? found.resourceInstance() : found.tenant();
+    System.out.println("Permit: " + found.role() + " on " + object);
+}
+
+permit.getUserPermissions(UserPermissionsQuery.of(User.of(user))).forEach((object, entry) ->
+    System.out.println("PDP: " + object + " allows " + entry.permissions()));
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.User
+import io.permit.client.UserPermissionsQuery
+
+val user = "john@permit.io"
+
+for (found in permit.users().getAssignedRoles(user)) {
+    println("Permit: ${found.role()} on ${found.resourceInstance() ?: found.tenant()}")
+}
+
+for ((name, entry) in permit.getUserPermissions(UserPermissionsQuery.of(User.of(user)))) {
+    println("PDP: $name allows ${entry.permissions()}")
+}
+```
+
+</TabItem>
+</Tabs>
+
+```text
+Permit: editor on acme-corp
+PDP: __tenant:acme-corp allows [document:read, document:update]
+```
+
+| What you see | Cause | Fix |
+|---|---|---|
+| No line with `Permit:` | The user has no role, or the role belongs to another user key, such as an email in place of an ID. | [Assign the role](/sdk/java/role/assign-role) to the key that your check sends. |
+| A role in another tenant than the check | A check without a tenant asks about the tenant `default`. | Name the tenant: `Resource.of("document").inTenant("acme-corp")`. |
+| `Permit:` has the role, and `PDP:` has nothing | The PDP doesn't have the change yet, or the client has a `scope()` that names another environment than the one of the PDP. | Wait a few seconds, and run the program again. Then compare the two environments. See [A change has no effect](#old-data). |
+| `PDP:` doesn't have the action | The role doesn't grant it, or the check has another spelling, such as `Read` in place of `read`. | Correct the role in the Policy Editor, or the action in the check. |
+| `PDP:` has the permission, and the check still returns `false` | The check names another resource type, instance, or tenant. | Compare the check with the entry in the audit log. |
+| The permission comes from an attribute rule | The Cloud PDP ignores attribute-based access control (ABAC) rules, and doesn't say so. | Use a container PDP. See [Include ABAC rules in a query](/sdk/java/container-pdp-queries#abac). |
+
+The **Audit Log** screen of the Permit dashboard shows each check with its user, action, resource, tenant, and decision. With [Debug Mode](/how-to/use-audit-logs/debug-mode) on, the entry of a denied check also has a code. Each code has a page with its fix:
+
+| Code | Meaning |
+|---|---|
+| [`user_not_synced`](/how-to/use-audit-logs/errors/user_not_synced) | Permit has no user with this key. |
+| [`no_such_tenant`](/how-to/use-audit-logs/errors/no_such_tenant) | The environment has no tenant with this key. |
+| [`no_such_resource`](/how-to/use-audit-logs/errors/no_such_resource), [`no_such_action`](/how-to/use-audit-logs/errors/no_such_action) | The policy doesn't have this resource type, or the resource doesn't have this action. |
+| [`no_user_roles`](/how-to/use-audit-logs/errors/no_user_roles) | The user has no role. |
+| [`no_role_in_tenant`](/how-to/use-audit-logs/errors/no_role_in_tenant) | The user has a role in another tenant only. |
+| [`no_permission`](/how-to/use-audit-logs/errors/no_permission) | No role of the user grants the action. |
+| [`cloud_pdp_not_supporting_abac`](/how-to/use-audit-logs/errors/cloud_pdp_not_supporting_abac) | The policy has ABAC rules, and the check went to the Cloud PDP. |
+
+If your check isn't in the audit log, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+
+## A check always allows \{#always-allowed}
+
+- **The result isn't used.** `permit.check(...)` as a statement of its own compiles, and its result is lost. Use it in an `if` that ends the method for a denied user.
+- **The exception opens access.** A `catch` block without a `return` or a `throw` goes on to the action. See [Deny access when a check fails](/sdk/java/errors-and-retries#deny-on-failure).
+- **The list of checks is empty.** `allMatch()` in Java and `all()` in Kotlin return `true` for an empty list. Handle an empty list before you call them on the result of `permit.bulkCheck()`. See [Check many permissions in one request](/sdk/java/permission-checks#bulk-check).
+- **The method has no check.** In Spring Security, a method without `@PreAuthorize` runs for every logged-in user, and without `@EnableMethodSecurity` the annotation does nothing. See [Check permissions with Spring Security](/sdk/java/web-frameworks#spring-boot).
+- **The tenant is wrong.** The PDP doesn't compare the tenant of the check with the tenant of the stored object. Take the tenant from the record of the object, and not from the request of the user. See [Name the tenant](/sdk/java/permission-checks#tenant).
+
+## A change has no effect \{#old-data}
+
+You assign a role, and the next check still returns `false`. The Permit API saves the change first, and the PDP gets it a moment later. If your program checks right after a write, send the write through a container PDP and wait for it:
+
+```java
+import io.permit.client.*;
+import io.permit.client.model.UserRoleCreate;
+import java.time.Duration;
+
+try (Permit permit = Permit.builder()
+        .factsViaPdp(true)
+        .waitForSync(Duration.ofSeconds(10), SyncPolicy.FAIL)
+        .build()) {
+    permit.users().assignRole(
+        "john@permit.io", UserRoleCreate.builder("viewer").tenant("acme-corp").build());
+
+    Resource document = Resource.of("document").inTenant("acme-corp");
+    System.out.println(permit.check(User.of("john@permit.io"), "read", document));
+}
+```
+
+```text
+true
+```
+
+If the PDP doesn't have the change after minutes, its connection to Permit is broken, or the client writes to another environment than the one of the PDP. Read the logs of the container, and compare the `scope()` of the client with the environment of the PDP.
+
+## Exceptions for a mistake in the call \{#arguments}
+
+An `IllegalArgumentException` or a `NullPointerException` is a mistake in the call. The SDK sent no request. These don't extend `PermitException`:
+
+| Message | Fix |
+|---|---|
+| `resource type holds a colon. Give the key of an object apart from its type` | Write `Resource.of("document", "report-7")`, and not `Resource.of("document:report-7")`. |
+| `The resource has no tenant, and the client has no default tenant. Name the tenant with inTenant(...)` | The client has `noDefaultTenant()`. Add `inTenant()` to the resource. |
+| `user key is blank`, `action is blank`, `tenant is blank`, or `resource key is blank` | A variable is an empty text. Check where it comes from, and refuse the request without a value. |
+| `user attributes holds a java.time.LocalDate. Use text, a number, a boolean, a List, a Map or null.`, or the same with another class | Convert the value, for example with `toString()`. |
+| `get_user: user_id holds a slash, which this client does not send` | A key in the path of a request can't have a slash. Use the ID of the object, or another key. |
+| `perPage is less than 1` | Pages and page sizes start at 1. |
+| A `NullPointerException` whose message is one name, such as `user key`, `action`, or `role` | The value with this name is null. |
+
+## Messages of an IllegalStateException \{#state}
+
+An `IllegalStateException` is a call that this client can't make:
+
+| Message | Fix |
+|---|---|
+| `list_roles needs the environment, and neither the API key nor the scope of this client has one. Use withScope to choose it`, or the same with another call | The API key belongs to a project or to the organization. Set `scope()`, or call [`permit.withScope()`](/sdk/java/environment-administration#select-an-environment). |
+| `The Permit client is closed` | The program called `permit.close()` before, or a `try` statement ended. Create the client once, and keep it. |
+| `Only the PDP container waits for sync. Set factsViaPdp on the builder` | `waitForSync()` of a service needs [facts through the PDP](/sdk/java/configuration#facts-via-pdp). |
+
+## An unexpected reply \{#unexpected-reply}
+
+An `UnexpectedResponseException` means that something answered with a success, and its reply isn't one of Permit:
+
+| End of the message | Cause and fix |
+|---|---|
+| `the reply is not valid JSON` | Another program listens at the address, or a proxy sent a web page. Open the address with `curl`. |
+| `the body is empty` | A proxy or a gateway answered in place of the server. |
+| `Decision.allow is missing` | The address belongs to another JSON service. Check the port of the PDP. |
+
+## The output shows [REDACTED] or an empty object \{#redacted}
+
+The SDK hides personal data and secrets when you print an object. The value is there, and its method returns it:
+
+```java
+import io.permit.client.model.UserRead;
+
+UserRead user = permit.users().get("john@permit.io");
+
+System.out.println(user.toString().contains("email=[REDACTED]"));
+System.out.println(user.email());
+```
+
+```text
+true
+john@permit.io
+```
+
+For a secret, such as the one of an API key, call `reveal()`. See [Personal data and secrets in logs](/sdk/java/users-and-roles#hidden-values).
+
+If a web endpoint returns an object of the SDK, the reply can be `{}`. JSON libraries such as Jackson look for methods that start with `get`, and the objects of the SDK have none. Copy the values that the caller may see into a record of your own, and return that.
+
+## The build fails \{#install}
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Could not find io.permit:permit-java:3.1.0` in Gradle, or `Could not resolve dependencies` in Maven | The build looks only in Maven Central. The SDK is in the repository `https://maven.permit.io`. | Add the repository. See [Install and initialize the Java SDK](/sdk/java/quickstart-java#install-and-initialize-the-java-sdk). If `settings.gradle` has `dependencyResolutionManagement`, add it there. |
+| The same, and your company uses Artifactory or Nexus Repository | The repository manager doesn't know `https://maven.permit.io`. | Add it there as a remote repository. |
+| `Dependency resolution is looking for a library compatible with JVM runtime version 11, but 'io.permit:permit-java:3.1.0' is only compatible with JVM runtime version 17 or newer` | Your project builds for a Java version before 17. | Set the Java version of the project to 17 or later. |
+| `UnsupportedClassVersionError`, with `class file version 61.0` | The application runs on a Java version before 17. | Run it on Java 17 or later. |
+| `package io.permit.client is not visible` | Your application has a `module-info.java`. | Add `requires io.permit.client;` to it. |
+| `unreported exception PermitApiError` or `package io.permit.sdk does not exist` | The code or an example is for version 2 of the SDK. | See [Upgrade the Java SDK to version 3](/sdk/java/upgrade-from-v2). |
+| `Only safe (?.) or non-null asserted (!!.) calls are allowed` in Kotlin | The method can return null, such as `lastName()` of a user. | Handle the null, for example `user.lastName() ?: ""`. |
+
+## Get help \{#support}
+
+Send these to [Permit support](https://io.permit.io/slack), or add them to an [issue of the Java SDK](https://github.com/permitio/permit-java/issues):
+
+- The class and the message of the exception. No message has your API key. It can repeat a value that you sent, such as an email, so read it before you post it in public.
+- `requestId()` of a `PermitApiException`, if it isn't null. Permit finds the request by this ID.
+- The output of [`PermitDoctor`](#find-the-cause), and the versions of `permit-java`, Java, and the PDP container.
+
+## Related pages
+
+- [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries)
+- [Configure the Java SDK](/sdk/java/configuration)
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

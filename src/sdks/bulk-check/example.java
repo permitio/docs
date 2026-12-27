@@ -4,16 +4,19 @@ import io.permit.client.Resource;
 import io.permit.client.User;
 import java.util.List;
 
-// reads the API key from the PERMIT_API_KEY environment variable
 Permit permit = Permit.builder()
+    .apiKey("<YOUR_API_KEY>")
     .pdpUrl("http://localhost:7766")
     .build();
 
-User user = User.of("john@example.com");
-Resource document = Resource.of("document").inTenant("default");
+User anna = User.of("anna@smith.com");
+User john = User.of("john@walker.com");
+User jane = User.of("jane@jarvis.com");
 
-List<Boolean> results = permit.bulkCheck(List.of(
-    CheckRequest.of(user, "read", document),
-    CheckRequest.of(user, "create", document)));
-
-System.out.println(results);
+List<Boolean> decisions = permit.bulkCheck(List.of(
+    CheckRequest.of(anna, "read", Resource.of("contract")),
+    CheckRequest.of(anna, "create", Resource.of("document")),
+    CheckRequest.of(john, "sign", Resource.of("contract")),
+    CheckRequest.of(jane, "authorize", Resource.of("invoice"))));
+// decisions.get(i) is the decision of the check at index i
+System.out.println(decisions);
