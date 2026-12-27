@@ -1,0 +1,370 @@
+---
+sidebar_position: 1.09
+title: Query a container PDP with the Java SDK
+sidebar_label: Container PDP queries
+description: "See which Java SDK calls need a container PDP, check access to a URL, find the tenants where a user can act, list local role assignments, and include ABAC rules in queries."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+A container PDP is a policy decision point (PDP) that you run next to your application. It serves every call of the Java SDK, and the Cloud PDP that Permit.io runs serves only a part of them. This reference is for Java and Kotlin developers who choose a PDP for an application, or whose call threw an exception with the text `Only the PDP container serves this call`.
+
+## Calls that each PDP serves \{#pdp-support}
+
+Every call in the table goes to the `pdpUrl()` of the client, and needs an environment API key:
+
+| Method of the client | PDP endpoint | Container PDP | Cloud PDP |
+|---|---|---|---|
+| [`check()`](/sdk/java/permission-checks#check) | `POST /allowed` | Yes | Yes |
+| [`bulkCheck()`](/sdk/java/permission-checks#bulk-check), [`filterObjects()`](/sdk/java/permission-checks#filter-objects) | `POST /allowed/bulk` | Yes | Yes |
+| [`getUserPermissions()`](/sdk/java/permission-checks#user-permissions) | `POST /user-permissions` | Yes | Yes |
+| [`getAuthorizedUsers()`](/sdk/java/permission-checks#authorized-users) | `POST /authorized_users` | Yes | Yes |
+| [`getUserTenants()`](/sdk/java/permission-checks#user-tenants) | `POST /user-tenants` | Yes | Yes |
+| [`authZen()`](/sdk/java/authzen) | `POST /access/v1/*`, `GET /.well-known/authzen-configuration` | Yes | Yes |
+| [`checkUrl()`](#check-url) | `POST /allowed_url` | Yes | No |
+| [`checkInAllTenants()`](#all-tenants-check) | `POST /allowed/all-tenants` | Yes | No |
+| [`getLocalRoleAssignments()`, `getAllLocalRoleAssignments()`](#local-role-assignments) | `GET /local/role_assignments` | Yes | No |
+
+Two more cases need a container PDP:
+
+- **Attribute-based access control (ABAC) policies.** The Cloud PDP ignores ABAC rules, whatever the call, and the reply doesn't say so. See [Include ABAC rules in a query](#abac).
+- **Facts through the PDP.** With `factsViaPdp(true)` on the builder, the calls for users, tenants, role assignments, resource instances, and relationship tuples go to the PDP too. See [Facts through the PDP](/sdk/java/configuration#facts-via-pdp).
+
+For the calls that Permit Nexus PDP serves, see [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
+
+## Prerequisites
+
+- Java 17 or later, and version 3 of the SDK, `io.permit:permit-java`. See [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+- Your environment API key. See [Get your API key](/overview/get-api-key).
+- A container PDP that runs with the same API key. See [Run the PDP](/overview/run-pdp).
+
+Some calls need a minimum version of the container:
+
+| Method | PDP version |
+|---|---|
+| `checkUrl()` | 0.2.19, and 0.8.0 for regex mapping rules |
+| `getLocalRoleAssignments()`, `getAllLocalRoleAssignments()` | 0.3.0 |
+| `getAuthorizedUsers()` | 0.4.0 |
+
+## Connect the client to a container PDP \{#client}
+
+Pass the address of the container to `pdpUrl()`, or set the environment variable `PERMIT_PDP_URL`. Without either, the client uses `http://localhost:7766`:
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.Resource;
+import io.permit.client.User;
+
+public class Main {
+    public static void main(String[] args) {
+        try (Permit permit = Permit.builder()
+                .apiKey("<YOUR_API_KEY>")
+                .pdpUrl("http://localhost:7766")
+                .build()) {
+            boolean permitted = permit.check(
+                User.of("john@permit.io"),
+                "read",
+                Resource.of("document").inTenant("acme-corp"));
+            System.out.println(permitted
+                ? "John can read documents"
+                : "John can't read documents");
+        }
+    }
+}
+```
+
+Replace `<YOUR_API_KEY>` with your environment API key. When John has a role in the tenant `acme-corp` that grants `read` on `document`, the program prints:
+
+```text
+John can read documents
+```
+
+If your application runs in a container too, `localhost` is the container of the application, and not the machine. Use the name of the PDP container in the Docker network, such as `http://permit-pdp:7000`. Port 7766 is the port that the machine publishes, and 7000 is the port inside the network. Java doesn't accept an underscore in a host name, so `http://permit_pdp:7000` throws an `IllegalArgumentException`.
+
+The other examples on this page use the `permit` of this program.
+
+## Check access to a URL with `checkUrl` \{#check-url}
+
+`permit.checkUrl()` asks whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule:
+
+```java
+import io.permit.client.User;
+
+String url = "https://app.example.com/documents/report-7";
+
+if (permit.checkUrl(User.of("john@permit.io"), "GET", url, "acme-corp")) {
+    System.out.println("John can send the request");
+} else {
+    System.out.println("John can't send the request");
+}
+```
+
+```text
+John can send the request
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `user` | `User` | Yes | The user, as in [`permit.check()`](/sdk/java/permission-checks#user-fields). |
+| `httpMethod` | `String` | Yes | The HTTP method, such as `GET`. |
+| `url` | `String` | Yes | The full URL, with the scheme and the host. The SDK doesn't open the URL. |
+| `tenant` | `String` | Yes | The tenant key. Your application must then answer with data of this tenant only. `checkUrl()` doesn't use the default tenant of the client. |
+| `context` | `Map<String, ?>` | No | Data about the request that only your own policy code can read. |
+
+The three texts after the user have the same type, so the compiler doesn't notice when you swap two of them.
+
+:::warning `checkUrl` checks the resource type and not the object
+The PDP checks the resource type of the mapping rule. The parts of the URL, such as `report-7`, become attributes, and not the key of a resource instance. A role on `document:report-7` therefore doesn't count, and a role in the tenant counts for every document. To decide about one object, call [`permit.check()`](/sdk/java/permission-checks#check) with its key and the tenant of its record.
+:::
+
+`checkUrl()` returns `true` when a rule matches and the policy allows the action. It returns `false` in these cases, and the result doesn't tell them apart:
+
+- The policy denies the action.
+- No rule matches the URL and the method.
+- The URL has two different values for a query parameter that the rule reads (PDP version 0.9.17 or later).
+- The container has started, and hasn't loaded its policy yet.
+
+Create the rules in the Permit dashboard, or with [`permit.proxyConfigs()`](/sdk/java/environment-administration#proxy-configs). See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+
+## Find the tenants where a user can act with `checkInAllTenants` \{#all-tenants-check}
+
+`permit.checkInAllTenants()` checks one action in every tenant of the environment, and returns the tenants that allow it:
+
+```java
+import io.permit.client.Resource;
+import io.permit.client.TenantDetails;
+import io.permit.client.User;
+import java.util.List;
+
+List<TenantDetails> tenants =
+    permit.checkInAllTenants(User.of("john@permit.io"), "read", Resource.of("document"));
+
+tenants.forEach(tenant -> System.out.println(tenant.key()));
+System.out.println("John can read documents in " + tenants.size() + " tenants");
+```
+
+For a user who can read documents in two tenants, the code prints:
+
+```text
+default
+acme-corp
+John can read documents in 2 tenants
+```
+
+The parameters are those of [`permit.check()`](/sdk/java/permission-checks#check): `user`, `action`, `resource`, and an optional `context`. The return value is a `List<TenantDetails>`:
+
+| Method | Type | Description |
+|---|---|---|
+| `key()` | `String` | The tenant key. |
+| `attributes()` | `Map<String, Object>` | The attributes of the tenant. |
+
+- **The tenant of the resource.** The PDP decides for each tenant, so a tenant in the resource doesn't change the result. The call also works on a client that has no default tenant.
+- **One object.** For a resource instance, the PDP doesn't compare the tenant with the one that the object is stored in. The result can have a tenant that the object isn't in.
+- **An empty list.** No tenant allows the action, or the container hasn't loaded its policy yet.
+- **Cost.** The PDP evaluates the policy once for each tenant, so the call takes longer in an environment with many tenants.
+
+On the Cloud PDP, call `permit.getUserPermissions()` without `withTenants()` instead. The entries whose key starts with `__tenant:` hold the permissions of the user in each tenant:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.ObjectPermissions;
+import io.permit.client.User;
+import io.permit.client.UserPermissionsQuery;
+import java.util.Map;
+
+Map<String, ObjectPermissions> found =
+    permit.getUserPermissions(UserPermissionsQuery.of(User.of("john@permit.io")));
+
+found.forEach((object, entry) -> {
+    if (object.startsWith("__tenant:") && entry.permissions().contains("document:read")) {
+        System.out.println(object.substring("__tenant:".length()));
+    }
+});
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.User
+import io.permit.client.UserPermissionsQuery
+
+val query = UserPermissionsQuery.of(User.of("john@permit.io"))
+val readable = permit.getUserPermissions(query).filter { (target, entry) ->
+    target.startsWith("__tenant:") && "document:read" in entry.permissions()
+}
+
+readable.keys.forEach { println(it.removePrefix("__tenant:")) }
+```
+
+</TabItem>
+</Tabs>
+
+```text
+acme-corp
+default
+```
+
+## List role assignments from the PDP \{#local-role-assignments}
+
+`permit.getAllLocalRoleAssignments()` reads the role assignments that the container holds, and asks for the next page when the loop gets there:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.LocalRoleAssignment;
+import io.permit.client.LocalRoleAssignmentListOptions;
+
+LocalRoleAssignmentListOptions filter = LocalRoleAssignmentListOptions.builder()
+    .user("john@permit.io")
+    .tenant("acme-corp")
+    .build();
+
+for (LocalRoleAssignment assignment : permit.getAllLocalRoleAssignments(filter)) {
+    String object = assignment.resourceInstance();
+    System.out.println(assignment.role() + " on "
+        + (object == null ? assignment.tenant() : object));
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.LocalRoleAssignmentListOptions
+
+val filter = LocalRoleAssignmentListOptions.builder()
+    .user("john@permit.io")
+    .tenant("acme-corp")
+    .build()
+
+for (assignment in permit.getAllLocalRoleAssignments(filter)) {
+    println("${assignment.role()} on ${assignment.resourceInstance() ?: assignment.tenant()}")
+}
+```
+
+</TabItem>
+</Tabs>
+
+For a user with the role `editor` in the tenant and the role `reviewer` on one document, the code prints:
+
+```text
+editor on acme-corp
+reviewer on document:report-7
+```
+
+`permit.getLocalRoleAssignments()` takes the same argument and returns one [`Page`](/sdk/java/lists-and-pagination#read-one-page). The PDP doesn't report how many role assignments there are, so `totalCount()` is null.
+
+| Method of the options builder | Type | Finds role assignments |
+|---|---|---|
+| `user()` | `String` | Of the user with this key. |
+| `role()` | `String` | Of the role with this key. |
+| `tenant()` | `String` | In the tenant with this key. Without it, the result covers all tenants. |
+| `resource()` | `String` | On the objects of this resource type. |
+| `resourceInstance()` | `String` | On this object, such as `document:report-7`. |
+| `page()` | `ListOptions` | On the page `page(n)`, from 1, with `perPage(n)` entries, at most 100. The default is 30 for one page, and 100 for all pages. |
+
+Every filter is optional, and both methods work without an argument. A null filter throws a `NullPointerException` and a blank one throws an `IllegalArgumentException`, because they would list the role assignments of every user.
+
+| Method of `LocalRoleAssignment` | Type | Description |
+|---|---|---|
+| `user()` | `String` | The user key. |
+| `role()` | `String` | The role key. |
+| `tenant()` | `String` | The tenant key. |
+| `resourceInstance()` | `String` or null | The object, or null for a role in the tenant. |
+
+:::warning A role assignment isn't a decision
+The list doesn't include what a role grants, or roles that a user gets through role derivation. To allow an action, call `permit.check()`.
+:::
+
+The PDP answers from the data that it has loaded, so a role that you assigned a moment ago can be missing. To read the role assignments that Permit stores, call `permit.roleAssignments().all()`. Comparing the two lists shows whether a change reached the PDP.
+
+## Include ABAC rules in a query \{#abac}
+
+`permit.check()`, `permit.bulkCheck()`, and the other checks evaluate ABAC rules on a container PDP without a setting. Two queries leave out what only an ABAC rule allows, unless a flag in the context asks for it:
+
+| Method | Flag in the context | Also needed |
+|---|---|---|
+| `getUserPermissions()` | `enable_abac_user_permissions`: `true` | `withResourceTypes()` with each type to evaluate, and `__tenant` to keep the permissions of the roles in tenants |
+| `getAuthorizedUsers()` | `enable_abac_authorized_users`: `true` | |
+
+```java
+import io.permit.client.Resource;
+import io.permit.client.User;
+import io.permit.client.UserPermissionsQuery;
+import java.util.List;
+import java.util.Map;
+
+UserPermissionsQuery query = UserPermissionsQuery.of(User.of("john@permit.io"))
+    .withTenants(List.of("acme-corp"))
+    .withResourceTypes(List.of("document", "__tenant"))
+    .withContext(Map.of("enable_abac_user_permissions", true));
+permit.getUserPermissions(query).forEach((object, entry) ->
+    System.out.println(object + ": " + String.join(", ", entry.permissions())));
+
+Resource report = Resource.of("document", "report-7").inTenant("acme-corp");
+var users = permit.getAuthorizedUsers(
+    "read", report, Map.of("enable_abac_authorized_users", true)).users();
+System.out.println("Can read the report: " + String.join(", ", users.keySet()));
+```
+
+ABAC evaluation needs more resources of the PDP, so set a flag only for the queries that need it. The Cloud PDP accepts the flags and doesn't evaluate the rules.
+
+## A container that hasn't loaded its policy yet \{#not-loaded}
+
+A container PDP that has started needs a moment to load the policy and the data of the environment. Until then, its answers depend on the call:
+
+| Method | Before the policy is loaded |
+|---|---|
+| `check()` | Throws a `ServerException` with status 500, after the retries. A container older than version 0.9.0 answers `false`. |
+| `bulkCheck()`, `filterObjects()` | Throw an exception. For a container older than 0.9.0, it is an `UnexpectedResponseException`. |
+| `checkUrl()` | Returns `false`. |
+| `checkInAllTenants()`, `getUserTenants()` | Return an empty list. |
+
+No answer allows an action, so the application stays safe, but users can be denied for a moment. Send traffic to a new container only after its health check answers with status 200. See [Verify the PDP is healthy](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints).
+
+## Handle a container-only call on the Cloud PDP \{#container-pdp-only-error}
+
+The Cloud PDP answers a call that only a container PDP serves with status 404 and an empty body. The method then throws a `NotFoundException`, after one request and without a retry:
+
+```java
+import io.permit.client.NotFoundException;
+import io.permit.client.User;
+
+try {
+    permit.checkUrl(User.of("john@permit.io"), "GET",
+        "https://app.example.com/documents", "acme-corp");
+} catch (NotFoundException e) {
+    System.out.println(e.getMessage());
+}
+```
+
+```text
+check_url: status 404. Only the PDP container serves this call. The cloud PDP does not
+```
+
+The exception means a wrong PDP, and not a missing object. Set `pdpUrl()` or `PERMIT_PDP_URL` to a container PDP.
+
+These exceptions can come from every call on this page:
+
+| Exception | Cause |
+|---|---|
+| `NullPointerException`, `IllegalArgumentException` | An argument is null or blank. The SDK sends no request. |
+| `PermitConnectionException` | No PDP answers at the `pdpUrl()`. |
+| `PermitTimeoutException` | The PDP didn't answer in time. |
+| `UnauthorizedException`, `ForbiddenException` | The PDP doesn't accept the API key. Start the container with the API key of the client. |
+| `ServerException` | The PDP failed. Read the logs of the container. |
+| `UnexpectedResponseException` | The PDP answered with status 200, and the body isn't the result of the call. |
+
+A failed call throws and returns nothing, so `false` and an empty list are always answers of the PDP. See [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries).
+
+## Related pages
+
+- [Permission checks with the Java SDK](/sdk/java/permission-checks)
+- [Use the AuthZEN API with the Java SDK](/sdk/java/authzen)
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities)
+- [Troubleshoot the Java SDK](/sdk/java/troubleshooting)

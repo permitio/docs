@@ -3,9 +3,9 @@ title: Check permissions from Kotlin with the Java SDK
 description: "Use the Permit.io Java SDK in a Kotlin application: add it with Gradle, create a client, check permissions, and manage users, roles, and tenants."
 ---
 
-Permit.io has no native Kotlin SDK. Kotlin applications use the [Permit.io Java SDK](/sdk/java/quickstart-java), which works from Kotlin. We are open to contributions: if you want to build a native Kotlin SDK, see [Contribute a Kotlin SDK](#contribute-a-kotlin-sdk).
+Permit.io has no native Kotlin SDK. Kotlin applications use the [Permit.io Java SDK](/sdk/java/quickstart-java), which works from Kotlin.
 
-This page is for Kotlin developers. It shows in Kotlin how to add the Java SDK with Gradle, create a client, check permissions, and manage tenants, users, and roles.
+This page is for Kotlin developers. It shows in Kotlin how to add the Java SDK with Gradle, create a client, check permissions, manage tenants, users, and roles, and call the SDK from coroutines.
 
 ## Prerequisites
 
@@ -149,7 +149,7 @@ val tenant = permit.tenants().create(
 println("Created the tenant ${tenant.key()}")
 ```
 
-If a tenant with this key exists, the call throws a `ConflictException`. See [Create a tenant](/sdk/java/tenant/create).
+If a tenant with this key exists, the call throws a `ConflictException`. If your code goes on in that case, read [Create a tenant only if it doesn't exist](/sdk/java/users-and-roles#create-once) first. For all fields, see [Create a tenant](/sdk/java/tenant/create).
 
 ### Sync a user
 
@@ -188,9 +188,139 @@ println("${assignment.user()} has the role ${assignment.role()} in ${assignment.
 
 See [Assign a role](/sdk/java/role/assign-role).
 
-## Next steps
+### Confirm the role \{#confirm-role}
 
-The classes and methods have the same names in Kotlin as in the examples of the Java pages.
+Ask the PDP for an action that the `editor` role grants. This example assumes that `editor` grants `update` on `document`:
+
+```kotlin
+import io.permit.client.Resource
+import io.permit.client.User
+
+for (tenant in listOf("acme-corp", "default")) {
+    val permitted = permit.check(
+        User.of("john"), "update", Resource.of("document").inTenant(tenant))
+    println("$tenant: $permitted")
+}
+```
+
+The role counts in its own tenant only:
+
+```text
+acme-corp: true
+default: false
+```
+
+If both lines say `false`, wait a moment and run the check again, because the PDP gets the role after the call returns. To make a write wait until the PDP has it, see [Facts through the PDP](/sdk/java/configuration#facts-via-pdp).
+
+## 5. Call the SDK from a coroutine \{#coroutines}
+
+Every method of the SDK blocks its thread until the reply arrives. In a coroutine, move the call to `Dispatchers.IO`, the dispatcher for blocking calls. This example needs `org.jetbrains.kotlinx:kotlinx-coroutines-core`:
+
+```kotlin
+import io.permit.client.Resource
+import io.permit.client.User
+import java.time.Duration
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+suspend fun mayCreate(userKey: String, tenant: String): Boolean =
+    withContext(Dispatchers.IO) {
+        permit.withTimeout(Duration.ofSeconds(2))
+            .check(User.of(userKey), "create", Resource.of("document").inTenant(tenant))
+    }
+```
+
+- **Exceptions.** A failed check throws a `PermitException` from the function, the same as without a coroutine. Allow the action only when the function returns `true`.
+- **Timeouts.** Limit the time with `permit.withTimeout()`, as in this example, or with `pdpTimeout()` on the builder. The `withTimeout` of coroutines doesn't end a blocking call: it waits until the call returns.
+- **Cancellation.** A canceled coroutine also waits for its call. To end the call, use `runInterruptible(Dispatchers.IO)` in place of `withContext(Dispatchers.IO)`. The call then throws a `PermitConnectionException`. A write that was on its way can still take effect.
+- **Many checks.** For many objects, send one request with [`permit.filterObjects()`](/sdk/java/permission-checks#filter-objects) in place of a coroutine for each check.
+
+In Ktor, every route is a coroutine. See [Check permissions in Ktor](/sdk/java/web-frameworks#ktor).
+
+## Kotlin and the types of the SDK \{#types}
+
+The SDK is written in Java, and Kotlin reads its types as follows.
+
+### Values that can be missing \{#null-values}
+
+The SDK declares which values can be null, so Kotlin knows `user.key()` as `String` and `user.lastName()` as `String?`. The compiler refuses a program that forgets the missing value. Give it a default with `?:`, or read it with `?.`:
+
+```kotlin
+val user = permit.users().get("john")
+
+val name: String = user.firstName() ?: user.key()
+val initial = user.lastName()?.take(1) ?: ""
+println("$name $initial")
+```
+
+For the user of the step [Sync a user](#sync-a-user), the program prints:
+
+```text
+John S
+```
+
+A method that reads one object, such as `permit.users().get()`, never returns null. It throws a `NotFoundException` when the object doesn't exist. For a function that returns null in that case, see [Read an error of the Permit API](/sdk/java/errors-and-retries#permit-api-exception).
+
+### Collections and lambdas \{#collections}
+
+Pass Kotlin lists and maps where the SDK takes a Java `List` or `Map`, and a lambda where it takes a function. `permit.filterObjects()` keeps the documents that the user may read:
+
+```kotlin
+import io.permit.client.Resource
+import io.permit.client.User
+
+data class Document(val id: String, val tenant: String)
+
+val documents = listOf(Document("report-7", "acme-corp"), Document("report-9", "globex"))
+
+val readable = permit.filterObjects(User.of("john"), "read", documents) {
+    Resource.of("document", it.id).inTenant(it.tenant)
+}
+
+println(readable.map { it.id })
+```
+
+For a user who may read documents in `acme-corp` only, the program prints:
+
+```text
+[report-7]
+```
+
+The lists that the SDK returns can't be changed. Copy one with `toMutableList()` before you add to it.
+
+### Long lists \{#long-lists}
+
+The `all()` methods read a list page by page. Their result is an `Iterable`, so a `for` loop and the functions for collections work with it. With `asSequence()`, the SDK asks for the next page only when the sequence needs it:
+
+```kotlin
+val firstKeys = permit.users().all().asSequence()
+    .map { it.key() }
+    .take(2)
+    .toList()
+
+println(firstKeys)
+```
+
+See [Lists and pagination in the Java SDK](/sdk/java/lists-and-pagination).
+
+## Guides with Kotlin examples \{#guides}
+
+These pages of the Java SDK show their examples in Java and in Kotlin. Select the **Kotlin** tab:
+
+| Task | Page |
+|---|---|
+| Check one permission, a list, a URL, or all tenants | [Permission checks with the Java SDK](/sdk/java/permission-checks) |
+| Protect the routes of a web application | [Check permissions in Spring Boot, Ktor, and servlet apps](/sdk/java/web-frameworks) |
+| Handle a failed call | [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries) |
+| Sync users, and assign and remove roles | [Manage users and roles with the Java SDK](/sdk/java/users-and-roles) |
+| Read long lists | [Lists and pagination in the Java SDK](/sdk/java/lists-and-pagination) |
+| Change many objects with one call | [Bulk operations with the Java SDK](/sdk/java/bulk-operations) |
+| Test with MockK, WireMock, or a stub PDP | [Test code that uses the Java SDK](/sdk/java/testing) |
+| Find the cause of an exception or a wrong decision | [Troubleshoot the Java SDK](/sdk/java/troubleshooting) |
+
+The classes and methods have the same names in both languages. Kotlin also reads a getter as a property, so `permit.getScope()` is `permit.scope`.
+
+## Next steps
 
 - [Check permissions with permit.check()](/how-to/enforce-permissions/check) with tenants, attributes, and relationships.
 - [Configure the Java SDK](/sdk/java/configuration): PDP address, timeouts, retries, and proxies.
@@ -199,4 +329,4 @@ The classes and methods have the same names in Kotlin as in the examples of the 
 
 ## Contribute a Kotlin SDK
 
-Permit.io has no native Kotlin SDK. If you want to build one, we welcome your contribution. Open an issue in the [permit-java repository](https://github.com/permitio/permit-java/issues) first.
+To build a native Kotlin SDK, open an issue in the [permit-java repository](https://github.com/permitio/permit-java/issues) first.
