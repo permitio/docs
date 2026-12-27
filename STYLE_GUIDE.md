@@ -67,6 +67,7 @@ Call `permit.check()` from your Node.js backend to decide whether a user can per
 ## Code samples
 
 - Tag every code block with a language (`js`, `python`, `bash`).
+- Tag C# with `csharp`. Every C# sample must compile: `pnpm run snippets:dotnet` checks it (see [CONTRIBUTING.md](./CONTRIBUTING.md#checks-before-you-commit)).
 - Keep blocks under 25 lines. Split longer examples into steps and explain each.
 - Use placeholders in angle brackets or brackets that the text tells the reader to replace: `<YOUR_API_KEY>`, `[your-api-key]`.
 - Don't change a published code sample in a copy edit. If a sample is wrong, fix it in its own commit and say so in the commit message.

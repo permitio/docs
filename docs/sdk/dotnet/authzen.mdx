@@ -1,0 +1,204 @@
+---
+sidebar_position: 12
+title: Use the AuthZEN API with the .NET SDK
+sidebar_label: AuthZEN API
+description: "Send AuthZEN evaluations, batches of evaluations, and subject, resource, and action searches to a PDP with the .NET SDK, and read the limits of each search."
+---
+
+`permit.AuthZen` asks the policy decision point (PDP) for decisions in the AuthZEN API, the Authorization API 1.0 of the OpenID AuthZEN working group. It evaluates the same policy as `permit.CheckAsync`. This reference is for .NET developers whose application already uses the subjects, resources, and actions of AuthZEN. For other applications, [`permit.CheckAsync`](/how-to/enforce-permissions/check) needs less code.
+
+## Prerequisites
+
+- The `Permit` package, and a client named `permit`. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet).
+- A container PDP or the Cloud PDP ([Run the PDP](/overview/run-pdp)). Both serve every AuthZEN call.
+- Your environment API key ([Get your API key](/overview/get-api-key)).
+
+## AuthZEN methods of the .NET SDK \{#methods}
+
+| Method | PDP endpoint | Returns |
+|---|---|---|
+| [`EvaluateAsync`](#evaluate) | `POST /access/v1/evaluation` | The decision of one evaluation, an `AuthZenDecision`. |
+| [`BulkEvaluateAsync`](#bulk-evaluate) | `POST /access/v1/evaluations` | One `AuthZenDecision` for each evaluation, in the same order. |
+| [`SearchSubjectsAsync`](#search-subjects) | `POST /access/v1/search/subject` | The users who can perform an action on a resource. |
+| [`SearchResourcesAsync`](#search-resources) | `POST /access/v1/search/resource` | The resource instances on which a user has a role. |
+| [`SearchActionsAsync`](#search-actions) | `POST /access/v1/search/action` | The permissions that the resource roles of a user grant. |
+| [`GetMetadataAsync`](#metadata) | `GET /.well-known/authzen-configuration` | The URLs of the AuthZEN endpoints of the PDP. |
+
+A search reads every page of its result and returns one list. The timeout of the client applies to the whole search.
+
+## How AuthZEN fields map to Permit \{#mapping}
+
+| Property in the SDK | Meaning in Permit |
+|---|---|
+| `AuthZenSubject.Id` | The user key. |
+| `AuthZenSubject.Properties` | User attributes, except `first_name`, `last_name`, and `email`. These three are for [custom policy code](/integrations/gitops/custom_policy/), and a rule that you make in Permit doesn't read them from the request. |
+| `AuthZenResource.Type` | The resource key. |
+| `AuthZenResource.Id` | The key of the resource instance. Leave it out to ask about the resource itself. |
+| `AuthZenResource.Tenant` | The tenant key. The SDK sends it as the property `tenant` of the AuthZEN resource. |
+| `AuthZenResource.Properties` | Resource attributes. A property with the name `tenant` throws an `ArgumentException`: set `Tenant` instead. |
+| `AuthZenEvaluation.Action` | The action key. |
+| `AuthZenEvaluation.Context` | Values for custom policy code. A rule that you make in Permit can't read them. |
+
+Permit uses the names `roles` and `tenants` itself. Don't use them for attributes of a user, and pass on only those claims of a login that your rules need. Permit uses the name `type` itself. Don't use it for an attribute of a resource.
+
+The Cloud PDP evaluates neither attribute-based access control (ABAC) policies nor custom policy code, and no call throws because of that. An evaluation there denies what only they allow, and allows what only your code forbids. Use a container PDP if your policy has either.
+
+:::warning Set the tenant in every AuthZEN evaluation
+The SDK adds no tenant to an AuthZEN request, and the option `DefaultTenant` doesn't apply to it. Without `Tenant`, a container PDP ignores the roles that the user has in a tenant, and the Cloud PDP checks the resource in the tenant `default`.
+:::
+
+## Evaluate one request \{#evaluate}
+
+`EvaluateAsync` asks whether a subject can perform an action on a resource:
+
+```csharp
+using PermitSDK;
+
+var decision = await permit.AuthZen.EvaluateAsync(
+    new AuthZenEvaluation(
+        new AuthZenSubject("user", "john@permit.io"),
+        "read",
+        new AuthZenResource("document") { Id = "report-7", Tenant = "acme" }
+    )
+);
+Console.WriteLine($"John can read the report: {decision.Decision}");
+```
+
+When the policy lets John read the report, the example prints `John can read the report: True`. `decision.Context` holds what the PDP adds to the decision. Use only `Decision` to allow or deny.
+
+## Evaluate a batch \{#bulk-evaluate}
+
+`BulkEvaluateAsync` sends several evaluations in one request. This example asks whether each of two users can read the same report:
+
+```csharp
+using PermitSDK;
+
+string[] users = ["john@permit.io", "sam@permit.io"];
+var report = new AuthZenResource("document") { Id = "report-7", Tenant = "acme" };
+var decisions = await permit.AuthZen.BulkEvaluateAsync([
+    .. users.Select(user => new AuthZenEvaluation(new("user", user), "read", report)),
+]);
+foreach (var (user, decision) in users.Zip(decisions))
+{
+    Console.WriteLine($"{user} can read the report: {decision.Decision}");
+}
+```
+
+When only John can read the report, the example prints:
+
+```text
+john@permit.io can read the report: True
+sam@permit.io can read the report: False
+```
+
+The PDP evaluates every evaluation of the batch. When the reply doesn't have a decision for each of them, the call throws a `PermitUnexpectedResponseException`. Without evaluations, the SDK sends no request and returns an empty list. Split a list of thousands: the limits of a container PDP are the same as for `permit.BulkCheckAsync`.
+
+## Find the users who can act on a resource \{#search-subjects}
+
+`SearchSubjectsAsync` returns the users who can perform an action on a resource:
+
+```csharp
+using PermitSDK;
+
+var report = new AuthZenResource("document") { Id = "report-7", Tenant = "acme" };
+var subjects = await permit.AuthZen.SearchSubjectsAsync("user", "read", report);
+foreach (var subject in subjects)
+{
+    Console.WriteLine(subject.Id);
+}
+```
+
+The example prints the key of each user who can read the report. Without a `Tenant`, the search finds nobody.
+
+A container PDP finds the users whom a role allows. To also find the users whom only an ABAC rule allows, pass a context with the flag `enable_abac_authorized_users` set to `true`. ABAC evaluation takes more PDP resources, so set the flag only on the searches that need it. The PDP decides on such a rule without the context. The Cloud PDP leaves out the users whom only an ABAC rule or custom policy code allows.
+
+## Find the resource instances of a user \{#search-resources}
+
+`SearchResourcesAsync` returns the instances of one resource on which a user has a role. The PDP doesn't read the action of the search, so a result isn't a decision. Send the results to `BulkEvaluateAsync` to keep the instances that the user can act on:
+
+```csharp
+using PermitSDK;
+
+var john = new AuthZenSubject("user", "john@permit.io");
+var found = await permit.AuthZen.SearchResourcesAsync(john, "read", "document");
+
+var noProperties = new Dictionary<string, object?>();
+var evaluations = found
+    .Select(document => document with { Tenant = "acme", Properties = noProperties })
+    .Select(document => new AuthZenEvaluation(john, "read", document))
+    .ToList();
+var decisions = await permit.AuthZen.BulkEvaluateAsync(evaluations);
+foreach (var (evaluation, decision) in evaluations.Zip(decisions))
+{
+    if (decision.Decision)
+    {
+        Console.WriteLine($"John can read {evaluation.Resource.Id}");
+    }
+}
+```
+
+The example prints one line for each document that John can read and on which John has a role. Replace `acme` with the tenant of your documents, because a result doesn't name its tenant. On a container PDP, the `Properties` of a result are the attributes at the time of the search. The example removes them, so that the evaluation uses the attributes that the PDP stores. The Cloud PDP doesn't return the attributes of a resource instance.
+
+The search doesn't find the documents that only a role in the tenant lets the user read. For those, filter a list of your own records with [`permit.FilterObjectsAsync`](/how-to/enforce-permissions/data-filtering).
+
+## Find the actions of a user \{#search-actions}
+
+`SearchActionsAsync` returns the actions that the roles of a user on resource instances grant. The PDP names each action as a permission, `<resource>:<action>`. Remove the resource to get the action key that an evaluation takes:
+
+```csharp
+using PermitSDK;
+
+var permissions = await permit.AuthZen.SearchActionsAsync(
+    new AuthZenSubject("user", "john@permit.io"),
+    new AuthZenResource("document")
+);
+foreach (var permission in permissions)
+{
+    Console.WriteLine(permission.Split(':')[^1]);
+}
+```
+
+For a user whose only resource role, on one document, grants `document:read` and `document:update`, the example prints `read` and `update`. The search doesn't find what a role in the tenant grants. To list those permissions too, call [`permit.GetUserPermissionsAsync`](/sdk/dotnet/container-pdp-queries#user-permissions).
+
+## Read the AuthZEN metadata of a PDP \{#metadata}
+
+`GetMetadataAsync` returns the URL of the PDP and of each AuthZEN endpoint, as the PDP names them:
+
+```csharp
+var metadata = await permit.AuthZen.GetMetadataAsync();
+Console.WriteLine(metadata.PolicyDecisionPoint);
+Console.WriteLine(metadata.AccessEvaluationEndpoint);
+```
+
+Behind a proxy, the URLs can differ from the PDP URL of your client. The SDK doesn't use them: every call goes to the PDP URL that you configure.
+
+## Limits of the AuthZEN API \{#limits}
+
+These limits describe the container PDP and the Cloud PDP at the release of the .NET SDK 2.0.0.
+
+| Call | Limit | What to do |
+|---|---|---|
+| `EvaluateAsync`, `BulkEvaluateAsync`, `SearchSubjectsAsync` | The Cloud PDP evaluates neither ABAC policies nor custom policy code. | Use a container PDP. |
+| `SearchSubjectsAsync` | A container PDP leaves out the users whom only an ABAC rule allows. | Set the context flag `enable_abac_authorized_users`. |
+| `SearchResourcesAsync` | The PDP doesn't read the action: the result has every instance on which the user has a role. | Send the results to `BulkEvaluateAsync`. |
+| `SearchResourcesAsync`, `SearchActionsAsync` | The PDP doesn't find what a role in the tenant grants. | Call `permit.GetUserPermissionsAsync`, or filter your own records with `permit.FilterObjectsAsync`. |
+| `SearchActionsAsync` | With a `Tenant` in the resource, a container PDP can find nothing. | Leave `Tenant` out of this search. |
+
+For the searches of Permit Nexus PDP, see [AuthZen search on Nexus PDP](/concepts/pdp/nexus-pdp-feature-parity#authzen-search). The Cloud PDP limits the request rate of the AuthZEN endpoints. See [Cloud PDP rate limits](/concepts/pdp/cloud-pdp-capabilities#rate-limits).
+
+## Errors of AuthZEN calls \{#errors}
+
+| Exception | Cause |
+|---|---|
+| `ArgumentException` | A type, an ID, or an action is blank, or a property can't be written as JSON. The SDK sends no request. |
+| `PermitUnauthorizedException`, `PermitForbiddenException` | HTTP 401 or 403: the PDP doesn't accept the API key. |
+| `PermitUnexpectedResponseException` | The reply doesn't hold the decisions or the results. |
+
+An evaluation that fails throws an exception and never returns a decision. To deny in that case, catch `PermitException`. See [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+
+## Related pages
+
+- [Query a container PDP with the .NET SDK](/sdk/dotnet/container-pdp-queries)
+- [Check permissions with permit.check()](/how-to/enforce-permissions/check)
+- [AuthZenService in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.AuthZenService.html)
+- [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/)

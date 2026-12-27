@@ -1,0 +1,376 @@
+---
+sidebar_position: 13
+title: Administer an environment with the .NET SDK
+sidebar_label: Environment administration
+description: "Manage projects, environments, and API keys, read audit logs, refresh PDPs, and write condition sets with the .NET SDK."
+---
+
+Besides users and tenants, the .NET SDK manages the Permit.io account itself: projects, environments, API keys, audit logs, data refreshes of policy decision points (PDPs), and the policy of an environment. This reference is for .NET developers who automate the administration of Permit from scripts or CI/CD pipelines.
+
+## Prerequisites and API key levels \{#api-key-levels}
+
+The examples use a client named `permit`. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The types of the requests are in the namespace `PermitSDK.Api`. Create the client with an API key of the level that the call needs:
+
+| Calls | API key level |
+|---|---|
+| `permit.Projects.ListAsync` and `ListAllAsync` | An organization key lists all projects. A project or environment key returns only its own project. |
+| `permit.Projects.CreateAsync` | Organization. |
+| `permit.Projects.GetAsync`, `UpdateAsync`, and `DeleteAsync` | Project or organization. `GetAsync` also accepts an environment key of the project. |
+| `permit.Environments` | Project or organization. `GetAsync`, `ListAsync`, and `ListAllAsync` also accept an environment key for its own environment. `GetStatsAsync` requires write or admin access. |
+| `permit.ApiKeys.GetEnvironmentKeyAsync` | Environment, project, or organization. The caller needs at least the same access as the environment key (write or admin). |
+| `permit.ApiKeys.ListAsync` and `ListAllAsync` | Organization with admin access. |
+| `permit.ApiKeys.GetAsync`, `CreateAsync`, `RotateSecretAsync`, and `DeleteAsync` | Admin access to the organization, project, or environment of the target key. |
+| `permit.AuditLogs`, `permit.Pdps`, `permit.Roles`, `permit.ConditionSets`, `permit.ConditionSetRules`, and the [other policy services](#other-policy-services) | Environment. For a project or organization key, [select the environment](#select-an-environment). |
+
+When the API returns HTTP 403, the call throws a `PermitForbiddenException`. Some reads limit the results instead. For example, `permit.Environments.ListAsync` leaves out the environments that the API key can't read. For what each level can do, see [API key levels](/manage-your-account/workspace-settings#organization-vs-project-vs-environment-keys).
+
+No call on this page needs a PDP. The requests go to the Permit API.
+
+## Select an environment for a project or organization API key \{#select-an-environment}
+
+A client with an environment API key acts on the environment of the key. With a project or organization API key, name the environment with `WithScope`. This program lists the roles of two environments with one project API key:
+
+```csharp
+using PermitSDK;
+
+using var permit = Permit.FromEnvironment();
+foreach (var environment in (string[])["staging", "production"])
+{
+    var scoped = permit.WithScope("my-project", environment);
+    await foreach (var role in scoped.Roles.ListAllAsync())
+    {
+        Console.WriteLine($"{environment} {role.Key}");
+    }
+}
+```
+
+Set `PERMIT_API_KEY` to a project API key, and replace `my-project` with the key or ID of your project. The program prints one line for each role, such as `staging editor`.
+
+The scope applies to calls to the Permit API, not to permission checks, which a PDP answers for the environment of its own API key. The methods of `permit.Projects`, `permit.Environments`, and `permit.ApiKeys` ignore the scope and take the project and the environment as arguments. See [API key levels and scope](/sdk/dotnet/configuration#scope).
+
+## Projects \{#projects}
+
+`permit.Projects` creates, reads, updates, and deletes the projects of your Permit workspace. This example creates a project with one environment:
+
+```csharp
+using PermitSDK.Api;
+
+var project = await permit.Projects.CreateAsync(
+    new ProjectCreate
+    {
+        Key = "billing",
+        Name = "Billing",
+        InitialEnvironments = [new EnvironmentCreate { Key = "dev", Name = "Development" }],
+    }
+);
+Console.WriteLine($"created {project.Key} {project.Id}");
+```
+
+Without `InitialEnvironments`, Permit creates environments with the keys `dev` and `production`. An empty list creates none.
+
+:::danger
+`permit.Projects.DeleteAsync` deletes the project with all its environments and their data, and `permit.Environments.DeleteAsync` deletes one environment with all its data. The .NET SDK has no method to restore them.
+:::
+
+For every method, see [`ProjectsService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.ProjectsService.html).
+
+## Environments \{#environments}
+
+Each method of `permit.Environments` takes the key or ID of the project first. This example creates an environment, and then prints every environment of the project:
+
+```csharp
+using PermitSDK.Api;
+
+var created = await permit.Environments.CreateAsync(
+    "my-project",
+    new EnvironmentCreate { Key = "qa", Name = "QA", Description = "Manual tests" }
+);
+Console.WriteLine($"created {created.Key}");
+
+await foreach (var environment in permit.Environments.ListAllAsync("my-project"))
+{
+    Console.WriteLine($"{environment.Key} - {environment.Name}");
+}
+```
+
+For every method, see [`EnvironmentsService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.EnvironmentsService.html).
+
+### Read the statistics of an environment \{#environment-statistics}
+
+`GetStatsAsync` returns the environment with the number of its objects and the configurations of its PDPs:
+
+```csharp
+var environment = await permit.Environments.GetStatsAsync("my-project", "production");
+Console.WriteLine($"users: {environment.Stats.Users}");
+Console.WriteLine($"tenants: {environment.Stats.Tenants}");
+Console.WriteLine($"roles: {environment.Stats.Roles}");
+Console.WriteLine($"resources: {environment.Stats.Resources}");
+Console.WriteLine($"monthly active users: {environment.Stats.Mau}");
+foreach (var pdp in environment.PdpConfigs)
+{
+    Console.WriteLine($"PDP configuration: {pdp.Id} {pdp.Name}");
+}
+```
+
+### Copy an environment \{#copy-an-environment}
+
+A copy writes the policy of one environment into a new or existing environment of the same project. It doesn't copy users, tenants, or role assignments. `CopyAsync` returns when the copy is done, and the timeout of the client applies to it. The copy can still end after the timeout. `StartCopyAsync` starts a background task, which suits a large environment.
+
+This example merges `staging` into the existing environment `production`, and waits for the task:
+
+```csharp
+using PermitSDK.Api;
+
+var copy = new EnvironmentCopy
+{
+    TargetEnvironment = new EnvironmentCopyTarget { Existing = "production" },
+    ConflictStrategy = EnvironmentCopyConflictStrategy.Overwrite,
+    Scope = new EnvironmentCopyScope
+    {
+        Roles = new EnvironmentCopyScopeFilters { Exclude = ["test-*"] },
+    },
+};
+var wait = TimeSpan.FromSeconds(30);
+using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(30));
+var stop = limit.Token;
+var environments = permit.Environments;
+var task = await environments.StartCopyAsync("my-project", "staging", copy, wait, stop);
+while (task.Status == TaskResultStatus.Processing)
+{
+    task = await environments.GetCopyResultAsync("my-project", "staging", task.TaskId, wait, stop);
+}
+Console.WriteLine(
+    task.Status == TaskResultStatus.Success
+        ? "merged staging into production"
+        : $"the copy ended with the status {task.Status}: {task.Error?.Message}"
+);
+```
+
+:::warning
+You can't undo a copy with `Overwrite` into an existing environment. Objects with the same key get the values of the source, and lose what only the target has. Resources lose attributes, actions with their permissions and rules, and relations with their relationship tuples. Roles lose permissions and role derivations, and condition sets lose rules. Users can lose access.
+:::
+
+A copy that failed doesn't throw from `StartCopyAsync` or `GetCopyResultAsync`, so check `Status`. A copy that was interrupted can keep the status `Processing` for about a day, so the example stops after 30 minutes with an `OperationCanceledException`. Look at the target before you copy again. `wait` is the longest time that one call waits for the task, up to 60 seconds, on top of the timeout of the client.
+
+`EnvironmentCopy` has these properties:
+
+| Property | Description |
+|---|---|
+| `TargetEnvironment` | Required. `NewEnvironment` creates an environment, and `Existing` names one by key or ID. |
+| `ConflictStrategy` | What to do with an object that both environments have. `EnvironmentCopyConflictStrategy.Fail`, the default, changes nothing when there is a conflict. `EnvironmentCopyConflictStrategy.Overwrite` replaces the object in the target. See [Roles in a copy](#copy-roles). |
+| `Scope` | The objects to copy: `Include` and `Exclude` filters for `Resources`, `Roles`, `UserSets`, `ResourceSets`, and `CustomPolicies`. `*` matches any text. |
+| `DeleteTargetOnlyConditionSets` | `true` deletes the condition sets, with their rules, that only the target has. You can't restore them. |
+
+#### Roles in a copy \{#copy-roles}
+
+With `Fail`, a role that both environments have isn't a conflict by itself. The role in the target gets the name and the description of the source, and each permission that only the source has. Its users in the target can then do more than before. The role is a conflict if its attributes have other values, or if it would lose a permission. `Fail` doesn't copy custom policy files into an existing environment.
+
+For the copy rules, see [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments).
+
+## API keys \{#api-keys}
+
+`permit.ApiKeys` reads, creates, rotates, and deletes the API keys of your Permit workspace. `ListAsync` and `ListAllAsync` return the keys without their secrets, and `GetAsync` returns the secret of one key. A secret has the type `Secret`, which prints `[REDACTED]`. Call its `Reveal` method only where you need the credential.
+
+This example reads the API key of an environment and creates a client for the environment:
+
+```csharp
+using PermitSDK;
+
+var key = await permit.ApiKeys.GetEnvironmentKeyAsync("my-project", "production");
+using var production = new Permit(new PermitClientOptions { ApiKey = key.Secret?.Reveal() });
+```
+
+### Create an API key \{#create-an-api-key}
+
+To create a read-only key for an environment, use a client with admin access to that environment. This example looks up the IDs that `CreateAsync` requires:
+
+```csharp
+using PermitSDK.Api;
+
+var environment = await permit.Environments.GetAsync("my-project", "production");
+var key = await permit.ApiKeys.CreateAsync(
+    new ApiKeyCreate
+    {
+        OrganizationId = environment.OrganizationId,
+        ProjectId = environment.ProjectId,
+        EnvironmentId = environment.Id,
+        ObjectType = ApiKeyObjectType.Env,
+        AccessLevel = MemberAccessLevel.Read,
+        Name = "Reporting job",
+    }
+);
+Console.WriteLine($"created {key.Name} {key.Id}");
+```
+
+Without `AccessLevel`, the API key gets admin access. Without `ObjectType`, it is an environment API key.
+
+### Rotate an API key \{#rotate-an-api-key}
+
+`RotateSecretAsync` replaces the secret of a key and returns the key with its new secret. This example requires admin access to the production environment.
+
+:::warning
+After a rotation, every application and PDP that uses the old secret fails to call Permit until you configure the new one. A client keeps the API key that you created it with, so after you rotate the key of a client, create another client.
+:::
+
+```csharp
+var key = await permit.ApiKeys.GetEnvironmentKeyAsync("my-project", "production");
+var rotated = await permit.ApiKeys.RotateSecretAsync(key.Id);
+string? newSecret = rotated.Secret?.Reveal();
+```
+
+Store `newSecret` in your secret manager before you update the applications that use the API key. The SDK sends a rotation once and never repeats it. When the call throws a `PermitConnectionException`, a `PermitServerException`, or a `PermitUnexpectedResponseException`, the API key can have a new secret that you didn't receive. Read it with `GetAsync` and another API key.
+
+For every method, see [`ApiKeysService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.ApiKeysService.html).
+
+## Audit logs \{#audit-logs}
+
+`permit.AuditLogs` reads the decisions that PDPs sent to Permit. This example prints the denied permission checks of the tenant `acme` in the last 24 hours, newest first. For bulk checks in the Cloud PDP, also set `QueryType`:
+
+```csharp
+using PermitSDK;
+
+var options = new AuditLogListOptions
+{
+    Tenant = "acme",
+    Decision = false,
+    From = DateTimeOffset.UtcNow.AddHours(-24),
+    To = DateTimeOffset.UtcNow,
+};
+await foreach (var log in permit.AuditLogs.ListAllAsync(options))
+{
+    Console.WriteLine($"{log.Timestamp:u} {log.UserKey} {log.Action} {log.ResourceType}");
+}
+```
+
+Besides `Page` and `PerPage` of [`ListOptions`](/sdk/dotnet/lists-and-pagination#list-options), an `AuditLogListOptions` has these filters:
+
+| Property | Type | Keeps the logs of |
+|---|---|---|
+| `Users` | `IReadOnlyList<string>?` | These users. Permit searches for each text in the key, the email address, and the name of a user, so the list can have other users too. Compare `UserKey` to get exactly one user. |
+| `Resources` | `IReadOnlyList<string>?` | These resources, by key, such as `document`. |
+| `Tenant` | `string?` | This tenant. |
+| `Action` | `string?` | This action, by a key in lowercase without hyphens. For another key, filter on the `Action` of each log in your code. |
+| `Decision` | `bool?` | Allowed (`true`) or denied (`false`) requests. |
+| `From`, `To` | `DateTimeOffset?` | This time range, in whole seconds. |
+| `QueryType` | `AuditLogQueryType?` | This kind of query. Without it, the list holds permission checks, except those of a bulk check in the Cloud PDP. `AuditLogQueryType.None` keeps these too, and every other kind. |
+| `PdpId` | `string?` | The PDP configuration with this ID. |
+
+The Permit API serves the first 10,000 logs of a list. With more than 9,900 logs, a loop returns those that it can read, and then throws a `PermitApiException` with `StatusCode` 400. A `PerPage` that doesn't divide 10,000 ends the loop earlier. To read more, split the time range. A log at the border of two ranges can be in both, so compare the `Id`.
+
+A loop returns no log twice. One can be missing if it arrives during the loop, or if others have the same time, such as those of one bulk check.
+
+`GetAsync` returns one log by its ID, with the decision log of the policy engine. A log can appear in the list shortly before `GetAsync` finds it, and `GetAsync` then throws a `PermitNotFoundException`. For what the properties mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
+
+## Refresh the data of PDPs \{#refresh-pdps}
+
+`permit.Pdps.RefreshAllAsync` makes the PDPs of the environment read their data again. It needs an API key with write or admin access. Use it when data that your policy depends on changed outside Permit, such as in an [external data source](/how-to/manage-data/use-external-data-source):
+
+```csharp
+using PermitSDK.Api;
+
+var refresh = await permit.Pdps.RefreshAllAsync(
+    new PdpDataRefreshRequest { Reason = "the billing data changed" }
+);
+Console.WriteLine($"update {refresh.UpdateId} is for {refresh.PdpIds.Count} PDP configurations");
+```
+
+The call returns when Permit accepts the refresh, not when the PDPs have the data. A permission check right after the call can still use the old data.
+
+Without admin access, the refresh leaves out the configurations of admin keys that `permit.ApiKeys.CreateAsync` created, and doesn't throw. `PdpIds` has the configurations that it refreshes. When the API key can't refresh any of them, the call throws a `PermitForbiddenException`. When the environment has no PDP configuration, the call throws a `PermitNotFoundException`.
+
+To refresh one PDP configuration, pass its ID to `permit.Pdps.RefreshAsync`. `permit.Pdps.ListAsync` returns the configurations of the environment. See [`PdpsService` in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.PdpsService.html).
+
+## Policy objects as code \{#policy-as-code}
+
+You can keep the roles, resources, and condition sets of an environment in C# code, and apply them from a CI/CD pipeline. To write roles, use [`Roles.BulkReplaceAsync`](/sdk/dotnet/bulk-operations#bulk-roles). To write resources, use [`Resources.ReplaceAsync`](/sdk/dotnet/resource#change-a-resource).
+
+### Create condition sets and their rules \{#condition-sets}
+
+Attribute-based access control (ABAC) policies grant permissions with condition sets: a user set matches users by attributes, and a resource set matches resources. A condition set rule grants a permission to a user set on a resource set.
+
+This example creates a user set for the users in the finance department:
+
+```csharp
+using PermitSDK.Api;
+
+var inFinance = new Dictionary<string, object?>
+{
+    ["user.department"] = new Dictionary<string, object?> { ["equals"] = "finance" },
+};
+var userSet = await permit.ConditionSets.CreateAsync(
+    new ConditionSetCreate
+    {
+        Key = "finance_team",
+        Name = "Finance team",
+        Type = ConditionSetType.Userset,
+        Conditions = new Dictionary<string, object?> { ["allOf"] = new[] { inFinance } },
+    }
+);
+Console.WriteLine($"created {userSet.Key}");
+```
+
+This example creates a resource set for internal documents, and then lets the user set read it:
+
+```csharp
+using PermitSDK.Api;
+
+var isInternal = new Dictionary<string, object?>
+{
+    ["resource.classification"] = new Dictionary<string, object?> { ["equals"] = "internal" },
+};
+var resourceSet = new ConditionSetCreate
+{
+    Key = "internal_documents",
+    Name = "Internal documents",
+    Type = ConditionSetType.Resourceset,
+    ResourceId = "document",
+    Conditions = new Dictionary<string, object?> { ["allOf"] = new[] { isInternal } },
+};
+await permit.ConditionSets.CreateAsync(resourceSet);
+await permit.ConditionSetRules.CreateAsync(
+    new ConditionSetRuleCreate
+    {
+        UserSet = "finance_team",
+        Permission = "document:read",
+        ResourceSet = "internal_documents",
+    }
+);
+```
+
+The attributes `department` and `classification` must exist on the user and on the resource `document`. `permit.ConditionSetRules.DeleteAsync` takes the same three keys and removes the permission.
+
+:::warning
+To take away the access of a user set, delete its rules. Don't remove its conditions: when Permit can't generate the policy of a condition set, checks use the conditions from before the change. The `RenderIssue` property of a `ConditionSetRead` says when a condition set has that problem.
+:::
+
+For how ABAC policies work, see [Build an ABAC policy](/how-to/build-policies/abac/building-abac-policy).
+
+### Other policy services \{#other-policy-services}
+
+| Service | Objects |
+|---|---|
+| [`permit.ResourceRoles`](/sdk/dotnet/resource#resource-roles) | The roles of a resource, and the role derivations that give users a role through a role on a related resource. |
+| [`permit.ResourceRelations`](https://permitio.github.io/permit-dotnet/api/PermitSDK.ResourceRelationsService.html) | The relations between resources. |
+| [`permit.ResourceActions`](https://permitio.github.io/permit-dotnet/api/PermitSDK.ResourceActionsService.html) and [`permit.ResourceActionGroups`](https://permitio.github.io/permit-dotnet/api/PermitSDK.ResourceActionGroupsService.html) | The actions of a resource, and groups of them. |
+| [`permit.ResourceAttributes`](https://permitio.github.io/permit-dotnet/api/PermitSDK.ResourceAttributesService.html) and [`permit.UserAttributes`](/sdk/dotnet/user/user-attributes-and-invites) | The attributes that conditions use. |
+| [`permit.ProxyConfigs`](https://permitio.github.io/permit-dotnet/api/PermitSDK.ProxyConfigsService.html) | URL mapping rules, which [URL checks](/sdk/dotnet/container-pdp-queries#check-url) evaluate. |
+
+## Errors of administration calls \{#errors}
+
+| Exception | Cause |
+|---|---|
+| `PermitForbiddenException` | HTTP 403: the level or the access of the API key is too low, or a [Policy Guard](/sdk/dotnet/early-access#policy-guards) protects the object. |
+| `PermitUnauthorizedException` | HTTP 401: the Permit API doesn't accept the API key, for example after a rotation. |
+| `PermitConflictException` | HTTP 409: an object with the same key exists, or a copy has a conflict. |
+| `PermitNotFoundException` | HTTP 404: the project, environment, or object doesn't exist, or the API key can't read the environment. |
+| `PermitValidationException` | HTTP 422: a property isn't valid. `Errors` lists the properties. |
+| `InvalidOperationException` | The call needs an environment, and the client has none. The SDK doesn't send the call. |
+
+For every exception and the retry rules, see [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+
+## Related pages
+
+- [Bulk operations with the .NET SDK](/sdk/dotnet/bulk-operations)
+- [Early access APIs in the .NET SDK](/sdk/dotnet/early-access)
+- [Create, copy, and merge environments](/manage-your-account/creating-environments)
+- [Policy life cycle with Permit](/how-to/SDLC/CI-CD)

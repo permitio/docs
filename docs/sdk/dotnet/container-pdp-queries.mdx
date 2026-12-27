@@ -1,0 +1,225 @@
+---
+sidebar_position: 11
+title: Query a container PDP with the .NET SDK
+sidebar_label: Container PDP queries
+description: "See which .NET SDK calls need a container PDP, and list a user's tenants and permissions, the users authorized on a resource, and local role assignments, or check access to a URL."
+---
+
+Besides permission checks, the .NET SDK asks the policy decision point (PDP) which tenants a user has a role in, who can act on a resource, which role assignments the PDP holds, and whether a user can call a URL. The Cloud PDP serves some of these calls, and the others need a container PDP. This reference is for .NET developers who choose a PDP for an application, or whose call failed because the Cloud PDP doesn't serve it.
+
+## Calls that each PDP serves \{#pdp-support}
+
+Every call in the table goes to the PDP URL of the client, and needs an environment API key.
+
+| Call | PDP endpoint | Container PDP | Cloud PDP |
+|---|---|---|---|
+| `permit.CheckAsync` | `POST /allowed` | Yes | Yes |
+| `permit.BulkCheckAsync`, `permit.FilterObjectsAsync` | `POST /allowed/bulk` | Yes | Yes |
+| [`permit.GetUserPermissionsAsync`](#user-permissions) | `POST /user-permissions` | Yes | Yes |
+| [`permit.GetAuthorizedUsersAsync`](#authorized-users) | `POST /authorized_users` | Yes | Yes |
+| [`permit.GetUserTenantsAsync`](#user-tenants) | `POST /user-tenants` | Yes | Yes |
+| [`permit.AuthZen`](/sdk/dotnet/authzen) | `POST /access/v1/*`, `GET /.well-known/authzen-configuration` | Yes | Yes |
+| [`permit.ListLocalRoleAssignmentsAsync`, `permit.ListAllLocalRoleAssignmentsAsync`](#local-role-assignments) | `GET /local/role_assignments` | Yes | No |
+| [`permit.CheckUrlAsync`](#check-url) | `POST /allowed_url` | Yes | No |
+| [`permit.CheckInAllTenantsAsync`](#check-in-all-tenants) | `POST /allowed/all-tenants` | Yes | No |
+
+Two more cases need a container PDP:
+
+- **Attribute-based access control (ABAC) policies and [custom policy code](/integrations/gitops/custom_policy/).** The Cloud PDP evaluates neither of them, and no call throws because of that. A check there denies what only they allow, and allows what only your code forbids. The lists of users and permissions leave out what only they allow. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+- **Facts through the PDP.** With the option `FactsViaPdp`, some writes of users, tenants, role assignments, resource instances, and relationship tuples go to the PDP too. See [Facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp).
+
+For the calls that Permit Nexus PDP serves, see [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
+
+## Prerequisites
+
+- The `Permit` package, and a client named `permit` that uses the PDP. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet).
+- Your environment API key ([Get your API key](/overview/get-api-key)).
+- A container PDP ([Run the PDP](/overview/run-pdp)). `GetAuthorizedUsersAsync` needs PDP version 0.4.0 or later, and `ListLocalRoleAssignmentsAsync` needs version 0.3.0 or later. `CheckUrlAsync` needs version 0.2.19 or later, and 0.8.0 or later for regex mapping rules.
+
+## List the tenants of a user \{#user-tenants}
+
+`GetUserTenantsAsync` returns the tenants in which the user has a role, as an `IReadOnlyList<TenantDetails>`. Each item has the `Key` and the `Attributes` of the tenant. The container PDP and the Cloud PDP both serve the call. The Cloud PDP can also list a tenant in which the user is only a member. The list isn't a decision: ask `CheckAsync` before you allow anything.
+
+```csharp
+var tenants = await permit.GetUserTenantsAsync("john@permit.io");
+foreach (var tenant in tenants)
+{
+    Console.WriteLine(tenant.Key);
+}
+```
+
+For a user with a role in the tenants `default` and `acme`, the example prints both keys. A container PDP leaves out a tenant in which the user has no role, or only roles on single resource instances. The Cloud PDP can list such a tenant.
+
+## List the users authorized on a resource \{#authorized-users}
+
+`GetAuthorizedUsersAsync` returns the users who can perform an action on a resource, each with the role assignments that grant the access. Name an instance such as `document:report-7` to ask about it, or a resource such as `document` to ask about the type. The container PDP and the Cloud PDP both serve the call.
+
+```csharp
+using PermitSDK;
+
+var report = new Resource("document") { Key = "report-7", Tenant = "acme" };
+var result = await permit.GetAuthorizedUsersAsync("read", report);
+foreach (var (user, assignments) in result.Users)
+{
+    foreach (var assignment in assignments)
+    {
+        Console.WriteLine($"{user} as {assignment.Role} on {assignment.Resource}");
+    }
+}
+```
+
+For a user with the resource role `editor` on the report, the example prints `john@permit.io as document#editor on document:report-7`. For a user with the role `viewer` in the tenant, a container PDP returns the role `viewer` on `__tenant:acme`, and the Cloud PDP returns `__tenant#viewer` on `__tenant:acme`.
+
+A container PDP also lists the users whom only an ABAC rule allows when the context has the flag `enable_abac_authorized_users`:
+
+```csharp
+using PermitSDK;
+
+var result = await permit.GetAuthorizedUsersAsync(
+    "read",
+    new Resource("document") { Key = "report-7", Tenant = "acme" },
+    new Dictionary<string, object?> { ["enable_abac_authorized_users"] = true }
+);
+Console.WriteLine($"{result.Users.Count} users");
+```
+
+ABAC evaluation takes more PDP resources, so set the flag only on the calls that need it. The PDP decides on these rules without the context, so custom policy code that needs the context can lead to another result than in `CheckAsync`. See [List the users authorized on a resource](/how-to/enforce-permissions/authorized-users).
+
+## Get the permissions of a user \{#user-permissions}
+
+`GetUserPermissionsAsync` returns the roles and the permissions of a user in each tenant and on each resource instance. The container PDP and the Cloud PDP both serve the call.
+
+```csharp
+using PermitSDK;
+
+var query = new UserPermissionsQuery("john@permit.io")
+{
+    Tenants = ["acme"],
+    ResourceTypes = ["__tenant", "document"],
+};
+var permissions = await permit.GetUserPermissionsAsync(query);
+foreach (var (key, entry) in permissions)
+{
+    var actions = string.Join(", ", entry.Permissions);
+    Console.WriteLine($"{key}: {actions}");
+}
+```
+
+The key of an entry is `__tenant:<tenant_key>` for a tenant, and `<resource>:<key>` for a resource instance. For a user with the role `viewer` in the tenant `acme`, the example prints a line such as `__tenant:acme: document:read`. The PDP lists what a tenant role allows under the tenant, and not under each resource instance. The dictionary is empty when the query found no permissions. The user can still have a permission that a filter of the query leaves out.
+
+An `ObjectPermissions` entry also has these properties:
+
+| Property | Description |
+|---|---|
+| `Tenant` | The `Key` and the `Attributes` of the tenant, or `null` when the PDP doesn't name it. |
+| `Resource` | The `Type`, the `Key`, and the `Attributes` of the resource instance. It is `null` in the entry of a tenant, and can be `null` where only ABAC rules allow something. The Cloud PDP doesn't return the attributes, so there `Attributes` is always empty. In a reply of a container PDP, empty means that the resource instance has none. |
+| `Roles` | The keys of the roles that the user has in the tenant or on the resource instance. The Cloud PDP can also name `tenant-association`, which stands for the membership in the tenant. |
+
+A `UserPermissionsQuery` has these properties. Without a filter, the PDP returns every entry:
+
+| Property | Description |
+|---|---|
+| `Tenants` | The keys of the tenants. Before you use an entry for one tenant, compare its `Tenant` with it. |
+| `Resources` | The resource instances, such as `document:report-7`. To keep what tenant roles allow, add the tenant too, such as `__tenant:acme`. If the list has only tenants, a container PDP doesn't filter the resource instances. |
+| `ResourceTypes` | The keys of the resources. To keep what tenant roles allow, add the type `__tenant`, which stands for the tenants. |
+| `Context` | Values for the PDP. On a container PDP, the flag `enable_abac_user_permissions` adds the permissions that ABAC rules grant on the `ResourceTypes` of the query. |
+
+See [Get all permissions of a user](/how-to/enforce-permissions/user-permissions).
+
+## List role assignments from the PDP \{#local-role-assignments}
+
+`ListAllLocalRoleAssignmentsAsync` returns every role assignment that a container PDP holds, and `ListLocalRoleAssignmentsAsync` returns one page of them. Only a container PDP serves these calls.
+
+```csharp
+using PermitSDK;
+
+var options = new LocalRoleAssignmentListOptions { User = "john@permit.io", Tenant = "acme" };
+await foreach (var assignment in permit.ListAllLocalRoleAssignmentsAsync(options))
+{
+    Console.WriteLine(
+        assignment.ResourceInstance is null
+            ? $"{assignment.Role} in the tenant {assignment.Tenant}"
+            : $"{assignment.Role} on {assignment.ResourceInstance}"
+    );
+}
+```
+
+For a user with a role in the tenant and a resource role, the example prints one line for each, such as `viewer in the tenant acme` and `editor on document:report-7`.
+
+Without options, the call lists every role assignment. Besides `Page` and `PerPage` of [`ListOptions`](/sdk/dotnet/lists-and-pagination#list-options), a `LocalRoleAssignmentListOptions` has these filters:
+
+| Property | Keeps the role assignments |
+|---|---|
+| `User` | Of the user with this key. |
+| `Role` | Of the role with this key. |
+| `Tenant` | In the tenant with this key. |
+| `Resource` | On instances of the resource with this key. |
+| `ResourceInstance` | On this resource instance, such as `document:report-7`. |
+
+The PDP answers from the data that it has loaded, so a role assignment that you created a moment ago can be missing. To read the role assignments that Permit stores, call [`permit.RoleAssignments.ListAsync`](/sdk/dotnet/role/ListAssignedRoles).
+
+:::warning
+A role assignment isn't a decision. To decide whether a user can act on a resource, call `CheckAsync`.
+:::
+
+## Check access to a URL \{#check-url}
+
+`CheckUrlAsync` returns whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule. Only a container PDP serves the call.
+
+```csharp
+var allowed = await permit.CheckUrlAsync(
+    "john@permit.io",
+    "GET",
+    "https://api.example.com/documents/report-7",
+    "acme"
+);
+Console.WriteLine($"request allowed: {allowed}");
+```
+
+The example prints `request allowed: True` when a rule matches and the policy allows the action. The result is `false` when the policy denies the action, or when no rule matches the URL and the method. Pass the full URL, with the scheme and the host.
+
+Create the rules in the Permit dashboard or with `permit.ProxyConfigs`. See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+
+## Find the tenants where a user can act \{#check-in-all-tenants}
+
+`CheckInAllTenantsAsync` returns the tenants in which the user can perform one action, as an `IReadOnlyList<TenantDetails>`. Only a container PDP serves the call.
+
+```csharp
+var tenants = await permit.CheckInAllTenantsAsync("john@permit.io", "read", "document");
+foreach (var tenant in tenants)
+{
+    Console.WriteLine(tenant.Key);
+}
+```
+
+The example prints the key of each tenant in which John can read documents. The PDP checks every tenant of the environment, so the `Tenant` of the resource doesn't change the result. For a resource instance, call `permit.CheckAsync` with the tenant of the instance instead.
+
+On the Cloud PDP, call `GetUserPermissionsAsync` without `Tenants`, and read the `Permissions` of the entries whose key starts with `__tenant:`. See [Check a permission in all tenants](/how-to/enforce-permissions/all-tenants-check).
+
+## Handle a container-only call on the Cloud PDP \{#container-only-calls}
+
+The Cloud PDP answers a call that only a container PDP serves with HTTP 404. The SDK throws a `PermitNotFoundException` whose message says so:
+
+```text
+Only the PDP container serves this call. The cloud PDP does not.
+```
+
+Code that catches a `PermitNotFoundException` around such a call and treats it as a missing object hides a wrong PDP URL. Let the exception reach your logs, and set `PERMIT_PDP_URL` to a container PDP.
+
+These exceptions can come from every call on this page:
+
+| Exception | Cause |
+|---|---|
+| `ArgumentException` | An argument isn't valid, such as a blank key. The SDK sends no request. |
+| `PermitUnauthorizedException`, `PermitForbiddenException` | HTTP 401 or 403: the PDP doesn't accept the API key. Start the container with the API key of the client. |
+| `PermitConnectionException` | The SDK can't reach the PDP. |
+| `PermitUnexpectedResponseException` | The reply isn't the result of the call. |
+
+An empty result is always an answer of the PDP, because a call that fails throws an exception. A container PDP that hasn't loaded its policy yet returns no tenants, and denies every URL. See [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+
+## Related pages
+
+- [Use the AuthZEN API with the .NET SDK](/sdk/dotnet/authzen)
+- [Configure the .NET SDK](/sdk/dotnet/configuration)
+- [Filter data by permission](/how-to/enforce-permissions/data-filtering)
+- [Permit class in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.Permit.html)

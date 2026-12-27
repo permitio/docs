@@ -1,130 +1,226 @@
 ### Install and initialize the .NET SDK
 
-The [`Permit` NuGet package, version 1.9.0](https://www.nuget.org/packages/Permit/1.9.0), requires .NET 8 or later. The examples use a console project with implicit usings enabled.
+The .NET SDK is the [`Permit` package on NuGet](https://www.nuget.org/packages/Permit), and its namespace is `PermitSDK`. The SDK needs .NET 10 or later.
 
-1. Create a console project and install the SDK.
+If your code calls `permit.Check()` or `permit.Api`, your code uses version 1 of the SDK. See [Upgrade the .NET SDK from v1 to v2](/sdk/dotnet/upgrade-from-v1).
+
+1. Create a console project and add the package:
 
    ```bash
    dotnet new console -n PermitDemo
    cd PermitDemo
-   dotnet add package Permit --version "1.*"
+   dotnet add package Permit
    ```
 
-2. Set `PERMIT_API_KEY` to your environment API key in your shell or secret manager. The examples use a local PDP by default. To use the Cloud PDP, set `PDP_URL` to `https://cloudpdp.api.permit.io`.
+2. Set the `PERMIT_API_KEY` environment variable, which the SDK reads. Replace `<YOUR_API_KEY>` with your environment API key:
 
-3. Replace the contents of `Program.cs` with this code. Create the client once and reuse it across requests.
+   ```bash
+   export PERMIT_API_KEY='<YOUR_API_KEY>'
+   ```
+
+   In PowerShell, run `$env:PERMIT_API_KEY = '<YOUR_API_KEY>'` instead.
+
+3. If your PDP isn't at `http://localhost:7766`, set `PERMIT_PDP_URL` to its URL. For the Cloud PDP, set it to `https://cloudpdp.api.permit.io`.
+
+4. Replace the contents of `Program.cs` with this code. `Permit.FromEnvironment()` creates the client from the environment variables, and `CheckAsync()` asks the PDP for a decision:
 
    ```csharp
    using PermitSDK;
-   using PermitSDK.Models;
 
-   var key = Environment.GetEnvironmentVariable("PERMIT_API_KEY");
-   if (string.IsNullOrWhiteSpace(key))
-   {
-       throw new InvalidOperationException("Set PERMIT_API_KEY before running the app.");
-   }
+   using var permit = Permit.FromEnvironment();
 
-   var pdp = Environment.GetEnvironmentVariable("PDP_URL") ?? Permit.DEFAULT_PDP_URL;
-   var permit = new Permit(token: key, pdp: pdp, raiseErrors: true);
+   bool allowed = await permit.CheckAsync("john@permit.io", "read", "document");
+   Console.WriteLine(allowed ? "Allowed" : "Denied");
    ```
 
-The [management API examples](/sdk/dotnet/user/SyncUser) call this client `permitClient` and use types from `PermitSDK.OpenAPI.Models`. Add `using PermitSDK.OpenAPI.Models;` at the top of `Program.cs` when you use those types.
+5. Run the program:
 
-The `Permit` constructor accepts these parameters. Parameter names are case-sensitive.
+   ```bash
+   dotnet run
+   ```
 
-| Parameter | Default | Description |
+The program prints `Allowed` when `john@permit.io` has a role in the `default` tenant that grants `read` on `document`. Otherwise it prints `Denied`. The next section gives the user a role.
+
+To set the API key and the URL in code, for example from your secret manager, pass a `PermitClientOptions`:
+
+| Option | Environment variable | Default |
 |---|---|---|
-| `token` | Required | Your environment API key. |
-| `pdp` | `http://localhost:7766` | The URL of the PDP that evaluates permission checks. |
-| `defaultTenant` | `default` | The tenant key to use when a check omits the tenant. |
-| `useDefaultTenantIfEmpty` | `true` | Whether to use `defaultTenant` when the resource's tenant is `null`. |
-| `debugMode` | `false` | Whether to log a line for each successful check request. |
-| `apiUrl` | `https://api.permit.io` | The URL of the Permit API. |
-| `level`, `label`, `logAsJson` | `info`, `permitio-sdk`, `false` | Version 1.9.0 accepts these settings but doesn't apply them to its console logger. |
-| `projectId`, `envId` | None | Set both IDs to skip the scope lookup on the first management API call. Permission checks don't need this lookup. |
-| `raiseErrors` | `false` | By default, `Check` returns `false` on network or HTTP errors. Set this to `true` to throw on those errors. |
+| `ApiKey` | `PERMIT_API_KEY` | None. The client throws an `ArgumentException` without an API key. |
+| `PdpUrl` | `PERMIT_PDP_URL` | `http://localhost:7766`, a container PDP on your machine |
+| `Timeout` | None | 30 seconds for each call, including its retries |
+
+For every option, see [Configure the .NET SDK](/sdk/dotnet/configuration). A client is safe for concurrent use and holds the connections, so create one client for the whole application.
+
+### Sync a user and assign a role with the .NET SDK \{#dotnet-sync-user}
+
+A check needs a user with a role. `permit.Users.SyncAsync()` creates the user, or updates the user when the key exists, and adds the roles in `RoleAssignments`. This example gives `john@permit.io` the `viewer` role in the `default` tenant. Replace `viewer` with the key of a role in your policy.
+
+The snippets in the next sections use the `permit` client from [Install and initialize the .NET SDK](#install-and-initialize-the-net-sdk). Put them in `Program.cs` after the line that creates the client, and the `using` lines at the top of the file.
+
+```csharp
+using PermitSDK.Api;
+
+var synced = await permit.Users.SyncAsync(
+    new UserCreate
+    {
+        Key = "john@permit.io",
+        Email = "john@permit.io",
+        FirstName = "John",
+        LastName = "Smith",
+        RoleAssignments = [new UserRoleCreate { Role = "viewer", Tenant = "default" }],
+    }
+);
+Console.WriteLine($"{synced.User.Key} created: {synced.Created}");
+```
+
+For a user that doesn't exist, the example prints `john@permit.io created: True`. For a user that exists, it prints `john@permit.io created: False`. The user key is typically the user ID from your authentication provider.
 
 ### Check permissions with the .NET SDK
 
-Append this code to `Program.cs` and run `dotnet run`. Replace `userId`, `create`, and `document` with a user key, action key, and resource type key from your environment.
+Call `permit.CheckAsync()` with a user, an action, and a resource. `CheckAsync()` returns `true` when the policy allows the action and `false` when the policy denies the action. When the check fails, for example because the PDP doesn't answer, `CheckAsync()` throws a `PermitException`. Don't allow the action in that case.
+
+| Argument | Description |
+|---|---|
+| `user` | The user key, or a `User` with attributes. |
+| `action` | The action key, for example `"read"`. |
+| `resource` | The resource type, such as `"document"`, or one resource instance, such as `"document:report-7"`. Pass a `Resource` to set the tenant or attributes. |
+| `context` | Optional. Values that [custom policy code](/integrations/gitops/custom_policy/) can read. This code needs a container PDP. |
+| `cancellationToken` | Optional. Ends the call. In ASP.NET Core, pass the token of the request. |
+
+This example checks whether `john@permit.io` can `read` a `document`, and denies the action when the check fails:
 
 ```csharp
-bool permitted = await permit.Check("userId", "create", "document");
-Console.WriteLine(permitted ? "Allowed" : "Denied");
+using PermitSDK;
+
+bool allowed;
+try
+{
+    allowed = await permit.CheckAsync("john@permit.io", "read", "document");
+}
+catch (PermitException error)
+{
+    // The check failed, so there is no decision: don't allow the action.
+    Console.Error.WriteLine(error.Message);
+    allowed = false;
+}
+Console.WriteLine($"John is {(allowed ? "PERMITTED" : "NOT PERMITTED")} to read a document");
 ```
 
-If the policy allows this action in the `default` tenant, the example prints `Allowed`. Otherwise it prints `Denied`. With `raiseErrors: true`, a failed PDP request throws an exception. Keep the resource protected when handling that exception. To add users and assign roles, see [Sync users](/how-to/sync-users).
+If the role of `john@permit.io` grants `read` on `document`, the example prints `John is PERMITTED to read a document`. For the exceptions and what each one means, see [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
 
-To check a specific document, pass a resource string such as `"document:report-7"`. To specify a tenant, pass both a `UserKey` and a `ResourceInput`, as in the next example. To look up the keys of your tenants, call the [list tenants API](https://api.permit.io/v2/redoc#tag/Tenants/operation/list_tenants).
+:::note A check right after a sync
+A PDP gets each change from Permit after the write returns, so a check right after `permit.Users.SyncAsync()` can still return `false`. To make a write wait until a container PDP has the change, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+:::
+
+#### Check a permission in a specific tenant
+
+In a multi-tenant application, set the tenant key in the `Tenant` property of the resource. A check of a resource without `Tenant` uses the `default` tenant. This example checks whether `john@permit.io` can `read` one document in the `acme` tenant:
+
+```csharp
+using PermitSDK;
+
+var report = new Resource("document") { Key = "report-7", Tenant = "acme" };
+bool canRead = await permit.CheckAsync("john@permit.io", "read", report);
+Console.WriteLine($"allowed in acme: {canRead}");
+```
+
+With a role-based policy, the example prints `allowed in acme: True` when `john@permit.io` has a role in `acme` that grants `read` on `document`. Take the tenant from your own data, not from the request of the user.
 
 :::note Where checks run and where user data is stored
-`permit.Check()` sends each check to the PDP URL you configure. A container PDP evaluates checks on your machine, using policy and data that the PDP loads from Permit. Users, roles, and attributes that you create in the dashboard or sync through the Permit API are stored in the Permit control plane.
+`permit.CheckAsync()` sends each check to the PDP URL you configure. A container PDP evaluates checks on your machine, using policy and data that the PDP loads from Permit. Users, roles, and attributes that you create in the dashboard or sync through the Permit API are stored in the Permit control plane.
 :::
 
 ### Check ABAC permissions with the .NET SDK
 
-An attribute-based access control (ABAC) policy grants permissions based on user and resource attributes, grouped into user sets and resource sets. See [ABAC policy components](/how-to/build-policies/abac/components). ABAC checks need a container PDP.
+An attribute-based access control (ABAC) policy grants permissions based on user and resource attributes, grouped into user sets and resource sets. See [ABAC policy components](/how-to/build-policies/abac/components).
 
-The typed overload of `Check` accepts attributes on both the user and the resource. This example assumes a string `department` attribute and a boolean `hasApproval` attribute. Use the keys and types from your policy.
+ABAC policies need a container PDP. The Cloud PDP evaluates neither ABAC policies nor custom policy code, and no call throws because of that. A check there denies what only they allow, and allows what only your code forbids.
+
+To check an ABAC policy, set just-in-time attributes, which you pass in the check call, in the `Attributes` property of the user or the resource. Replace the attributes in this example with attributes from your policy:
 
 ```csharp
-var user = new UserKey(
-    "userId",
-    attributes: new Dictionary<string, dynamic> { ["department"] = "Engineering" }
-);
-var resource = new ResourceInput(
-    type: "document",
-    tenant: "default",
-    attributes: new Dictionary<string, dynamic> { ["hasApproval"] = true }
-);
-bool canRead = await permit.Check(user, "read", resource);
-Console.WriteLine(canRead ? "Allowed" : "Denied");
+using PermitSDK;
+
+var engineer = new User("john@permit.io")
+{
+    Attributes = new Dictionary<string, object?> { ["department"] = "Engineering" },
+};
+var approved = new Resource("document")
+{
+    Tenant = "default",
+    Attributes = new Dictionary<string, object?> { ["hasApproval"] = true },
+};
+bool canCreate = await permit.CheckAsync(engineer, "create", approved);
+Console.WriteLine($"allowed with these attributes: {canCreate}");
 ```
+
+An attribute value can be text, a number, a Boolean, `null`, a list, a dictionary with text keys, a `Guid`, or a `DateTimeOffset`. Convert other values first. A `DateTime`, for example, throws an `ArgumentException`.
+
+Permit uses the names `roles` and `tenants` itself. Don't use them for attributes of a user, and pass on only those claims of a login that your rules need. Permit uses the name `type` itself. Don't use it for an attribute of a resource.
 
 For more check options, see [Check permissions with permit.check()](/how-to/enforce-permissions/check).
 
 ### Run a full .NET example app
 
-This console app uses `HttpListener` to check permissions on each request. For an ASP.NET Core example, see [PermitOnboardingApp](https://github.com/permitio/permit-dotnet/tree/main/examples/PermitOnboardingApp).
+This ASP.NET Core app syncs a user, then runs a permission check on each request to `http://localhost:4000`.
 
-1. Replace the contents of `Program.cs` with this code.
-2. Replace `userId` with the key of a test user in your environment. In a real application, get the user key from the authenticated session.
+1. Create a web project and add the package:
 
-```csharp
-using System.Net;
-using System.Text;
-using PermitSDK;
+   ```bash
+   dotnet new web -n PermitWebDemo
+   cd PermitWebDemo
+   dotnet add package Permit
+   ```
 
-var key = Environment.GetEnvironmentVariable("PERMIT_API_KEY");
-if (string.IsNullOrWhiteSpace(key))
-{
-    throw new InvalidOperationException("Set PERMIT_API_KEY before running the app.");
-}
+2. Replace the contents of `Program.cs` with this code. Replace `viewer` with the key of a role in your policy, and `document` and `read` with a resource and an action that the role grants. The application creates one client, which every request uses:
 
-var pdp = Environment.GetEnvironmentVariable("PDP_URL") ?? Permit.DEFAULT_PDP_URL;
-var permit = new Permit(token: key, pdp: pdp);
-using var listener = new HttpListener();
-listener.Prefixes.Add("http://localhost:4000/");
-listener.Start();
-Console.WriteLine("Listening for connections on http://localhost:4000/");
+   ```csharp web title="Program.cs"
+   using PermitSDK;
+   using PermitSDK.Api;
 
-while (true)
-{
-    var request = await listener.GetContextAsync();
-    using var response = request.Response;
-    bool allowed = await permit.Check("userId", "create", "document");
-    response.StatusCode = allowed ? 200 : 403;
-    response.ContentType = "text/plain";
-    await response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(allowed ? "Allowed" : "Denied"));
-}
-```
+   var builder = WebApplication.CreateBuilder(args);
+   builder.Services.AddSingleton(services =>
+       Permit.FromEnvironment(services.GetRequiredService<ILoggerFactory>())
+   );
+   var app = builder.Build();
 
-3. Run the app.
+   // Create or update the user, and assign a role in the default tenant.
+   var viewer = new UserRoleCreate { Role = "viewer", Tenant = "default" };
+   await app.Services.GetRequiredService<Permit>()
+       .Users.SyncAsync(new UserCreate { Key = "john@permit.io", RoleAssignments = [viewer] });
+   ```
 
-```bash
-dotnet run
-```
+3. Add the route that checks the permission:
 
-4. Open `http://localhost:4000/` in a browser.
+   ```csharp continues title="Program.cs"
+   app.MapGet("/", async (Permit permit, ILogger<Program> logger, CancellationToken stop) =>
+   {
+       // In your application, take the user key from the authenticated session.
+       const string user = "john@permit.io";
+       try
+       {
+           return await permit.CheckAsync(user, "read", "document", cancellationToken: stop)
+               ? Results.Text($"{user} is PERMITTED to read document!")
+               : Results.Text($"{user} is NOT PERMITTED to read document!", statusCode: 403);
+       }
+       catch (PermitException error)
+       {
+           // The check failed, so there is no decision: don't allow the action.
+           logger.LogError(error, "The permission check failed");
+           return Results.Text("Permission check failed", statusCode: 503);
+       }
+   });
 
-The app returns HTTP `200` with `Allowed` if the user can `create` a `document`. It returns HTTP `403` with `Denied` if the policy denies the action or the PDP request fails. This server uses the default `raiseErrors: false` so a network failure keeps the document protected.
+   app.Run("http://localhost:4000");
+   ```
+
+4. Set `PERMIT_API_KEY` to your environment API key, as in [Install and initialize the .NET SDK](#install-and-initialize-the-net-sdk), and run `dotnet run`. The terminal prints `Now listening on: http://localhost:4000`.
+5. Open `http://localhost:4000` in a browser.
+
+| Response | Meaning |
+|---|---|
+| HTTP `200` with `john@permit.io is PERMITTED to read document!` | The user's role grants `read` on `document`. |
+| HTTP `403` with `john@permit.io is NOT PERMITTED to read document!` | The policy denies the action. If you opened the page right after the app started, the PDP might not have the role assignment yet. Reload the page. |
+| HTTP `503` with `Permission check failed` | The PDP doesn't answer or returns an error. The terminal shows the error. See [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries). |
+
+To protect many routes with one authorization handler, see [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core).
