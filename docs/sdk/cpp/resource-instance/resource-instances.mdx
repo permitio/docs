@@ -1,0 +1,378 @@
+---
+title: Manage resource instances with the C++ SDK
+sidebar_label: Resource instances
+description: "Create, read, list, update, and delete resource instances with client.resource_instances() in the C++ SDK, and wait until the PDP has them."
+---
+
+A resource instance is one object of a resource in a tenant, such as the document `doc-1` of the resource `document` in the tenant `default`. `client.resource_instances()` keeps the instances in Permit.io in step with the data of your application. This reference is for C++ developers who sync resource instances from backend code.
+
+Relationship-based access control (ReBAC) policies need instances, because roles and relationships belong to them. Attribute-based access control (ABAC) policies read the attributes of an instance. A policy that only uses roles in tenants doesn't need instances.
+
+| Call | Returns | What it does |
+|---|---|---|
+| `client.resource_instances().create(instance)` | `permit::ResourceInstanceRead` | [Creates one instance](#create-a-resource-instance). |
+| `client.resource_instances().get(instance)` | `permit::ResourceInstanceRead` | [Reads one instance](#get-a-resource-instance). |
+| `client.resource_instances().list(options)` | `permit::Page<permit::ResourceInstanceRead>` | [Reads one page of instances](#list-resource-instances). |
+| `client.resource_instances().all(options)` | `permit::Paged<permit::ResourceInstanceRead>` | Returns a range over every instance that matches. |
+| `client.resource_instances().list_detailed(options)` | `permit::Page<permit::ResourceInstanceDetailedRead>` | [Reads one page with the relationships](#list-with-relationships) and a total count. |
+| `client.resource_instances().all_detailed(options)` | `permit::Paged<permit::ResourceInstanceDetailedRead>` | Returns a range over every instance that matches, with the relationships. |
+| `client.resource_instances().update(instance, changes)` | `permit::ResourceInstanceRead` | [Replaces the attributes](#update-a-resource-instance) of one instance. |
+| `client.resource_instances().remove(instance)` | `void` | [Deletes one instance](#delete-a-resource-instance). |
+| `client.resource_instances().bulk_replace(instances)` | `void` | [Creates or replaces up to 1,000 instances](#bulk) in one request. |
+| `client.resource_instances().bulk_delete(instances)` | `void` | [Deletes up to 1,000 instances](#bulk) in one request. |
+| `client.resource_instances().wait_for_sync(wait)` | `permit::ResourceInstancesService` | Returns a copy of the service that [waits for the PDP](#wait-for-the-pdp). |
+
+The examples without an `int main()` use a `client` of the type `permit::Client`, as in [Configure the C++ SDK](/sdk/cpp/configuration#create-a-client).
+
+## Name a resource instance \{#identify-an-instance}
+
+`get()`, `update()`, and `remove()` take a text that names the instance in one of two ways:
+
+- The resource and the key, as `<resource key>:<instance key>`, such as `document:doc-1`.
+- The ID that Permit assigned to the instance, a UUID.
+
+The key alone, such as `doc-1`, doesn't name an instance, because two resources can have instances with the same key. A blank text and a text with a `/` throw a `std::invalid_argument`, and the SDK sends no request.
+
+## Create a resource instance \{#create-a-resource-instance}
+
+```cpp
+permit::ResourceInstanceRead permit::ResourceInstancesService::create(
+    const permit::ResourceInstanceCreate& instance) const;
+```
+
+The constructor of `permit::ResourceInstanceCreate` takes the key, the resource, and the tenant, in this order:
+
+| Member | Type | Required | Description |
+|---|---|---|---|
+| `key` | `std::string` | Yes | The key of the instance, unique inside the resource: letters, digits, `-`, and `_`. Use the ID that the object has in your database. You can't change the key later. |
+| `resource` | `std::string` | Yes | The key of the resource, such as `document`. |
+| `tenant` | `std::string` | Yes | The key of the tenant that the instance belongs to. You can't move an instance to another tenant later. |
+| `attributes` | `permit::Field<permit::JsonObject>` | No | The attributes that ABAC policies evaluate. |
+
+The resource and the tenant must exist in the environment. All three constructor arguments are texts, so the compiler doesn't notice when two of them change places.
+
+The example creates the document `doc-1` in the `default` tenant. Set the environment variable `PERMIT_API_KEY` to your environment API key before you run the program:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+
+    permit::ResourceInstanceCreate document("doc-1", "document", "default");
+    document.attributes = {{"classification", "internal"}, {"pages", 12}};
+    const permit::ResourceInstanceRead created = client.resource_instances().create(document);
+    std::cout << "created " << created.resource << ':' << created.key << " in " << created.tenant
+              << '\n';
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The program prints `created document:doc-1 in default`. If you run it again, `create()` throws a `permit::ConflictError`, because the instance exists. To create an instance or replace the one that exists, call [`bulk_replace()`](#bulk) with one instance.
+
+### Attribute values of an instance \{#attribute-values}
+
+An attribute is a text, a number, a boolean, `nullptr`, a list, or an object. A list and an object need their type name, such as `permit::JsonArray{"eu", "us"}` and `permit::JsonObject{{"city", "Oslo"}}`. Numbers go from -2^63 to 2^64-1, and a decimal number is rounded to 64-bit floating point. Send a larger number as a text.
+
+Put only the attributes that your policies read into Permit, and not the content of the object.
+
+## Get a resource instance \{#get-a-resource-instance}
+
+```cpp
+permit::ResourceInstanceRead permit::ResourceInstancesService::get(std::string_view instance) const;
+```
+
+The example reads `document:doc-1` and handles an instance that doesn't exist:
+
+```cpp
+try {
+  const permit::ResourceInstanceRead document = client.resource_instances().get("document:doc-1");
+  std::cout << document.key << " is in " << document.tenant << '\n';
+  for (const auto& [name, value] : document.attributes) {
+    std::cout << "  " << name << " = " << value.dump() << '\n';
+  }
+} catch (const permit::NotFoundError&) {
+  std::cout << "no such document\n";
+}
+```
+
+For the instance of the [create example](#create-a-resource-instance), the example prints:
+
+```text
+doc-1 is in default
+  classification = "internal"
+  pages = 12
+```
+
+When the environment doesn't have the instance, the example prints `no such document`.
+
+### `ResourceInstanceRead` members \{#resourceinstanceread-members}
+
+`create()`, `get()`, `list()`, and `update()` return a `permit::ResourceInstanceRead` for each instance:
+
+| Member | Type | Description |
+|---|---|---|
+| `key`, `id` | `std::string` | The key of the instance without its resource, and the ID that Permit assigned to the instance. |
+| `resource`, `resource_id` | `std::string` | The key and the ID of the resource. |
+| `tenant`, `tenant_id` | `std::string` | The key and the ID of the tenant. |
+| `attributes` | `permit::JsonObject` | The attributes. Empty when the instance has none. |
+| `created_at`, `updated_at` | `permit::Timestamp` | The times of creation and of the last change, in UTC. |
+| `organization_id`, `project_id`, `environment_id` | `std::string` | The IDs of the organization, the project, and the environment of the instance. |
+
+`std::cout << document` prints the attributes as `[REDACTED]`, so you can write an instance to a log. An instance with the key `detailed` needs its resource in the call, as in `document:detailed`. `get("detailed")` throws a `std::invalid_argument`.
+
+## List resource instances \{#list-resource-instances}
+
+```cpp
+permit::Page<permit::ResourceInstanceRead> permit::ResourceInstancesService::list(
+    const permit::ResourceInstanceListOptions& options = {}) const;
+
+permit::Paged<permit::ResourceInstanceRead> permit::ResourceInstancesService::all(
+    const permit::ResourceInstanceListOptions& options = {}) const;
+```
+
+`list()` reads one page, and `all()` returns a range that reads every page while a loop runs. An instance has to match every filter that you set in `permit::ResourceInstanceListOptions`:
+
+| Member | Type | Default | Description |
+|---|---|---|---|
+| `page` | `int` | `1` | The page to read. The first page is 1. `all()` starts at this page. |
+| `per_page` | `std::optional<int>` | 30 for `list()`, 100 for `all()` | The number of instances on a page, at most 100. |
+| `tenant` | `std::optional<std::string>` | No filter | The key or the ID of the tenant. |
+| `resource` | `std::optional<std::string>` | No filter | The key or the ID of the resource, such as `document`. |
+| `search` | `std::optional<std::vector<std::string>>` | No filter | Texts to find in the keys, without the resource. An instance has to match one of them. |
+
+`search` works differently in the two kinds of lists:
+
+| Lists | A key matches when | Most values in `search` |
+|---|---|---|
+| `list()`, `all()` | It contains a value, in upper or lower case | 25 |
+| `list_detailed()`, `all_detailed()` | It is equal to a value | 100 |
+
+Both also find an instance by its ID. A blank filter, or an empty list in `search`, throws a `std::invalid_argument`, so a lookup in your code that found nothing doesn't list every instance.
+
+The example prints every document of the `default` tenant:
+
+```cpp
+permit::ResourceInstanceListOptions documents;
+documents.tenant = "default";
+documents.resource = "document";
+for (const permit::ResourceInstanceRead& each : client.resource_instances().all(documents)) {
+  std::cout << each.key << ' ' << permit::Json(each.attributes).dump() << '\n';
+}
+```
+
+For a tenant with two documents, the example prints:
+
+```text
+doc-1 {"classification":"internal","pages":12}
+doc-2 {}
+```
+
+The page that `list()` returns has no `total_count`. To count instances, call `list_detailed()` with a `per_page` of 1 and read its `total_count`, as in [Count the items of a list](/sdk/cpp/lists-and-pagination#count).
+
+:::warning Don't filter what a user may see by the tenant alone
+A list of instances says which objects exist, and not who may see them. Before you show the objects to a user, pass them to [`client.filter_objects()`](/sdk/cpp/permission-checks#filter-objects).
+:::
+
+### List instances with their relationships \{#list-with-relationships}
+
+```cpp
+permit::Page<permit::ResourceInstanceDetailedRead> permit::ResourceInstancesService::list_detailed(
+    const permit::ResourceInstanceListOptions& options = {}) const;
+
+permit::Paged<permit::ResourceInstanceDetailedRead> permit::ResourceInstancesService::all_detailed(
+    const permit::ResourceInstanceListOptions& options = {}) const;
+```
+
+Both methods take the same options. A `permit::ResourceInstanceDetailedRead` has the members of `permit::ResourceInstanceRead` and the member `relationships`, a list of the relationship tuples of the instance. Each tuple is a `permit::RelationshipTupleSummary`:
+
+| Member | Type | Description |
+|---|---|---|
+| `subject` | `std::string` | The instance that has the relation, such as `folder:finance`. |
+| `relation` | `std::string` | The key of the relation, such as `parent`. |
+| `object_key` | `std::string` | The instance to which the relation points, such as `document:doc-1`. |
+
+The example prints the relationships of one document:
+
+```cpp
+permit::ResourceInstanceListOptions options;
+options.resource = "document";
+options.search = {"doc-1"};
+for (const permit::ResourceInstanceDetailedRead& each :
+     client.resource_instances().all_detailed(options)) {
+  std::cout << each.resource << ':' << each.key << '\n';
+  for (const permit::RelationshipTupleSummary& tuple : each.relationships) {
+    std::cout << "  " << tuple.subject << ' ' << tuple.relation << ' ' << tuple.object_key << '\n';
+  }
+}
+```
+
+For a document in the folder `finance`, the example prints:
+
+```text
+document:doc-1
+  folder:finance parent document:doc-1
+```
+
+## Update a resource instance \{#update-a-resource-instance}
+
+```cpp
+permit::ResourceInstanceRead permit::ResourceInstancesService::update(
+    std::string_view instance, const permit::ResourceInstanceUpdate& changes) const;
+```
+
+Only the attributes of an instance can change. `permit::ResourceInstanceUpdate` has one member:
+
+| Member | Type | Description |
+|---|---|---|
+| `attributes` | `permit::ClearableField<permit::JsonObject>` | The attributes. A value replaces all the stored attributes, and `nullptr` clears them. |
+
+:::warning Attributes that you leave out are removed
+`update()` replaces the attributes as a whole. ABAC policies no longer see an attribute that isn't in the object you send, so users can lose or gain access to the instance.
+:::
+
+To change one attribute and keep the others, read the instance, change the object, and send the whole object:
+
+```cpp
+permit::JsonObject attributes = client.resource_instances().get("document:doc-1").attributes;
+attributes["classification"] = "public";
+
+permit::ResourceInstanceUpdate changes;
+changes.attributes = attributes;
+const permit::ResourceInstanceRead updated =
+    client.resource_instances().update("document:doc-1", changes);
+std::cout << permit::Json(updated.attributes).dump() << '\n';
+```
+
+The example prints `{"classification":"public","pages":12}`. If two processes change the attributes of one instance at the same time, the last update wins, and the change of the other process is lost.
+
+## Delete a resource instance \{#delete-a-resource-instance}
+
+```cpp
+void permit::ResourceInstancesService::remove(std::string_view instance) const;
+```
+
+The method has the name `remove()` because `delete` is a reserved word in C++. It deletes the instance, its relationship tuples, and the roles that users have on it. The SDK has no method to restore them.
+
+```cpp
+try {
+  client.resource_instances().remove("document:doc-1");
+  std::cout << "deleted\n";
+} catch (const permit::NotFoundError&) {
+  std::cout << "there was no such document\n";
+}
+```
+
+The example prints `deleted`, and `there was no such document` for an instance that the environment doesn't have. When the SDK repeats the request after a server error or a lost connection, and the retry finds no instance, `remove()` returns without an exception, because the first request can have deleted the instance.
+
+## Create, replace, or delete many instances \{#bulk}
+
+```cpp
+void permit::ResourceInstancesService::bulk_replace(
+    const std::vector<permit::ResourceInstanceCreate>& instances) const;
+
+void permit::ResourceInstancesService::bulk_delete(const std::vector<std::string>& instances) const;
+```
+
+`bulk_replace()` creates each instance that doesn't exist, and replaces the attributes of each one that does. The example saves one document, whether it exists or not:
+
+```cpp
+permit::ResourceInstanceCreate document("doc-2", "document", "default");
+document.attributes = {{"classification", "public"}};
+client.resource_instances().bulk_replace({document});
+```
+
+- **Limits.** Both methods take at least one and at most 1,000 instances. `bulk_replace()` takes each instance once.
+- **Keys only.** Use the keys of the resource, the tenant, and the instance. `bulk_delete()` takes texts such as `document:doc-1`, and no IDs.
+- **All or nothing.** If the Permit API answers with an error, it changes nothing.
+- **Attributes.** An instance that exists loses its attributes when the definition leaves them out.
+- **Tenant.** An instance that exists stays in its tenant, also when the definition names another one. The call doesn't throw.
+- **Missing instances.** `bulk_delete()` skips an instance that doesn't exist, and throws a `permit::NotFoundError` for a resource that doesn't exist.
+
+[Bulk operations](/sdk/cpp/bulk-operations#bulk-resource-instances) has an example that splits a long list.
+
+## Wait until the PDP has the instance \{#wait-for-the-pdp}
+
+```cpp
+permit::ResourceInstancesService permit::ResourceInstancesService::wait_for_sync(
+    const permit::SyncWait& wait) const;
+```
+
+The policy decision point (PDP) gets each change a moment after Permit stores it, so a check right after `create()` can miss the instance. If you run the PDP container, create the client with `facts_via_pdp`, and call `create()` or `update()` on the service that `wait_for_sync()` returns. The call then returns after the PDP has the change, or throws after the time that you give.
+
+The example creates a document with the classification `public`, and checks two users right after it. It assumes an ABAC policy that lets the users of the department `sales` read public documents. John is in that department, and Sam isn't:
+
+```cpp
+#include <chrono>
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    permit::ClientOptions options;
+    options.facts_via_pdp = true;
+    const permit::Client client(options);
+
+    permit::ResourceInstanceCreate document("doc-3", "document", "default");
+    document.attributes = {{"classification", "public"}};
+    const permit::SyncWait wait(std::chrono::seconds(10), permit::SyncPolicy::fail);
+    client.resource_instances().wait_for_sync(wait).create(document);
+
+    for (const char* user : {"john@permit.io", "sam@permit.io"}) {
+      const bool allowed = client.check(user, "read", "document:doc-3");
+      std::cout << user << (allowed ? " may" : " may not") << " read the document\n";
+    }
+  } catch (const std::exception& error) {
+    std::cerr << "No decision: " << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The program prints:
+
+```text
+john@permit.io may read the document
+sam@permit.io may not read the document
+```
+
+When the program can't reach the PDP, it prints `No decision:` with the cause and allows nothing.
+
+- **Too late.** With `permit::SyncPolicy::fail`, a change that doesn't reach the PDP in time throws a `permit::ApiError` with status 424. Permit has stored the change in that case, so don't call `create()` again. With `permit::SyncPolicy::ignore`, the call returns as usual.
+- **Other methods.** Only `create()` and `update()` wait. Every other method of the copy throws a `std::logic_error`. Call it on `client.resource_instances()` instead.
+- **Settings.** `wait_for_sync()` throws a `std::logic_error` when the client doesn't have `facts_via_pdp`. The Cloud PDP doesn't serve these calls.
+
+[Facts through the PDP](/sdk/cpp/configuration#facts-via-pdp) describes both options.
+
+## Errors of `client.resource_instances()` \{#errors}
+
+If a call fails, it throws one of these exceptions:
+
+| Exception | Cause |
+|---|---|
+| `permit::ConflictError` | Status 409: `create()` got an instance that exists. |
+| `permit::NotFoundError` | Status 404: `get()`, `update()`, or `remove()` names an instance that doesn't exist, or `create()` or a bulk method names a resource or a tenant that doesn't exist. |
+| `permit::ValidationError` | Status 422: a value isn't valid, such as a key with a space, or a `per_page` above 100. `details().errors` lists the fields. |
+| `permit::UnauthorizedError`, `permit::ForbiddenError` | Status 401 or 403: the API key is invalid, or has no access to the environment. |
+| `permit::ApiError` | Status 424: the PDP didn't get the change in time. |
+| `permit::ConnectionError`, `permit::TimeoutError` | No reply came, or not in time. After a write, Permit may have made the change. |
+| `std::invalid_argument` | The name of the instance or a filter is blank, or the name holds a character such as `/`. The SDK sends no request. |
+
+The SDK sends `create()` and `update()` again only after status 429. After a lost connection, the instance may exist already, so check with `get()` before you call `create()` again. All other methods are safe to repeat, and the SDK sends them again after status 429, 500, 502, 503, or 504 and after a failed connection. [Handle errors and retries](/sdk/cpp/errors-and-retries) describes the exceptions and the retry rules.
+
+## Related pages
+
+- [Manage relationship tuples with the C++ SDK](/sdk/cpp/relationship-tuple/relationship-tuples)
+- [Assign a resource role to a user with the C++ SDK](/sdk/cpp/user/assign-resource-role)
+- [Create a resource with the C++ SDK](/sdk/cpp/resource/create)
+- [Bulk operations with the C++ SDK](/sdk/cpp/bulk-operations)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)
