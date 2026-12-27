@@ -1,0 +1,144 @@
+---
+title: Sync a user with the C++ SDK
+sidebar_label: sync
+description: "Reference for client.users().sync() in the C++ SDK, which creates a user or updates the user if the key already exists."
+---
+
+`client.users().sync()` saves a user's identity, attributes, and roles to Permit.io. If no user with the key exists, `sync()` creates the user. If the user exists, `sync()` updates the user. This reference is for C++ developers who sync users from their authentication flow, for example when a user signs up or signs in. After the sync, the policy decision point (PDP) can evaluate permission checks for that user.
+
+`sync()` sends one request, and the member `created` of its result says which of the two happened.
+
+## `users().sync()` signature
+
+```cpp
+permit::UserSyncResult permit::UsersService::sync(const permit::UserCreate& user) const;
+```
+
+## `users().sync()` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `user` | `const permit::UserCreate&` | Yes | The user to sync. |
+
+## `UserCreate` members for `users().sync()` \{#payload}
+
+`sync()` takes the same `permit::UserCreate` as [`create()`](/sdk/cpp/user/create#payload). For a user that exists, each member has this effect:
+
+| Member | When you set it | When you leave it out |
+|---|---|---|
+| `key` | Names the user to sync. Required. | A blank key throws a `std::invalid_argument`. |
+| `email`, `first_name`, `last_name` | Replaces the stored value. An empty text is a value too. | Permit keeps the stored value. |
+| `attributes` | Replaces all the stored attributes. | Permit keeps the stored attributes. |
+| `role_assignments` | Adds the roles to the roles that the user has. | The user keeps every role. |
+
+:::warning Attributes that you leave out of the object are removed
+When the user exists and you set `attributes`, Permit replaces all the user's stored attributes with the object that you pass. Attribute-based access control (ABAC) policies no longer see an attribute that isn't in the object. To change one attribute, [read the user first](/sdk/cpp/user/update#change-one-attribute) and send the whole object.
+:::
+
+### What `users().sync()` doesn't remove \{#not-removed}
+
+- **Roles:** `sync()` never removes a role from a user, also when `role_assignments` lists fewer roles than the user has. To revoke a role, call [`client.users().unassign_role()`](/sdk/cpp/user/unassign-role).
+- **Fields:** `sync()` can't clear an email or a name, because `permit::UserCreate` doesn't take `nullptr`. To clear a field, call [`client.users().update()`](/sdk/cpp/user/update#set-keep-clear) with `nullptr`.
+
+## Example: sync a user with `users().sync()` \{#implementation}
+
+The example syncs the user `john@permit.io` with an email, a name, one attribute, and the role `viewer` in the `default` tenant. The role and the tenant must exist in the environment. Set the environment variable `PERMIT_API_KEY` to your environment API key before you run the program:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+
+    permit::UserRoleCreate viewer("viewer");
+    viewer.tenant = "default";
+
+    permit::UserCreate john("john@permit.io");
+    john.email = "john@permit.io";
+    john.first_name = "John";
+    john.attributes = {{"department", "sales"}};
+    john.role_assignments = {viewer};
+
+    const permit::UserSyncResult result = client.users().sync(john);
+    std::cout << (result.created ? "created " : "updated ") << result.user.key << '\n';
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The first run prints `created john@permit.io`. If the user exists already, the program prints `updated john@permit.io`.
+
+:::note Assign roles from trusted code only
+Take the key and the email from the verified session or token of your identity provider, and the roles from your own rules. If `role_assignments` holds a value from a request, a user can choose their own role.
+:::
+
+## Wait until the PDP has the synced user \{#wait-for-the-pdp}
+
+A permission check that runs right after `sync()` can reach the PDP before the PDP has the user, and is then denied. If you run the PDP container, create the client with `facts_via_pdp`, and call `sync()` on the service that `wait_for_sync()` returns. The PDP then answers after its data has the user, or after the time that you give:
+
+```cpp
+#include <chrono>
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    permit::ClientOptions options;
+    options.facts_via_pdp = true;
+    const permit::Client client(options);
+
+    const permit::SyncWait wait(std::chrono::seconds(10), permit::SyncPolicy::fail);
+    const permit::UserSyncResult result =
+        client.users().wait_for_sync(wait).sync(permit::UserCreate("john@permit.io"));
+    std::cout << "the PDP has " << result.user.key << '\n';
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The program prints `the PDP has john@permit.io`. With `permit::SyncPolicy::fail`, a change that doesn't reach the PDP in time throws a `permit::ApiError` with status 424. Permit has stored the user in that case. With `permit::SyncPolicy::ignore`, the call returns the user and doesn't say that the wait ended early.
+
+`wait_for_sync()` throws a `std::logic_error` when the client doesn't have `facts_via_pdp`. The Cloud PDP doesn't serve these calls. [Facts through the PDP](/sdk/cpp/configuration#facts-via-pdp) describes both options.
+
+## `users().sync()` return value and errors \{#errors}
+
+On success, `sync()` returns a `permit::UserSyncResult`:
+
+| Member | Type | Description |
+|---|---|---|
+| `user` | `permit::UserRead` | The user as Permit stores it. [Get a user](/sdk/cpp/user/get#userread-members) lists its members. |
+| `created` | `bool` | `true` when the request created the user, and `false` when the user existed. |
+
+`sync()` is safe to repeat, so the SDK sends it again after status 409, 429, 500, 502, 503, or 504 and after a failed connection. When an attempt creates the user but its reply gets lost, the next attempt finds the user and `created` is `false`. Don't rely on `created` alone for work that must run once for each user, such as a welcome email.
+
+If the call fails, it throws one of these exceptions:
+
+| Exception | Cause |
+|---|---|
+| `permit::NotFoundError` | Status 404: a role assignment names a role, a tenant, or a resource that the environment doesn't have. |
+| `permit::ConflictError` | Status 409: a role assignment names a resource instance that belongs to another tenant. |
+| `permit::ApiError` | Status 400: for example, a role assignment names a resource instance that doesn't exist, and no tenant. Status 424: the PDP didn't get the change in time. |
+| `permit::ValidationError` | Status 422: a value isn't valid, such as a text that isn't an email address. `details().errors` lists the fields. |
+| `permit::UnauthorizedError`, `permit::ForbiddenError` | Status 401 or 403: the API key is invalid, or has no access to the environment. |
+| `permit::ConnectionError`, `permit::TimeoutError` | No reply came, or not in time. Permit may have saved the user. |
+| `std::invalid_argument` | The key is blank or holds a character that a key can't hold, such as `/`, or a `tenant` or `resource_instance` of a role assignment is blank. The SDK sends no request. |
+
+[Handle errors and retries](/sdk/cpp/errors-and-retries) describes the exceptions and the retry rules.
+
+## Related user methods
+
+- [Create a user with the C++ SDK](/sdk/cpp/user/create)
+- [Update a user with the C++ SDK](/sdk/cpp/user/update)
+- [Assign a role to a user with the C++ SDK](/sdk/cpp/user/assign-role)
+- [Create or replace many users in one request](/sdk/cpp/bulk-operations)
+- [Sync users and assign roles](/how-to/sync-users)
