@@ -5,6 +5,9 @@ sidebar_label: Permission checks
 description: "Check one object or many, filter a list, list a user's permissions and tenants, find who has access, check URLs, and send AuthZEN evaluations from Erlang."
 ---
 
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
 The Permit.io Erlang SDK sends each permission check to a policy decision point (PDP). This page is for Erlang and Elixir developers who need more than one `permitio:check/4` call, for example to filter a list or to show who has access. It describes version 1 of the `permitio` package.
 
 The examples assume a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
@@ -22,19 +25,74 @@ The examples assume a client with the name `my_permit`, as set up in [Use the cl
 | Which role assignments does the PDP hold? | [`permitio:get_local_role_assignments/2`](#local-role-assignments) | Container PDP only |
 | An AuthZEN evaluation or search | [`permitio_authzen`](#authzen) | Any |
 
-Each of these functions returns `{error, Error}` when it fails. See [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries#deny-on-failure). The samples match only on `{ok, _}`, so a failed call ends the process.
+Each of these functions returns `{error, Error}` when it fails. See [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries#deny-on-failure). The samples match only on `{ok, _}`, so a failed call ends the process. In the code that protects your data, handle `{ok, false}` and `{error, _}`, and give access only for `{ok, true}`.
 
 ## Check one object \{#check}
 
-A user is a key or a map. A resource is a text or a map. The option `context` holds data about the request that your policy can read:
+`permitio:check(Client, User, Action, Resource, Options)` asks the PDP for one decision. `permitio:check/4` is the same without options. A user is a key or a map. A resource is a text or a map. The option `context` holds data about the request that your policy can read:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
 
 ```erlang
 John = #{key => ~"john@permit.io", attributes => #{department => ~"finance"}},
 Report = #{type => ~"document", key => ~"report-7", tenant => ~"acme-corp"},
 Options = #{context => #{ip => ~"192.0.2.7"}},
 
-{ok, IsAllowed} = permitio:check(my_permit, John, ~"read", Report, Options).
+{ok, MayRead} = permitio:check(my_permit, John, ~"read", Report, Options),
+{ok, MayDelete} = permitio:check(my_permit, John, ~"delete", Report, Options),
+io:format("read: ~p, delete: ~p~n", [MayRead, MayDelete]).
 ```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+john = %{key: "john@permit.io", attributes: %{department: "finance"}}
+report = %{type: "document", key: "report-7", tenant: "acme-corp"}
+options = %{context: %{ip: "192.0.2.7"}}
+
+{:ok, may_read} = :permitio.check(:my_permit, john, "read", report, options)
+{:ok, may_delete} = :permitio.check(:my_permit, john, "delete", report, options)
+IO.puts("read: #{may_read}, delete: #{may_delete}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+read: true, delete: false
+```
+
+| Argument | Type | Description |
+|---|---|---|
+| `Client` | `pid()`, `atom()`, or a view | The client, its name, or a [view](/sdk/erlang/configuration#views) of it. |
+| `User` | `binary()` or a map | The key of the user, or a [map with the user](#check-user). |
+| `Action` | `binary()` | The key of the action, such as `~"read"`. |
+| `Resource` | `binary()` or a map | The [resource](#check-resource). |
+| `Options` | A map | `context` is the only option. |
+
+The result is one of these:
+
+| Result | Meaning |
+|---|---|
+| `{ok, true}` | The PDP allows the action. |
+| `{ok, false}` | The PDP denies the action. It also does so for a user, an action, or a resource type that it doesn't know. See [A check returns false](/sdk/erlang/troubleshooting#denied). |
+| `{error, Error}` | There is no decision, for example because the PDP can't be reached. See [Kinds of errors](/sdk/erlang/errors-and-retries#exceptions). |
+
+### The user of a check \{#check-user}
+
+The key alone is enough for roles and relationships. A map can have more fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `key` | `binary()` | Required. The key that you gave the user in Permit, not the email if the two differ. |
+| `attributes` | A map | Attributes for the rules of attribute-based access control (ABAC). In a container PDP, they win over the stored attributes of the same name. |
+| `email`, `first_name`, `last_name` | `binary()` | Data that only your own policy code can read. |
+
+You can take the user from a reply of the SDK: `maps:with([key, email, attributes], User)`. The [hidden values](/sdk/erlang/users-and-roles#hidden-values) in it work as they are.
+
+### The resource of a check \{#check-resource}
 
 | Resource | What the check is about |
 |---|---|
@@ -43,27 +101,69 @@ Options = #{context => #{ip => ~"192.0.2.7"}},
 | `#{type => ~"document", tenant => ~"acme-corp"}` | The resource type, in the tenant `acme-corp` |
 | `#{type => ~"document", key => ~"report-7", tenant => ~"acme-corp"}` | One resource instance, in the tenant `acme-corp` |
 
+In a map, `type` is required. Next to `key` and `tenant`, it can have two more fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `attributes` | A map | Attributes for ABAC rules. In a container PDP, they win over the stored attributes of the same name. |
+| `context` | A map | Data that only your own policy code can read. |
+
 - **Tenant.** The PDP counts the roles that the user has in the tenant you name, and doesn't check that the object belongs to it. Take the tenant from your own data, and not from the request of the user. See [Default tenant](/sdk/erlang/configuration#default-tenant).
 - **Attributes.** The attributes of a check count for that check only, and don't change what Permit has stored.
 - **Names.** The names in a map are atoms. A name that the SDK doesn't know returns an error of the kind `invalid_argument`, so a misspelled `tenant` doesn't become a check in the default tenant.
 - **Keys.** A blank key and `null` return an error, so a missing key doesn't become a check of the whole type.
 
+### The context of a check \{#check-context}
+
+The context is data about the request that isn't part of the user or the resource, such as an IP address or the time. The names are atoms or texts, and the values are anything that JSON can hold. The client adds the context from its own [option `context`](/sdk/erlang/configuration#client-context). If both have the same name, the call wins.
+
 ## Check many permissions in one request \{#bulk-check}
 
 `permitio:bulk_check/2` sends different checks in one request, and returns the answers in the order of the checks:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
 
 ```erlang
 {ok, [MayRead, MayDelete]} = permitio:bulk_check(my_permit, [
     #{user => ~"john@permit.io", action => ~"read", resource => ~"document:report-7"},
     #{user => ~"john@permit.io", action => ~"delete", resource => ~"document:report-7"}
-]).
+]),
+io:format("read: ~p, delete: ~p~n", [MayRead, MayDelete]).
 ```
 
-If the PDP can't answer one of the checks, the whole call is an error. An empty list returns `{ok, []}`.
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:ok, [may_read, may_delete]} =
+  :permitio.bulk_check(:my_permit, [
+    %{user: "john@permit.io", action: "read", resource: "document:report-7"},
+    %{user: "john@permit.io", action: "delete", resource: "document:report-7"}
+  ])
+
+IO.puts("read: #{may_read}, delete: #{may_delete}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+read: true, delete: false
+```
+
+Each check is a map with `user`, `action`, and `resource`, which have the same forms as in [one check](#check), and optionally with `context`. The checks can be about different users and tenants.
+
+- **Errors.** If the PDP can't answer one of the checks, the whole call is an error. A mistake in one check is an error of the kind `invalid_argument`, and its message has the place of the check from 0, such as `checks[1].resource`.
+- **An empty list** returns `{ok, []}` without a request.
+- **Size.** The PDP limits the size of a request and the time for it, and the whole list has one timeout. Split a list with thousands of checks into several calls.
 
 ## Filter a list of objects \{#filter-objects}
 
 `permitio:filter_objects/5` returns the entries of a list that the user may act on, with one request. The function in `resource` returns the resource for each entry:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
 
 ```erlang
 Reports = [
@@ -77,14 +177,63 @@ end,
 {ok, Readable} = permitio:filter_objects(
     my_permit, ~"john@permit.io", ~"read", Reports, #{resource => ResourceOf}
 ),
-Titles = [Title || #{title := Title} <- Readable].
+[io:format("~ts~n", [Title]) || #{title := Title} <- Readable].
 ```
 
-If the entries are resources already, leave out the last argument. The PDP limits the size of a request, so split a list with thousands of entries.
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+reports = [
+  %{id: "report-7", title: "Budget"},
+  %{id: "report-8", title: "Salaries"}
+]
+
+resource_of = fn report -> %{type: "document", key: report.id, tenant: "acme-corp"} end
+
+{:ok, readable} =
+  :permitio.filter_objects(:my_permit, "john@permit.io", "read", reports, %{
+    resource: resource_of
+  })
+
+Enum.each(readable, &IO.puts(&1.title))
+```
+
+</TabItem>
+</Tabs>
+
+John may read the budget, and not the salaries:
+
+```text
+Budget
+```
+
+The result has the entries as you gave them, in the same order. An entry can be anything that your function takes, such as a row of a database or a struct.
+
+| Option | Type | Description |
+|---|---|---|
+| `resource` | `fun((Object) -> Resource)` | Returns the [resource](#check-resource) of an entry. Without it, each entry is a resource itself. |
+| `context` | A map | The [context](#check-context) of all checks. |
+
+If the entries are resources already, leave out the last argument:
+
+```erlang
+{ok, Readable} = permitio:filter_objects(
+    my_permit, ~"john@permit.io", ~"read", [~"document:report-7", ~"document:report-8"]
+),
+io:format("~tp~n", [Readable]).
+```
+
+```text
+[<<"document:report-7">>]
+```
+
+- **Errors.** The function sends one bulk check, so its errors name the operation `bulk_check`. If the check fails, there is no list. Show an error or an empty list, and not all entries.
+- **Size.** The PDP limits the size of a request, so split a list with thousands of entries. For long lists, load one page from your database, and filter that page. See [Filter data by permission](/how-to/enforce-permissions/data-filtering).
 
 ## List what a user may do \{#user-permissions}
 
-`permitio:get_user_permissions/3` returns the permissions by object. A key such as `__tenant:acme-corp` stands for a whole tenant:
+`permitio:get_user_permissions/3` returns the permissions by object, for example to choose the buttons that a page shows. A key such as `__tenant:acme-corp` stands for a whole tenant:
 
 ```erlang
 {ok, Found} = permitio:get_user_permissions(
@@ -96,9 +245,14 @@ If the entries are resources already, leave out the last argument. The PDP limit
 ].
 ```
 
+```text
+__tenant:acme-corp: document:read, document:create
+document:2026-report: document:read, document:update
+```
+
 The options `tenants`, `resources`, and `resource_types` narrow the result. Leave an option out to ask for everything. An empty list is an error. If your list of tenants is empty because the user may see none, don't call the function.
 
-The result holds the permissions from roles. For the permissions that attribute-based access control (ABAC) rules grant, use a container PDP, pass `context => #{enable_abac_user_permissions => true}`, and name the types in `resource_types`, together with `~"__tenant"`. See [Get all permissions of a user](/how-to/enforce-permissions/user-permissions).
+The result holds the permissions from roles. For the permissions that ABAC rules grant, use a container PDP, pass `context => #{enable_abac_user_permissions => true}`, and name the types in `resource_types`, together with `~"__tenant"`. For an example, and for each field of the result, see [Get a user's permissions](/sdk/erlang/container-pdp-queries#user-permissions).
 
 ## List the tenants of a user \{#user-tenants}
 
@@ -106,8 +260,15 @@ The result holds the permissions from roles. For the permissions that attribute-
 
 ```erlang
 {ok, Tenants} = permitio:get_user_tenants(my_permit, ~"john@permit.io"),
-Keys = [Key || #{key := Key} <- Tenants].
+[io:format("~ts~n", [Key]) || #{key := Key} <- Tenants].
 ```
+
+```text
+acme-corp
+default
+```
+
+The list is empty for a user without a role in any tenant, and doesn't count roles on single objects. See [List the tenants of a user](/sdk/erlang/container-pdp-queries#user-tenants).
 
 ## Find the tenants in which a user may act \{#all-tenants}
 
@@ -117,10 +278,14 @@ Keys = [Key || #{key := Key} <- Tenants].
 {ok, Tenants} = permitio:check_in_all_tenants(
     my_permit, ~"john@permit.io", ~"read", ~"document"
 ),
-Keys = [Key || #{key := Key} <- Tenants].
+io:format("~tp~n", [[Key || #{key := Key} <- Tenants]]).
 ```
 
-An empty list means that the PDP allows the action in no tenant.
+```text
+[<<"acme-corp">>,<<"default">>]
+```
+
+An empty list means that the PDP allows the action in no tenant. For a way that works with the Cloud PDP too, see [Find the tenants where a user can act](/sdk/erlang/container-pdp-queries#all-tenants).
 
 ## Find who may act on an object \{#authorized-users}
 
@@ -129,8 +294,14 @@ An empty list means that the PDP allows the action in no tenant.
 ```erlang
 Report = #{type => ~"document", key => ~"report-7", tenant => ~"acme-corp"},
 {ok, #{users := Users}} = permitio:get_authorized_users(my_permit, ~"read", Report),
-Keys = maps:keys(Users).
+io:format("~tp~n", [maps:keys(Users)]).
 ```
+
+```text
+[<<"john@permit.io">>,<<"maria@permit.io">>]
+```
+
+The value of each name is the list of the role assignments that give the user access. A user whom only an ABAC rule allows isn't in the result, unless you ask a container PDP for it. See [List the users authorized on a resource](/sdk/erlang/container-pdp-queries#authorized-users).
 
 ## Check an HTTP request \{#check-url}
 
@@ -138,8 +309,16 @@ Keys = maps:keys(Users).
 
 ```erlang
 Request = #{method => ~"GET", url => ~"https://app.example.com/documents/report-7"},
-{ok, IsAllowed} = permitio:check_url(my_permit, ~"john@permit.io", Request, ~"acme-corp").
+{ok, John} = permitio:check_url(my_permit, ~"john@permit.io", Request, ~"acme-corp"),
+{ok, Jane} = permitio:check_url(my_permit, ~"jane@permit.io", Request, ~"acme-corp"),
+io:format("john: ~p, jane: ~p~n", [John, Jane]).
 ```
+
+```text
+john: true, jane: false
+```
+
+The last argument is the tenant, which this function always needs. See [Check access to a URL](/sdk/erlang/container-pdp-queries#check-url).
 
 ## Read the role assignments of the PDP \{#local-role-assignments}
 
@@ -151,7 +330,13 @@ Iterator = permitio:get_all_local_role_assignments(my_permit, #{tenant => ~"acme
 [io:format("~ts: ~ts~n", [User, Role]) || #{user := User, role := Role} <- Assignments].
 ```
 
-A role assignment is data and not a decision. To allow an action, call `permitio:check/4`.
+```text
+john@permit.io: viewer
+john@permit.io: editor
+maria@permit.io: viewer
+```
+
+A role assignment is data and not a decision. To allow an action, call `permitio:check/4`. For the options, see [List the role assignments of the PDP](/sdk/erlang/container-pdp-queries#local-role-assignments).
 
 ## Send AuthZEN evaluations \{#authzen}
 
@@ -164,15 +349,34 @@ Report = #{type => ~"document", id => ~"report-7", tenant => ~"acme-corp"},
 {ok, [#{decision := MayRead}, #{decision := MayWrite}]} = permitio_authzen:evaluations(my_permit, [
     #{subject => John, action => ~"read", resource => Report},
     #{subject => John, action => ~"write", resource => Report}
-]).
+]),
+io:format("read: ~p, write: ~p~n", [MayRead, MayWrite]).
+```
+
+```text
+read: true, write: false
 ```
 
 Name the tenant of each resource, because these calls don't use the default tenant of the client. Without a tenant, a container PDP ignores the roles that the user has in a tenant, and the Cloud PDP checks the resource in the tenant `default`.
 
-`permitio_authzen` also has `evaluation/2` for one check, and the searches `search_subjects/4`, `search_resources/4`, and `search_actions/3`. A result of a search isn't a decision. Send it to `evaluations/2` before you allow an action.
+`permitio_authzen` also has `evaluation/2` for one check, and the searches `search_subjects/4`, `search_resources/4`, and `search_actions/3`. A result of a search isn't a decision. Send it to `evaluations/2` before you allow an action. For each function, see [Use the AuthZEN API with the Erlang SDK](/sdk/erlang/authzen).
+
+## Avoid common mistakes \{#common-mistakes}
+
+| Mistake | What happens | Do this |
+|---|---|---|
+| `{ok, _} = permitio:check(...)` before the protected code | `{ok, false}` matches too, so a user without permission gets in. | Match `{ok, true}`. |
+| `if :permitio.check(...)` in Elixir | A tuple counts as true, so every user gets in. | Match `{:ok, true}` in a `case`. |
+| The tenant comes from the request | A user can name a tenant in which they have a role, and get an object of another tenant. | Read the tenant from the object in your database. |
+| The check is about the type and not the object | Roles on single objects, and rules about their attributes, don't count. | Give the `key` of the object, and its attributes if a rule reads them. |
+| Permissions are stored in the session | A role that you remove still works until the session ends. | Ask the PDP for each request. |
+| One check for each entry of a list | Each check is a request of its own. | Call [`permitio:filter_objects/5`](#filter-objects) or [`permitio:bulk_check/2`](#bulk-check). |
 
 ## Next steps
 
+- [Check permissions in Cowboy and Phoenix](/sdk/erlang/web-frameworks): a check for each request, with a status for each outcome.
+- [Query a container PDP with the Erlang SDK](/sdk/erlang/container-pdp-queries): the options and results of the queries on this page.
+- [Test code that uses the Erlang SDK](/sdk/erlang/testing).
 - [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
 - [Manage users and roles with the Erlang SDK](/sdk/erlang/users-and-roles).
 - [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
