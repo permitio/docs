@@ -1,0 +1,276 @@
+---
+sidebar_position: 9
+title: Use the AuthZEN API with the PHP SDK
+sidebar_label: AuthZEN API
+description: "Send AuthZEN evaluations, batches of evaluations, and subject, resource, and action searches to a PDP with the PHP SDK, and read the limits of each search."
+---
+
+`$permit->authZen()` asks the policy decision point (PDP) of Permit.io for decisions in the AuthZEN API, the Authorization API 1.0 of the OpenID AuthZEN working group. It evaluates the same policy as `$permit->check()`. This reference is for PHP developers whose application already uses AuthZEN's subjects, resources, and actions. For other applications, [`$permit->check()`](/sdk/php/permission-checks#check) needs less code.
+
+## Prerequisites
+
+- PHP 8.3 or later, and version 1 of the `permitio/permit-php` package. See [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+- A container PDP or the Cloud PDP ([Run the PDP](/overview/run-pdp)). Both serve every AuthZEN call.
+- Your environment API key ([Get your API key](/overview/get-api-key))
+
+## AuthZEN methods of the PHP SDK \{#methods}
+
+| Method of `$permit->authZen()` | PDP endpoint | Returns |
+|---|---|---|
+| [`evaluation($evaluation)`](#evaluation) | `POST /access/v1/evaluation` | An `AuthZenDecision` with the properties `$allowed` and `$context`. |
+| [`evaluations($evaluations)`](#evaluations) | `POST /access/v1/evaluations` | A list of `AuthZenDecision` objects, in the order of the evaluations. |
+| [`searchSubjects($subjectType, $action, $resource, $context)`](#search-subjects) | `POST /access/v1/search/subject` | A list of `AuthZenSubject` objects: the users who can perform the action on the resource. |
+| [`searchResources($subject, $action, $resourceType, $context)`](#search-resources) | `POST /access/v1/search/resource` | A list of `AuthZenResource` objects: the resource instances on which the user has a role. |
+| [`searchActions($subject, $resource, $context)`](#search-actions) | `POST /access/v1/search/action` | A list of strings: the permissions that the user's resource roles grant. |
+| [`metadata()`](#metadata) | `GET /.well-known/authzen-configuration` | An `AuthZenMetadata` with the URLs of the PDP's AuthZEN endpoints. |
+
+The classes `AuthZenSubject`, `AuthZenResource`, `AuthZenEvaluation`, `AuthZenDecision`, and `AuthZenMetadata` are in the namespace `Permit\AuthZen`. The `$context` parameter of the searches is optional.
+
+## How AuthZEN fields map to Permit \{#mapping}
+
+| Argument | AuthZEN field | Meaning in Permit |
+|---|---|---|
+| `new AuthZenSubject(type: …)` | `subject.type` | The type of the subject. Use `user`. |
+| `new AuthZenSubject(id: …)` | `subject.id` | The user key. |
+| `new AuthZenSubject(properties: …)` | `subject.properties` | Optional attributes of the user, as an array with names. |
+| `new AuthZenResource(type: …)` | `resource.type` | The resource type key. |
+| `new AuthZenResource(id: …)` | `resource.id` | The key of the resource instance. Leave it out to ask about the resource type. |
+| `new AuthZenResource(tenant: …)` | `resource.properties.tenant` | The tenant key. |
+| `new AuthZenResource(properties: …)` | `resource.properties` | Optional attributes of the resource, as an array with names. |
+| `$action` | `action.name` | The action key, such as `read`. |
+| `$context` | `context` | The context that the PDP passes to the policy. |
+
+:::warning Name the tenant in every AuthZEN evaluation
+The SDK doesn't add the client's default tenant to an AuthZEN request. When a resource has no tenant, a container PDP ignores the user's tenant-level roles, and the Cloud PDP checks the resource in the tenant `default`.
+:::
+
+The context of the client, from the option `context` of `ClientOptions`, is part of every AuthZEN request. The context of the call is merged into it, and wins for a name that both have.
+
+## Evaluate one request with `evaluation()` \{#evaluation}
+
+`$permit->authZen()->evaluation()` asks whether a subject can perform an action on a resource. The complete program below asks whether John can write a report. Set the environment variable `PERMIT_API_KEY` to your environment API key before you run it.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
+
+use Permit\AuthZen\AuthZenEvaluation;
+use Permit\AuthZen\AuthZenResource;
+use Permit\AuthZen\AuthZenSubject;
+use Permit\Permit;
+
+$permit = new Permit(pdpUrl: 'http://localhost:7766');
+
+$decision = $permit->authZen()->evaluation(new AuthZenEvaluation(
+    new AuthZenSubject('user', 'john@permit.io'),
+    'write',
+    new AuthZenResource('document', 'report-7', tenant: 'acme-corp'),
+));
+
+echo $decision->allowed ? 'John can write the report' : 'John cannot write the report', PHP_EOL;
+```
+
+When John has a role in the tenant `acme-corp` that grants `write` on `document`, the program prints:
+
+```text
+John can write the report
+```
+
+When the PDP denies the request, the program prints `John cannot write the report`. When the PDP can't be reached, `evaluation()` throws a `ConnectionException` and the program stops before the `echo`.
+
+:::danger Read `$allowed`, and never the decision itself
+An `AuthZenDecision` is an object, and PHP treats every object as `true`. `if ($decision)` allows a request that the PDP denied. Write `if ($decision->allowed)`.
+:::
+
+`$decision->context` is an array with what the PDP adds to the decision. It is empty when the PDP adds nothing.
+
+The other samples on this page use the `$permit` client of this program.
+
+## Evaluate a batch with `evaluations()` \{#evaluations}
+
+`$permit->authZen()->evaluations()` sends several evaluations in one request. The result has one decision for each evaluation, in the same order. This sample asks whether each of two users can write the same report:
+
+```php
+use Permit\AuthZen\AuthZenEvaluation;
+use Permit\AuthZen\AuthZenResource;
+use Permit\AuthZen\AuthZenSubject;
+
+$report = new AuthZenResource('document', 'report-7', tenant: 'acme-corp');
+$users = ['john@permit.io', 'jane@permit.io'];
+
+$decisions = $permit->authZen()->evaluations(array_map(
+    static fn(string $user) => new AuthZenEvaluation(
+        new AuthZenSubject('user', $user),
+        'write',
+        $report,
+    ),
+    $users,
+));
+
+foreach ($decisions as $i => $decision) {
+    echo $users[$i], ': ', $decision->allowed ? 'allowed' : 'denied', PHP_EOL;
+}
+```
+
+When John is an editor and Jane is a viewer in `acme-corp`, the sample prints:
+
+```text
+john@permit.io: allowed
+jane@permit.io: denied
+```
+
+- **Each evaluation is complete.** The SDK sends the subject, the action, and the resource with every evaluation. It doesn't send the default values and the option `evaluations_semantic` that AuthZEN defines for a batch, so the PDP always evaluates every item.
+- **The number of decisions is checked.** When the PDP returns more or fewer decisions than evaluations, the call throws an `UnexpectedResponseException` and returns no decision at all.
+- **An empty list sends nothing.** `evaluations([])` returns `[]` without a request.
+- **The argument is a list.** An array with other keys than 0, 1, 2 throws an `\InvalidArgumentException`. After `array_filter()`, call `array_values()`.
+
+## Find the users who can act on a resource with `searchSubjects()` \{#search-subjects}
+
+`$permit->authZen()->searchSubjects()` returns the users who can perform an action on a resource. Pass the type of the subject, which is `user`, the action, and the resource with its tenant:
+
+```php
+use Permit\AuthZen\AuthZenResource;
+
+$report = new AuthZenResource('document', 'report-7', tenant: 'acme-corp');
+
+foreach ($permit->authZen()->searchSubjects('user', 'read', $report) as $subject) {
+    echo $subject->id, PHP_EOL;
+}
+```
+
+The sample prints the key of each user who can read the report:
+
+```text
+john@permit.io
+jane@permit.io
+```
+
+- **A resource without a tenant finds nobody.** The result is an empty list, not an error.
+- **Attribute-based access control (ABAC).** A container PDP leaves out the users whom only an ABAC rule allows. To include them, pass the context `['enable_abac_authorized_users' => true]` as the fourth argument. The Cloud PDP doesn't evaluate ABAC policies.
+
+## Find the resources of a user with `searchResources()` \{#search-resources}
+
+`$permit->authZen()->searchResources()` returns the resource instances of one type on which a user has a role.
+
+:::warning A result of `searchResources()` isn't a decision
+The PDP doesn't read the action of this search. The result has every resource instance on which the user has any role, also a role that doesn't grant the action. Send the results to `evaluations()` before you give access to any of them.
+:::
+
+This sample finds the documents of John, and asks which of them John can write. A result has no tenant, so the sample creates each resource again with the tenant:
+
+```php
+use Permit\AuthZen\AuthZenEvaluation;
+use Permit\AuthZen\AuthZenResource;
+use Permit\AuthZen\AuthZenSubject;
+
+$john = new AuthZenSubject('user', 'john@permit.io');
+$found = $permit->authZen()->searchResources($john, 'write', 'document');
+
+$evaluations = [];
+foreach ($found as $resource) {
+    $document = new AuthZenResource($resource->type, $resource->id, tenant: 'acme-corp');
+    $evaluations[] = new AuthZenEvaluation($john, 'write', $document);
+}
+
+foreach ($permit->authZen()->evaluations($evaluations) as $i => $decision) {
+    if ($decision->allowed) {
+        echo 'John can write ', $evaluations[$i]->resource->id, PHP_EOL;
+    }
+}
+```
+
+When John has the resource role `editor` on `report-7` and `reviewer` on `report-8`, and only `editor` grants `write`, the sample prints:
+
+```text
+John can write report-7
+```
+
+- **Tenant-level roles aren't found.** The search leaves out a document that only a role in the tenant lets the user read. For those, filter a list of your own records with [`$permit->filterObjects()`](/sdk/php/permission-checks#filter-objects).
+- **The tenant isn't in the result.** The sample is right only when all documents are in `acme-corp`. The PDP counts the roles that the user has in the tenant that you name, and doesn't compare it with the tenant of the stored document. A wrong tenant can allow a document that the user has no access to. When your documents are in several tenants, take the tenant of each one from your own data, or call [`$permit->getUserPermissions()`](/sdk/php/container-pdp-queries#user-permissions), which names the tenant of each resource instance.
+- **The properties are a snapshot.** `$resource->properties` has the stored attributes at the time of the search. Leave them out of the evaluation, as the sample does. Attributes that you send win over the stored ones in a container PDP.
+
+## Find the actions of a user with `searchActions()` \{#search-actions}
+
+`$permit->authZen()->searchActions()` returns the permissions that a user's roles on resource instances grant. The PDP names each one `<resource_type>:<action>`. An evaluation takes only the part after the colon:
+
+```php
+use Permit\AuthZen\AuthZenResource;
+use Permit\AuthZen\AuthZenSubject;
+
+$john = new AuthZenSubject('user', 'john@permit.io');
+$report = new AuthZenResource('document', 'report-7');
+
+foreach ($permit->authZen()->searchActions($john, $report) as $permission) {
+    echo substr($permission, strlen('document:')), PHP_EOL;
+}
+```
+
+For a user with the resource role `editor` on the report, which grants `read` and `write`, the sample prints:
+
+```text
+read
+write
+```
+
+- **Pass the resource without a tenant.** With a tenant, a container PDP can return an empty list.
+- **Without an ID**, the result has each action that the user can perform on at least one resource instance of the type. Ask for a decision about the instance before you give access to it.
+- **Tenant-level roles aren't read.** To list those permissions too, call [`$permit->getUserPermissions()`](/sdk/php/container-pdp-queries#user-permissions).
+
+## Read the AuthZEN metadata of a PDP with `metadata()` \{#metadata}
+
+`$permit->authZen()->metadata()` returns the URL of the PDP and of each AuthZEN endpoint, as the PDP writes them:
+
+```php
+$metadata = $permit->authZen()->metadata();
+
+echo $metadata->policyDecisionPoint, PHP_EOL;
+echo $metadata->accessEvaluationEndpoint, PHP_EOL;
+```
+
+```text
+http://localhost:7766
+http://localhost:7766/access/v1/evaluation
+```
+
+The other properties are `$accessEvaluationsEndpoint`, `$searchSubjectEndpoint`, `$searchResourceEndpoint`, and `$searchActionEndpoint`. The SDK doesn't use these URLs: every call goes to the PDP URL that you configure. The Cloud PDP answers this call without checking the API key, so a reply doesn't prove that the key is valid.
+
+## Limits of the AuthZEN API \{#limits}
+
+| Call | Limit | What to do |
+|---|---|---|
+| `searchSubjects()` | A container PDP leaves out the users whom only an ABAC rule allows. | Pass the context `['enable_abac_authorized_users' => true]`. |
+| `searchSubjects()` | Finds nobody for a resource without a tenant. | Name the tenant in the `AuthZenResource`. |
+| `searchResources()` | The action isn't read. | Send the results to `evaluations()`. |
+| `searchResources()`, `searchActions()` | What a tenant-level role grants isn't found. | Call `$permit->getUserPermissions()`, or filter your own records with `$permit->filterObjects()`. |
+| `searchActions()` | With a tenant in the resource, a container PDP can find nothing. | Leave the tenant out of this search. |
+| All searches | ABAC rules are decided without the context of the call. | Ask `evaluations()` or `$permit->check()` when a rule reads the context. |
+| All calls | The Cloud PDP doesn't evaluate ABAC policies, and doesn't say so. | Use a container PDP. |
+
+Each search reads every page of the PDP and returns all results in one list. One timeout covers all the pages of a search. See [Timeouts](/sdk/php/configuration#timeouts).
+
+For the searches of Permit Nexus PDP, see [AuthZen search on Nexus PDP](/concepts/pdp/nexus-pdp-feature-parity#authzen-search). The Cloud PDP limits the request rate of the AuthZEN endpoints. See [Cloud PDP rate limits](/concepts/pdp/cloud-pdp-capabilities#rate-limits).
+
+## Errors of the AuthZEN calls \{#errors}
+
+A failed call always throws, and returns no decision and no partial result:
+
+| Exception | Cause |
+|---|---|
+| `\InvalidArgumentException` | A type, an ID, a tenant, or an action is blank, or a value has no form in JSON. The SDK sends no request. |
+| `\InvalidArgumentException`: "The properties have a tenant. Leave it out, and give the tenant as its own argument." | The array `properties` of an `AuthZenResource` has the name `tenant`. The PDP would read it as the tenant key, so whoever can change that attribute could choose the tenant. |
+| `\TypeError` | The `id` or the `tenant` of an `AuthZenResource` is `null`. Leave the argument out to ask about the resource type, or about no tenant. |
+| `UnauthorizedException`, `ForbiddenException` | The PDP doesn't accept the API key of the client. |
+| `UnexpectedResponseException` | The PDP answered with a success status, and the body isn't a decision or a list of results. |
+| `ConnectionException`, `TimeoutException` | The PDP gave no reply, or no complete reply in time. |
+
+The exceptions of the last three rows are in the namespace `Permit\Exception`, and extend `PermitException`. See [Errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+
+## Related pages
+
+- [Check permissions with the PHP SDK: every kind of check](/sdk/php/permission-checks)
+- [Query a container PDP with the PHP SDK](/sdk/php/container-pdp-queries)
+- [Check permissions with permit.check()](/how-to/enforce-permissions/check)
+- [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/)

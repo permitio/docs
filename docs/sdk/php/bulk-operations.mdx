@@ -1,0 +1,330 @@
+---
+sidebar_position: 11
+title: Bulk operations with the PHP SDK
+sidebar_label: Bulk operations
+description: "Create, replace, or delete users, tenants, resource instances, role assignments, relationship tuples, and roles in bulk with the PHP SDK, and handle the limits and errors."
+---
+
+The bulk methods of the PHP SDK create, replace, or delete many objects in one request to the Permit.io API. This reference is for PHP developers who sync application data into Permit, for example during an initial import. It describes version 1 of the `permitio/permit-php` package. The last section covers background tasks, which the Permit API runs after it answers.
+
+The examples assume an initialized `Permit` client in `$permit`, as set up in [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+
+## Bulk methods and their limits \{#limits}
+
+| Method | Effect | Returns | Maximum items per call |
+|---|---|---|---|
+| [`$permit->users()->bulkCreate()`](#bulk-users) | Creates users. | `void` | 3,000 |
+| [`$permit->users()->bulkReplace()`](#bulk-users) | Creates or updates users. | `void` | 3,000 |
+| [`$permit->users()->bulkDelete()`](#bulk-users) | Deletes users by key or ID. | `void` | 3,000 |
+| [`$permit->tenants()->bulkCreate()`](#bulk-tenants) | Creates tenants. | `void` | 2,000 |
+| [`$permit->tenants()->bulkDelete()`](#bulk-tenants) | Deletes tenants, with all their data, by key or ID. | `void` | 2,000 |
+| [`$permit->resourceInstances()->bulkReplace()`](#bulk-resource-instances) | Creates or replaces resource instances. | `void` | 3,000 |
+| [`$permit->resourceInstances()->bulkDelete()`](#bulk-resource-instances) | Deletes resource instances by `<resource>:<key>`. | `void` | 3,000 |
+| [`$permit->roleAssignments()->bulkAssign()`](#bulk-role-assignments) | Assigns roles. | `BulkRoleAssignmentReport` | 2,000 |
+| [`$permit->roleAssignments()->bulkUnassign()`](#bulk-role-assignments) | Unassigns roles. | `BulkRoleUnassignmentReport` | 2,000 |
+| [`$permit->relationshipTuples()->bulkCreate()`](#bulk-relationship-tuples) | Creates relationship tuples. | `void` | 1,000 |
+| [`$permit->relationshipTuples()->bulkDelete()`](#bulk-relationship-tuples) | Deletes relationship tuples. | `void` | 1,000 |
+| [`$permit->roles()->bulkReplace()`](#bulk-roles) | Creates or replaces roles. | `RoleCreateBulkOperationResult` | 2,000 |
+
+The SDK sends all the items of a call in one request, and doesn't split them. When a call has more items than the limit, the Permit API rejects the whole request, and the call throws a `ForbiddenException` whose `$detail` is "Number of requested operations (…) exceeds maximum allowed (…)". For relationship tuples, it throws a `ValidationException`. The limits come from [Bulk limits](/how-to/bulk-operations#bulk-limits). Bulk calls count toward the [API rate limits](/api/api-with-cli#rate-limiting).
+
+These rules apply to every bulk method:
+
+- **All or nothing.** When the Permit API answers with an error, it has changed nothing.
+- **A list.** The argument is a list with the keys 0, 1, 2. After `array_filter()` or `array_unique()`, call `array_values()`, or the call throws an `\InvalidArgumentException`.
+- **At least one item.** The Permit API answers an empty list with status 400. Skip the call when you have nothing to send.
+- **Each object once.** Don't name the same user, tenant, resource instance, or role twice in one call.
+
+## Split a large set into several calls \{#split-a-large-set}
+
+Use `array_chunk()`. This complete program creates or updates 7,000 users in three requests. Set the environment variable `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
+
+use Permit\Model\UserCreate;
+use Permit\Permit;
+
+$permit = new Permit();
+
+$users = array_map(
+    static fn(int $n) => new UserCreate("user-{$n}"),
+    range(1, 7000),
+);
+
+foreach (array_chunk($users, 3000) as $chunk) {
+    $permit->users()->bulkReplace($chunk);
+    echo 'Replaced ', count($chunk), ' users', PHP_EOL;
+}
+```
+
+The program prints:
+
+```text
+Replaced 3000 users
+Replaced 3000 users
+Replaced 1000 users
+```
+
+When a chunk fails, the chunks before it stay in Permit. `bulkReplace()` gives the same result when you send a chunk again, so you can run the program from the start after an error.
+
+## Bulk users \{#bulk-users}
+
+`$permit->users()->bulkCreate()` creates users that don't exist. When one of them exists, the call throws a `ConflictException` and creates none. Each `UserCreate` can hold role assignments:
+
+```php
+use Permit\Exception\ConflictException;
+use Permit\Model\UserCreate;
+use Permit\Model\UserRoleCreate;
+
+try {
+    $permit->users()->bulkCreate([
+        new UserCreate(
+            'emma@permit.io',
+            email: 'emma@permit.io',
+            roleAssignments: [new UserRoleCreate('editor', tenant: 'acme-corp')],
+        ),
+        new UserCreate('noah@permit.io', email: 'noah@permit.io'),
+    ]);
+    echo 'Created 2 users', PHP_EOL;
+} catch (ConflictException) {
+    echo 'One of the users exists already', PHP_EOL;
+}
+```
+
+The first run prints `Created 2 users`, and a second run prints `One of the users exists already`.
+
+`$permit->users()->bulkReplace()` creates the users that the environment doesn't have, and updates the others. A user keeps the stored email, first name, last name, and attributes that the item leaves out, and no role is removed:
+
+```php
+use Permit\Model\UserCreate;
+
+$permit->users()->bulkReplace([
+    new UserCreate('john@permit.io', firstName: 'John', attributes: ['department' => 'finance']),
+    new UserCreate('jane@permit.io', firstName: 'Jane'),
+]);
+```
+
+The role assignments of all the users in a `bulkReplace()` call have a limit too, which is the one of role assignments: 2,000 for each call. Above it, the call throws a `ForbiddenException` and changes nothing.
+
+`$permit->users()->bulkDelete()` takes user keys or IDs, and deletes the users with their role assignments. It skips a key that names no user, and doesn't report which ones it skipped:
+
+```php
+$permit->users()->bulkDelete(['emma@permit.io', 'noah@permit.io']);
+```
+
+To create or update one user, use [`$permit->users()->sync()`](/sdk/php/user/sync).
+
+## Bulk tenants \{#bulk-tenants}
+
+`$permit->tenants()->bulkCreate()` takes a list of `TenantCreate`, with the same arguments as [`$permit->tenants()->create()`](/sdk/php/tenant/create). When one of the tenants exists, the call throws a `ConflictException` and creates none:
+
+```php
+use Permit\Model\TenantCreate;
+
+$permit->tenants()->bulkCreate([
+    new TenantCreate('initech', 'Initech', attributes: ['tier' => 'gold']),
+    new TenantCreate('umbrella', 'Umbrella'),
+]);
+```
+
+There is no bulk method that updates tenants. To change a tenant, use [`$permit->tenants()->update()`](/sdk/php/tenant/update).
+
+`$permit->tenants()->bulkDelete()` takes tenant keys or IDs. When one of them names no tenant, the call throws a `NotFoundException` and deletes none:
+
+```php
+$permit->tenants()->bulkDelete(['initech', 'umbrella']);
+```
+
+:::warning Deleting a tenant deletes its data
+`bulkDelete()` removes each tenant with the role assignments, resource instances, and other data in it. The SDK has no method that restores a deleted tenant.
+:::
+
+After a server error or a lost reply, the SDK sends the delete again. When the first request had deleted the tenants, the second one throws a `NotFoundException`. Read the tenants with [`$permit->tenants()->list()`](/sdk/php/tenant/list) to see what is left.
+
+## Bulk resource instances \{#bulk-resource-instances}
+
+`$permit->resourceInstances()->bulkReplace()` creates each resource instance that the environment doesn't have, and replaces the attributes of the others:
+
+```php
+use Permit\Model\ResourceInstanceCreate;
+
+$permit->resourceInstances()->bulkReplace([
+    new ResourceInstanceCreate('budget', 'document', 'acme-corp'),
+    new ResourceInstanceCreate(
+        'roadmap',
+        'document',
+        'acme-corp',
+        attributes: ['classification' => 'internal'],
+    ),
+]);
+```
+
+- **Attributes.** The new attributes replace the stored ones as a whole. An instance loses its attributes when the item has none.
+- **Tenant.** An instance that exists stays in its tenant, also when the item names another one.
+- **Keys only.** Name the resource and the tenant by key. This call doesn't take IDs.
+
+`$permit->resourceInstances()->bulkDelete()` names each instance as `<resource>:<key>`. It skips an instance that doesn't exist, and throws a `NotFoundException` when the resource doesn't exist:
+
+```php
+$permit->resourceInstances()->bulkDelete(['document:budget', 'document:roadmap']);
+```
+
+## Bulk role assignments \{#bulk-role-assignments}
+
+`$permit->roleAssignments()->bulkAssign()` assigns roles in a tenant or on a resource instance. This code assigns one tenant-level role, and one role on the resource instance `document:budget`:
+
+```php
+use Permit\Model\MissingUserPolicy;
+use Permit\Model\RoleAssignmentCreate;
+
+$report = $permit->roleAssignments()->bulkAssign([
+    new RoleAssignmentCreate('admin', 'jane@permit.io', tenant: 'acme-corp'),
+    new RoleAssignmentCreate(
+        'editor',
+        'emma@permit.io',
+        resourceInstance: 'document:budget',
+        tenant: 'acme-corp',
+    ),
+], MissingUserPolicy::Create);
+
+echo 'Created ', $report->assignmentsCreated, ' role assignments', PHP_EOL;
+```
+
+```text
+Created 2 role assignments
+```
+
+The second argument says what happens to an assignment whose user doesn't exist:
+
+| Value | Effect |
+|---|---|
+| `MissingUserPolicy::Fail` | The call throws a `NotFoundException` and assigns nothing. This is the default. |
+| `MissingUserPolicy::Ignore` | Skips the assignments of the user. The call succeeds. A resource instance that a skipped assignment names is still created if it doesn't exist. |
+| `MissingUserPolicy::Create` | Creates the user, and then assigns the role. |
+
+`$report->assignmentsCreated` counts the assignments that are new. It is lower than the number of items when some existed already, or when `Ignore` skipped some. The report doesn't name them.
+
+`$permit->roleAssignments()->bulkUnassign()` takes a list of `RoleAssignmentRemove`, in which the role, the user, and the tenant are required:
+
+```php
+use Permit\Model\RoleAssignmentRemove;
+
+$report = $permit->roleAssignments()->bulkUnassign([
+    new RoleAssignmentRemove('editor', 'john@permit.io', 'acme-corp'),
+    new RoleAssignmentRemove('admin', 'john@permit.io', 'globex'),
+]);
+
+echo 'Removed ', $report->assignmentsRemoved, ' role assignments', PHP_EOL;
+```
+
+When John has only the first of the two roles, the sample prints:
+
+```text
+Removed 1 role assignments
+```
+
+An assignment that doesn't exist is skipped. When an item names a resource instance that doesn't exist, the call throws a `NotFoundException` and removes nothing. Deleting an instance also removes the roles on it, so leave those items out.
+
+## Bulk relationship tuples \{#bulk-relationship-tuples}
+
+`$permit->relationshipTuples()->bulkCreate()` links resource instances for relationship-based access control (ReBAC) policies. Each tuple has a subject, a relation, and an object. Tuples that exist already stay as they are:
+
+```php
+use Permit\Model\RelationshipTupleCreate;
+
+$permit->relationshipTuples()->bulkCreate([
+    new RelationshipTupleCreate('folder:finance', 'parent', 'document:budget', tenant: 'acme-corp'),
+    new RelationshipTupleCreate('folder:finance', 'parent', 'document:roadmap', tenant: 'acme-corp'),
+]);
+```
+
+`$permit->relationshipTuples()->bulkDelete()` takes the subject, the relation, and the object of each tuple:
+
+```php
+use Permit\Model\RelationshipTupleDelete;
+
+$permit->relationshipTuples()->bulkDelete([
+    new RelationshipTupleDelete('folder:finance', 'parent', 'document:budget'),
+]);
+```
+
+It skips a tuple that doesn't exist between two instances that do. When an instance or the relation doesn't exist, the call throws a `NotFoundException` and deletes nothing. For when `tenant` is required, see [Manage relationship tuples with the PHP SDK](/sdk/php/relationship-tuple/relationship-tuples).
+
+## Bulk roles \{#bulk-roles}
+
+`$permit->roles()->bulkReplace()` creates each role that doesn't exist, and replaces the others. One list can hold tenant-level roles, and roles of a resource, which name the `resource`:
+
+```php
+use Permit\Model\RoleCreateBulk;
+
+$result = $permit->roles()->bulkReplace([
+    new RoleCreateBulk('viewer', 'Viewer', permissions: ['document:read']),
+    new RoleCreateBulk('auditor', 'Auditor', permissions: ['document:read']),
+    new RoleCreateBulk('owner', 'Owner', permissions: ['read', 'write'], resource: 'document'),
+]);
+
+echo 'Created: ', implode(', ', $result->created), PHP_EOL;
+echo 'Updated: ', implode(', ', $result->updated), PHP_EOL;
+```
+
+When only the role `viewer` exists, the sample prints:
+
+```text
+Created: auditor, document#owner
+Updated: viewer
+```
+
+`$result->created` and `$result->updated` are lists of role keys, in no fixed order. A role of a resource has the form `document#owner`.
+
+:::warning `bulkReplace()` removes what an item leaves out
+A role that exists loses its description, its attributes, and its permissions when the item leaves them out. Users with the role lose these permissions. To change one field of a role, use [`$permit->roles()->update()`](/sdk/php/role/update). Roles that the list doesn't name stay as they are.
+:::
+
+## Results and errors of bulk calls \{#results-and-errors}
+
+Most bulk methods return nothing, and report nothing about each item. To confirm what a call changed, read the objects back with a [list method](/sdk/php/lists-and-pagination).
+
+| Exception | Cause |
+|---|---|
+| `\InvalidArgumentException` | The argument isn't a list, or an item has another class than the method takes. The SDK sends no request. |
+| `ApiException` with `$status` 400 | The list is empty, or an item isn't valid, such as a relationship tuple whose instances are in different tenants. |
+| `ForbiddenException` | The call has more items than the limit, or the API key can't make this change. |
+| `ConflictException` | `bulkCreate()` got a user or a tenant that exists, or a role assignment names a resource instance of another tenant. |
+| `NotFoundException` | An item names an object that doesn't exist, such as the role of an assignment. |
+| `ValidationException` | A field failed validation, or a call has more than 1,000 relationship tuples. `$e->errors` names each field, such as `body.operations.3.email`. |
+| `TimeoutException` | No complete reply in time. The Permit API can still make the change. |
+
+After a server error or a lost reply, the SDK sends the replace, delete, assign, and unassign calls again, and `bulkCreate()` of relationship tuples. It doesn't send `bulkCreate()` of users or tenants again, because the first request may have created them. The reports count what the last request changed. See [Errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+
+A large call can take longer than the timeout of the client, 30 seconds by default. Use a copy of the client with a longer timeout, such as `$permit->withTimeout(120)->users()->bulkReplace($chunk)`.
+
+The policy decision point (PDP) gets bulk changes from Permit after the call returns, so a permission check right after a bulk call can miss them. Bulk methods can't wait for the PDP. On a service from `waitForSync()`, they throw a `\LogicException`.
+
+## Wait for a background task \{#background-tasks}
+
+Some operations take longer than one request, so the Permit API runs them as [background tasks](/api/background-tasks). These methods of the PHP SDK return a task:
+
+| Method | Task | Returns |
+|---|---|---|
+| [`$permit->environments()->startCopy()`](/sdk/php/environment-administration#copy-an-environment) | Copies an environment. `getCopyResult()` reads the task again. | `TaskResultEnvironmentRead` |
+| [`$permit->policyGuards()->associateProject()`](/sdk/php/early-access#policy-guards) | Applies a Policy Guard to a project. | `TaskResultPolicyGuardScopeRead` |
+| [`$permit->policyGuards()->createRule()`](/sdk/php/early-access#policy-guards) | Applies a Policy Guard rule to the guarded projects. | `TaskResultPolicyGuardScopeRead` |
+
+A task has the properties `$taskId`, `$status`, `$result`, and `$error`. The status is one of the texts of `TaskStatus`: `processing`, `success`, `failure`, or `cancelled`.
+
+- **The argument `wait`** is how many seconds the Permit API holds its answer for the task to end, from 0 to 60. The SDK adds it to the timeout of the call.
+- **A failed task doesn't throw.** The method returns a task with the status `failure`. Compare `$task->status` with `TaskStatus::Success->value`, and read the cause from `$task->error->message`.
+
+[Copy an environment](/sdk/php/environment-administration#copy-an-environment) has a complete example that starts a task and waits for its end.
+
+## Related pages
+
+- [Perform bulk operations with the Permit API](/how-to/bulk-operations)
+- [Lists and pagination in the PHP SDK](/sdk/php/lists-and-pagination)
+- [Create or update a user with the PHP SDK](/sdk/php/user/sync)
+- [Administer environments with the PHP SDK](/sdk/php/environment-administration)

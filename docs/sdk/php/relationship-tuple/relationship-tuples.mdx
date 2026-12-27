@@ -1,0 +1,268 @@
+---
+title: Manage relationship tuples with the PHP SDK
+sidebar_label: Relationship tuples
+description: "Create, list, and delete the relationships between resource instances with $permit->relationshipTuples() in the PHP SDK."
+---
+
+A relationship tuple connects two resource instances with a relation. For example, `folder:finance` `parent` `document:budget` says that the folder `finance` is the parent of the document `budget`. `$permit->relationshipTuples()` manages the tuples in a Permit.io environment. This reference is for PHP developers who use relationship-based access control (ReBAC), where a role on a folder can give a role on the documents in it.
+
+| Method of `$permit->relationshipTuples()` | Returns | What it does |
+|---|---|---|
+| [`create(RelationshipTupleCreate $tuple)`](#create) | `RelationshipTupleRead` | Creates one tuple, or returns the one that exists. |
+| [`list(?RelationshipTupleFilter $filter = null, int $page = 1, ?int $perPage = null)`](#list) | `Page` of `RelationshipTupleRead` | Reads one page of the tuples, 30 by default and at most 100. |
+| [`all()`](#list), with the same arguments | `Paged` of `RelationshipTupleRead` | Reads all tuples that match in one loop. |
+| [`listDetailed()`, `allDetailed()`](#list-with-details), with the same arguments | `Page` or `Paged` of `RelationshipTupleDetailedRead` | Read the tuples with the details of both instances, the relation, and the tenant. |
+| [`delete(RelationshipTupleDelete $tuple)`](#delete) | Nothing | Deletes one tuple. |
+| [`bulkCreate(array $tuples)`](/sdk/php/bulk-operations#bulk-relationship-tuples) | Nothing | Creates many tuples with one request. |
+| [`bulkDelete(array $tuples)`](/sdk/php/bulk-operations#bulk-relationship-tuples) | Nothing | Deletes many tuples with one request. |
+| [`waitForSync(float $seconds, ?SyncPolicy $policy = null)`](#wait-for-the-pdp) | A copy of the service | Makes `create()` wait until the tuple reaches the policy decision point (PDP). |
+
+One bulk request can have at most 1,000 tuples. See [Bulk limits](/how-to/bulk-operations#bulk-limits).
+
+The examples need the resources `folder` and `document`, and the relation `parent` between them. See [Create a resource with roles and relations](/sdk/php/resource/create#roles-and-relations).
+
+## Parts of a relationship tuple \{#parts-of-a-tuple}
+
+| Field | Type | Description |
+|---|---|---|
+| `subject` | `string` | The instance that has the relation, such as `folder:finance`, or its ID. |
+| `relation` | `string` | The key of a relation of the object's resource, such as `parent`. |
+| `objectKey` | `string` | The instance that the relation is on, such as `document:budget`, or its ID. |
+
+Read a tuple from left to right: `folder:finance` is the `parent` of `document:budget`. The relation belongs to the resource of the object, so `parent` is a relation of `document`.
+
+## Create a relationship tuple \{#create}
+
+`Permit\Model\RelationshipTupleCreate` has the three parts of the tuple and a `tenant`, the key or the ID of the tenant that both instances are in. An instance that doesn't exist is created with the tuple when you name it by its resource and its key.
+
+### When `tenant` is required \{#tenant}
+
+| Instances that exist | `tenant` |
+|---|---|
+| None | Required. Permit creates both instances in the tenant. |
+| One | Optional. Permit creates the other instance in the tenant of the first one, and refuses a different tenant. |
+| Both | Not used. Both instances must be in the same tenant. |
+
+### Example: connect a document to its folder \{#implementation}
+
+This program puts the document `budget` in the folder `finance`. Set the environment variable `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key):
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Permit\Model\RelationshipTupleCreate;
+use Permit\Permit;
+
+require __DIR__ . '/vendor/autoload.php';
+
+$permit = new Permit();
+
+$tuple = $permit->relationshipTuples()->create(new RelationshipTupleCreate(
+    'folder:finance',
+    'parent',
+    'document:budget',
+    tenant: 'acme-corp',
+));
+
+echo "{$tuple->subject} is the {$tuple->relation} of {$tuple->objectKey} in {$tuple->tenant}\n";
+```
+
+```text
+folder:finance is the parent of document:budget in acme-corp
+```
+
+If the tuple exists, the call returns it, so you can run the program again.
+
+### Example: give access to a document through its folder \{#access-through-a-relationship}
+
+A tuple gives access when a [role derivation](/sdk/php/resource/create#role-derivation) uses its relation. In this example, the `owner` of a folder is an `editor` of the documents in it. With `$permit` as in [the first example](#implementation), the code makes `john@permit.io` the owner of the folder, and protects the document with a check:
+
+```php
+use Permit\CheckResource;
+use Permit\Exception\PermitException;
+use Permit\Model\UserRoleCreate;
+
+$permit->users()->assignRole('john@permit.io', new UserRoleCreate(
+    'owner',
+    resourceInstance: 'folder:finance',
+    tenant: 'acme-corp',
+));
+
+$budget = new CheckResource('document', key: 'budget', tenant: 'acme-corp');
+
+foreach (['john@permit.io', 'sam@permit.io'] as $user) {
+    try {
+        $allowed = $permit->check($user, 'edit', $budget);
+    } catch (PermitException) {
+        $allowed = false;
+    }
+    echo $user, $allowed ? " can edit the budget\n" : " can't edit the budget\n";
+}
+```
+
+```text
+john@permit.io can edit the budget
+sam@permit.io can't edit the budget
+```
+
+The user `sam@permit.io` has no role on the folder or the document. If the PDP can't be reached, the check throws an exception, and the code denies both users.
+
+### `RelationshipTupleRead` fields \{#relationshiptupleread-fields}
+
+| Property | Type | Description |
+|---|---|---|
+| `id` | `string` | The ID of the tuple. |
+| `subject`, `subjectId` | `string` | The subject, such as `folder:finance`, and the ID of this instance. |
+| `relation`, `relationId` | `string` | The key and the ID of the relation. |
+| `objectKey`, `objectId` | `string`, `?string` | The object, such as `document:budget`, and the ID of this instance. |
+| `tenant`, `tenantId` | `string` | The key and the ID of the tenant. |
+| `organizationId`, `projectId`, `environmentId` | `string` | Where the tuple belongs. |
+| `createdAt`, `updatedAt` | `\DateTimeImmutable` | When the tuple was created and last changed. |
+
+## List relationship tuples \{#list}
+
+All four list methods take a `Permit\Filter\RelationshipTupleFilter`. A list has the tuples that match every field that you set:
+
+| Field | Description |
+|---|---|
+| `tenant` | Tuples in the tenant with this key or ID. |
+| `subject` | Tuples with this subject, such as `folder:finance`, or its ID. |
+| `relation` | Tuples with the relation with this key or ID. |
+| `objectKey` | Tuples with this object, such as `document:budget`, or its ID. |
+| `subjectType` | Tuples whose subject is an instance of the resource with this key or ID, such as `folder`. |
+| `objectType` | Tuples whose object is an instance of the resource with this key or ID, such as `document`. |
+
+This code prints every document in the folder `finance`:
+
+```php
+use Permit\Filter\RelationshipTupleFilter;
+
+$inFinance = new RelationshipTupleFilter(
+    subject: 'folder:finance',
+    relation: 'parent',
+    objectType: 'document',
+);
+
+foreach ($permit->relationshipTuples()->all($inFinance) as $tuple) {
+    echo $tuple->objectKey, "\n";
+}
+```
+
+```text
+document:budget
+document:roadmap
+```
+
+A filter that names an instance, a relation, or a tenant that doesn't exist gives an empty list and no exception. So check the names if a list is empty and you expect tuples. [Lists and pagination](/sdk/php/lists-and-pagination) describes pages for every list of the SDK.
+
+### List tuples with details \{#list-with-details}
+
+An item of `listDetailed()` and `allDetailed()` has the fields of `RelationshipTupleRead` and these four, which can be `null`:
+
+| Property | Fields |
+|---|---|
+| `subjectDetails`, `objectDetails` | `key`, `resource`, `tenant`, and `attributes` of the instance |
+| `relationDetails` | `key`, `name`, and `description` of the relation |
+| `tenantDetails` | `key`, `name`, `attributes`, and `description` of the tenant |
+
+The pages of `listDetailed()` also have a `totalCount`. The pages of `list()` don't. This code counts the tuples with the relation `parent`, and prints the first one:
+
+```php
+use Permit\Filter\RelationshipTupleFilter;
+
+$page = $permit->relationshipTuples()->listDetailed(new RelationshipTupleFilter(relation: 'parent'), perPage: 1);
+
+echo "Tuples: {$page->totalCount}\n";
+foreach ($page as $tuple) {
+    echo "{$tuple->subjectDetails?->key} is the {$tuple->relationDetails?->name} of {$tuple->objectDetails?->key}\n";
+}
+```
+
+```text
+Tuples: 2
+finance is the Parent of budget
+```
+
+## Delete a relationship tuple \{#delete}
+
+`Permit\Model\RelationshipTupleDelete` has the three parts of the tuple. `relation` must be the key of the relation and not its ID. This code takes the document `budget` out of the folder `finance`, and checks the owner of the folder again:
+
+```php
+use Permit\CheckResource;
+use Permit\Model\RelationshipTupleDelete;
+
+$permit->relationshipTuples()->delete(new RelationshipTupleDelete(
+    'folder:finance',
+    'parent',
+    'document:budget',
+));
+
+$budget = new CheckResource('document', key: 'budget', tenant: 'acme-corp');
+echo $permit->check('john@permit.io', 'edit', $budget) ? "john can edit\n" : "john can't edit\n";
+```
+
+```text
+john can't edit
+```
+
+The user loses the role that came from the folder when the change reaches the PDP. Both instances stay. If both instances exist and the tuple doesn't, the call changes nothing and returns. If one of the instances or the relation doesn't exist, it throws a `NotFoundException`.
+
+## Wait until the PDP has the tuple \{#wait-for-the-pdp}
+
+The PDP gets each change from Permit after the write returns, so a check right after `create()` can still deny. A container PDP can hold its answer until the tuple reaches it. Create a client with `factsViaPdp`, and set the longest wait in seconds:
+
+```php
+use Permit\ClientOptions;
+use Permit\Exception\ApiException;
+use Permit\Model\RelationshipTupleCreate;
+use Permit\Permit;
+use Permit\SyncPolicy;
+
+$viaPdp = new Permit(options: new ClientOptions(factsViaPdp: true));
+$tuples = $viaPdp->relationshipTuples()->waitForSync(10.0, SyncPolicy::Fail);
+
+try {
+    $tuples->create(new RelationshipTupleCreate('folder:finance', 'parent', 'document:forecast'));
+    echo "The PDP has the tuple\n";
+} catch (ApiException $e) {
+    if ($e->status !== 424) {
+        throw $e;
+    }
+    echo "Permit has the tuple, and the PDP doesn't have it yet\n";
+}
+```
+
+```text
+The PDP has the tuple
+```
+
+With `SyncPolicy::Fail`, the call throws an `ApiException` with status 424 when the wait is over, although Permit made the change. With `SyncPolicy::Ignore`, it returns as usual.
+
+Only `create()` waits. The other methods of the copy throw a `\LogicException`, and so does `waitForSync()` of a client without `factsViaPdp`. The Cloud PDP doesn't serve these calls. See [Facts through the PDP](/sdk/php/configuration#facts-via-pdp).
+
+## Errors of `$permit->relationshipTuples()` \{#errors}
+
+| Exception | HTTP status | Cause |
+|---|---|---|
+| `NotFoundException` | 404 | `create()`: the relation, a resource, or the tenant doesn't exist. `delete()`: the relation or one of the instances doesn't exist. |
+| `ApiException` | 400 | `create()`: neither instance exists and `tenant` is missing, or the instances are in different tenants. |
+| `ValidationException` | 422 | A field isn't valid, or `$perPage` of a list is above 100. `$errors` lists the fields. |
+| `\InvalidArgumentException` | No request | A filter has a blank text. |
+
+The client sends every call here again after HTTP 429, 500, 502, 503, or 504 and after a lost connection. [Errors and retries](/sdk/php/errors-and-retries) lists the exceptions that every call can throw.
+
+## What often goes wrong with relationship tuples \{#common-mistakes}
+
+- **The relation isn't found.** Subject and object are the wrong way round, or the relation belongs to another resource. For `parent` on `document`, the document is the object.
+- **The tuple exists, and the check denies.** A tuple alone gives no access. The role on the document needs a [role derivation](/sdk/php/resource/update#role-derivations) through this relation, and the user needs the role on the folder.
+- **The check denies for a moment.** The tuple is on its way to the PDP. [Wait until the PDP has it](#wait-for-the-pdp).
+- **An instance has no attributes.** `create()` creates a missing instance without attributes. Create the instance first with [`$permit->resourceInstances()->create()`](/sdk/php/resource-instance/resource-instances#create), or set them later with `update()`.
+
+## Related pages
+
+- [Manage resource instances with the PHP SDK](/sdk/php/resource-instance/resource-instances)
+- [Assign a resource role to a user with the PHP SDK](/sdk/php/user/assign-resource-role)
+- [Create or delete many tuples in one request](/sdk/php/bulk-operations#bulk-relationship-tuples)
+- [ReBAC in Permit](/how-to/build-policies/rebac/overview)

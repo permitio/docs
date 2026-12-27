@@ -1,0 +1,556 @@
+---
+sidebar_position: 1.6
+title: Use the PHP SDK in Laravel and Symfony
+sidebar_label: Laravel and Symfony
+description: "Share one Permit client in Laravel or Symfony, check permissions in a middleware, a policy, or a voter, sync users from a queue, and run the client in PHP-FPM and long-running workers."
+---
+
+Enforce Permit.io permissions in a Laravel or Symfony application: share one client of the PHP SDK, check a permission before a request reaches the controller, and answer with HTTP 403 when the check says no. This page is for PHP developers who add authorization to a web application. It describes version 1 of the `permitio/permit-php` package. The Laravel samples run on Laravel 13, and the Symfony samples on Symfony 8.2.
+
+## Prerequisites
+
+- A policy in Permit with a resource `document` that has the actions `create` and `read`, and a role that allows them
+- A user in Permit whose key is the email address of a user of your application. See [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+- A running policy decision point (PDP). See [Run the PDP](/overview/run-pdp).
+- Your [environment API key](/overview/get-api-key)
+- The SDK in your application:
+
+```bash
+composer require permitio/permit-php
+```
+
+## How to turn a check into a response \{#responses}
+
+A permission check has three results, and only the first one gives access:
+
+| Result of `$permit->check()` | Meaning | Response of the samples |
+|---|---|---|
+| `true` | The PDP allows the action. | The controller runs. |
+| `false` | The PDP denies the action. | HTTP 403. |
+| A `PermitException` | There is no decision, for example because the PDP can't be reached. | HTTP 403, and an entry in the log. |
+
+The samples keep this rule in one class, so that no controller has to repeat the `try` block. If your callers must be able to tell an outage from a denial, answer with HTTP 503 instead of 403 when there is no decision: see [Laravel](#laravel-503) and [Symfony](#symfony-503).
+
+:::warning Confirm the email before you use it as the user key
+The samples send the email of the signed-in user as the user key. If your application doesn't confirm an email, a visitor can sign up with the email of somebody who has access in Permit, and gets that access. An ID that never changes, such as the ID in your database, is a safer user key.
+:::
+
+An `\InvalidArgumentException`, such as for a blank user key, isn't a `PermitException`. It shows a mistake in the code, so the samples don't catch it. The framework answers with HTTP 500, and the controller doesn't run.
+
+## Laravel \{#laravel}
+
+### 1. Register the client \{#laravel-client}
+
+Add the settings to `.env`:
+
+```bash title=".env"
+PERMIT_API_KEY=<YOUR_API_KEY>
+PERMIT_PDP_URL=http://localhost:7766
+```
+
+Add this entry to the array in `config/services.php`:
+
+```php title="config/services.php"
+'permit' => [
+    'key' => env('PERMIT_API_KEY'),
+    'pdp_url' => env('PERMIT_PDP_URL', 'http://localhost:7766'),
+],
+```
+
+Register one client for the application:
+
+```php title="app/Providers/AppServiceProvider.php"
+<?php
+
+namespace App\Providers;
+
+use Illuminate\Support\ServiceProvider;
+use Permit\Permit;
+
+class AppServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->app->singleton(Permit::class, fn () => new Permit(
+            config('services.permit.key'),
+            config('services.permit.pdp_url'),
+        ));
+    }
+}
+```
+
+Laravel passes the client to every class that names `Permit\Permit` as the type of a constructor argument. Read the settings with `config()` and not with `env()` outside the `config` folder: after `php artisan config:cache`, Laravel doesn't load the `.env` file, and `env()` doesn't return its values.
+
+### 2. Put the check in a service \{#laravel-service}
+
+This class turns a missing decision into a denial, and reports the exception to the log of Laravel:
+
+```php title="app/Services/Permissions.php"
+<?php
+
+namespace App\Services;
+
+use Permit\CheckResource;
+use Permit\Exception\PermitException;
+use Permit\Permit;
+
+final readonly class Permissions
+{
+    public function __construct(private Permit $permit) {}
+
+    public function check(string $user, string $action, CheckResource|string $resource): bool
+    {
+        try {
+            return $this->permit->check($user, $action, $resource);
+        } catch (PermitException $exception) {
+            report($exception);
+
+            return false;
+        }
+    }
+}
+```
+
+### 3. Check in a middleware \{#laravel-middleware}
+
+The middleware gets the action and the resource from the route:
+
+```php title="app/Http/Middleware/CheckPermissionMiddleware.php"
+<?php
+
+namespace App\Http\Middleware;
+
+use App\Services\Permissions;
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+final readonly class CheckPermissionMiddleware
+{
+    public function __construct(private Permissions $permissions) {}
+
+    public function handle(Request $request, Closure $next, string $action, string $resource): Response
+    {
+        $user = $request->user() ?? abort(401);
+        abort_unless($this->permissions->check($user->email, $action, $resource), 403);
+
+        return $next($request);
+    }
+}
+```
+
+Give the middleware the alias `permissions` in `bootstrap/app.php`:
+
+```php title="bootstrap/app.php"
+->withMiddleware(function (Middleware $middleware): void {
+    $middleware->alias([
+        'permissions' => \App\Http\Middleware\CheckPermissionMiddleware::class,
+    ]);
+})
+```
+
+Name the action and the resource in the route. Put `auth` first, so that a visitor who isn't signed in gets the sign-in page and not a check:
+
+```php title="routes/web.php"
+use App\Http\Controllers\DocumentController;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware(['auth', 'permissions:create,document'])
+    ->post('/documents', [DocumentController::class, 'store']);
+
+Route::middleware('auth')->group(function (): void {
+    Route::get('/documents', [DocumentController::class, 'index']);
+    Route::get('/documents/{document}', [DocumentController::class, 'show']);
+});
+```
+
+`store` is the method of your controller that creates the document. It runs only when the check allows the user.
+
+:::warning
+A route without the middleware has no permission check. Laravel doesn't tell you that a route has none. `php artisan route:list -v` shows the middleware of each route.
+:::
+
+### 4. Check one object in a policy \{#laravel-policy}
+
+A middleware on the route knows the type of the resource. A check on one document also needs its key and its tenant. Put it in a [Laravel policy](https://laravel.com/docs/authorization#creating-policies), which can take the document from the database:
+
+```php title="app/Policies/DocumentPolicy.php"
+<?php
+
+namespace App\Policies;
+
+use App\Models\Document;
+use App\Models\User;
+use App\Services\Permissions;
+use Permit\CheckResource;
+
+final readonly class DocumentPolicy
+{
+    public function __construct(private Permissions $permissions) {}
+
+    public function view(User $user, Document $document): bool
+    {
+        $resource = new CheckResource('document', $document->key, tenant: $document->tenant);
+
+        return $this->permissions->check($user->email, 'read', $resource);
+    }
+}
+```
+
+`$document->tenant` is a column of your table that holds the key of the tenant in Permit. Laravel finds `DocumentPolicy` by the name of the model. The controller asks the policy with `Gate::authorize()`:
+
+```php title="app/Http/Controllers/DocumentController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Document;
+use Illuminate\Http\{JsonResponse, Request};
+use Illuminate\Support\Facades\Gate;
+use Permit\{CheckResource, Permit};
+
+final class DocumentController extends Controller
+{
+    public function show(Document $document): JsonResponse
+    {
+        Gate::authorize('view', $document);
+
+        return response()->json($document);
+    }
+}
+```
+
+This method of the same controller returns the documents that the user can read. It uses the other imports of the class:
+
+```php title="app/Http/Controllers/DocumentController.php"
+public function index(Request $request, Permit $permit): JsonResponse
+{
+    $resourceOf = fn (Document $d) => new CheckResource('document', $d->key, tenant: $d->tenant);
+    $documents = Document::query()->limit(100)->get()->all();
+
+    return response()->json(
+        $permit->filterObjects($request->user()->email, 'read', $documents, $resourceOf),
+    );
+}
+```
+
+`Gate::authorize()` answers with HTTP 403 when the policy returns `false`. The Blade directive `@can('view', $document)` asks the same policy.
+
+- **A list.** `filterObjects()` asks about all the documents with one request. A loop with `@can` or `Gate::allows()` sends one request for each document.
+- **No decision for a list.** `filterObjects()` throws a `PermitException`, and this controller doesn't catch it, so Laravel answers with HTTP 500 and returns no document.
+
+### Answer with 503 when there is no decision \{#laravel-503}
+
+Register an answer for `PermitException` in `bootstrap/app.php`. It applies to each `PermitException` that your code doesn't catch, such as the one of `filterObjects()`:
+
+```php title="bootstrap/app.php"
+->withExceptions(function (Exceptions $exceptions): void {
+    $exceptions->render(fn (\Permit\Exception\PermitException $exception) => response(
+        'The permission service is not available. Try again later.',
+        503,
+    ));
+})
+```
+
+To get 503 from the middleware and the policy too, remove the `try` block from `Permissions::check()`. Laravel still writes the exception to its log. Don't send the message of the exception to the visitor, because it can hold the address of your PDP.
+
+### Sync users in a queued job \{#laravel-queue}
+
+A client can't be serialized, so a job can't hold one. Take the client as an argument of `handle()`:
+
+```php title="app/Jobs/SyncUserToPermit.php"
+<?php
+
+namespace App\Jobs;
+
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Permit\Model\UserCreate;
+use Permit\Permit;
+
+final class SyncUserToPermit implements ShouldQueue
+{
+    use Queueable;
+
+    public int $tries = 5;
+    public int $backoff = 30;
+
+    public function __construct(private readonly string $email, private readonly string $name) {}
+
+    public function handle(Permit $permit): void
+    {
+        $user = new UserCreate($this->email, email: $this->email, firstName: $this->name);
+        $permit->users()->sync($user);
+    }
+}
+```
+
+Start the job after your application saves a user:
+
+```php
+SyncUserToPermit::dispatch($user->email, $user->name);
+```
+
+`sync()` creates or updates the user, so a job that runs twice has the same result. When Permit can't be reached, `sync()` throws, and Laravel runs the job again after 30 seconds. To give the user a role in the same job, add [`$permit->users()->assignRole()`](/sdk/php/user/assign-role).
+
+### Laravel Octane \{#laravel-octane}
+
+Octane keeps the application in memory, but forgets the objects that a request made. To keep the client and its open connections, add it to the list `warm` in `config/octane.php`:
+
+```php title="config/octane.php"
+'warm' => [
+    ...Octane::defaultServicesToWarm(),
+    \Permit\Permit::class,
+],
+```
+
+The client holds no data of a request, so requests can share it.
+
+## Symfony \{#symfony}
+
+### 1. Register the client \{#symfony-client}
+
+Set both variables, for example in `.env.local`, which Git ignores in a new Symfony project:
+
+```bash title=".env.local"
+PERMIT_API_KEY=<YOUR_API_KEY>
+PERMIT_PDP_URL=http://localhost:7766
+```
+
+Add the service to `config/services.yaml`:
+
+```yaml title="config/services.yaml"
+services:
+    Permit\Permit:
+        arguments:
+            $apiKey: '%env(PERMIT_API_KEY)%'
+            $pdpUrl: '%env(PERMIT_PDP_URL)%'
+```
+
+Symfony passes the client to every service that names `Permit\Permit` as the type of a constructor argument. When one of the variables doesn't exist, Symfony throws an `EnvNotFoundException` as soon as something uses the client.
+
+### 2. Put the check in a service \{#symfony-service}
+
+This class turns a missing decision into a denial, and writes the exception to the log:
+
+```php title="src/Service/Permissions.php"
+<?php
+
+namespace App\Service;
+
+use Permit\{CheckResource, Permit};
+use Permit\Exception\PermitException;
+use Psr\Log\LoggerInterface;
+
+final readonly class Permissions
+{
+    public function __construct(private Permit $permit, private LoggerInterface $logger) {}
+
+    public function check(string $user, string $action, CheckResource|string $resource): bool
+    {
+        try {
+            return $this->permit->check($user, $action, $resource);
+        } catch (PermitException $exception) {
+            $this->logger->error('Permit gave no decision.', ['exception' => $exception]);
+
+            return false;
+        }
+    }
+}
+```
+
+`LoggerInterface` needs a logger such as `symfony/monolog-bundle`.
+
+### 3. Check in a voter \{#symfony-voter}
+
+A [voter](https://symfony.com/doc/current/security/voters.html) answers the permission questions of Symfony, from the access rules, a controller, or a template. This voter answers attributes of the form `<resource>:<action>`, such as `document:read`:
+
+```php title="src/Security/PermitVoter.php"
+<?php
+
+namespace App\Security;
+
+use App\Service\Permissions;
+use Permit\CheckResource;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\Security\Core\Authentication\Token\TokenInterface;
+use Symfony\Component\Security\Core\Authorization\Voter\{Vote, Voter};
+
+final class PermitVoter extends Voter
+{
+    public function __construct(private readonly Permissions $permissions) {}
+
+    protected function supports(string $attribute, mixed $subject): bool
+    {
+        return substr_count($attribute, ':') === 1;
+    }
+}
+```
+
+Add the method that asks the PDP to the same class:
+
+```php title="src/Security/PermitVoter.php"
+protected function voteOnAttribute(
+    string $attribute,
+    mixed $subject,
+    TokenInterface $token,
+    ?Vote $vote = null,
+): bool {
+    [$type, $action] = explode(':', $attribute);
+    $resource = match (true) {
+        $subject instanceof CheckResource => $subject,
+        $subject === null, $subject instanceof Request => $type,
+    };
+    $user = $token->getUser()?->getUserIdentifier();
+
+    return $user !== null && $this->permissions->check($user, $action, $resource);
+}
+```
+
+- **The subject.** Without a subject, the voter checks the type of the resource. The access rules of Symfony pass the web request as the subject, which means the same. For one object, pass a `CheckResource`. Any other subject, such as an entity, ends in an `\UnhandledMatchError` and HTTP 500, so a check that was meant for one object never turns into a check of the type.
+- **The user.** `getUserIdentifier()` returns the identifier of your user class, such as the email. It must be the key of the user in Permit. A visitor who isn't signed in has no user, and gets no access.
+
+Symfony registers the voter without more configuration.
+
+### 4. Check before the controller \{#symfony-access-control}
+
+The access rules in `config/packages/security.yaml` run before the controller. They take the attributes of the voter in `roles`:
+
+```yaml title="config/packages/security.yaml"
+security:
+    access_control:
+        - { path: ^/documents, methods: [POST], roles: 'document:create' }
+        - { path: ^/documents, roles: IS_AUTHENTICATED_FULLY }
+```
+
+Symfony uses only the first rule that matches the request. In a controller, the attribute `#[IsGranted('document:create')]` checks one method. For one document, pass a `CheckResource` with its key and tenant to `denyAccessUnlessGranted()`:
+
+```php title="src/Controller/DocumentController.php"
+<?php
+
+namespace App\Controller;
+
+use Permit\CheckResource;
+use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\Routing\Attribute\Route;
+
+final class DocumentController extends AbstractController
+{
+    private const array TENANTS = ['report-7' => 'acme-corp', 'report-8' => 'globex'];
+
+    #[Route('/documents/{key}', methods: ['GET'])]
+    public function show(string $key): JsonResponse
+    {
+        $tenant = self::TENANTS[$key] ?? throw $this->createNotFoundException();
+        $document = new CheckResource('document', $key, tenant: $tenant);
+        $this->denyAccessUnlessGranted('document:read', $document);
+
+        return $this->json(['key' => $key]);
+    }
+}
+```
+
+`TENANTS` stands for your database. Always take the tenant from the stored document, and not from the request or from the signed-in user. The PDP doesn't compare the tenant of a check with the stored object, so a check with another tenant can allow a document that the user must not see.
+
+| Request | Response |
+|---|---|
+| The PDP allows the action. | The controller runs. |
+| The PDP denies the action, or gives no decision. | HTTP 403. |
+| The visitor isn't signed in. | The entry point of your firewall, such as the sign-in page, or HTTP 401. |
+
+In a Twig template, `is_granted('document:create')` asks the same voter. Each call sends one request to the PDP. For a list, call [`$permit->filterObjects()`](/sdk/php/permission-checks#filter-objects) in the controller.
+
+### Answer with 503 when there is no decision \{#symfony-503}
+
+Map `PermitException` to a status in `config/packages/framework.yaml`. It applies to each `PermitException` that your code doesn't catch, such as the one of `filterObjects()`:
+
+```yaml title="config/packages/framework.yaml"
+framework:
+    exceptions:
+        Permit\Exception\PermitException:
+            status_code: 503
+            log_level: error
+```
+
+To get 503 from the voter too, remove the `try` block from `Permissions::check()`.
+
+### Sync users with Messenger \{#symfony-messenger}
+
+Put the data of the user into the message, and let Symfony pass the client to the handler:
+
+```php title="src/Message/SyncUser.php"
+<?php
+
+namespace App\Message;
+
+final readonly class SyncUser
+{
+    public function __construct(public string $email, public string $name) {}
+}
+```
+
+```php title="src/MessageHandler/SyncUserHandler.php"
+<?php
+
+namespace App\MessageHandler;
+
+use App\Message\SyncUser;
+use Permit\Model\UserCreate;
+use Permit\Permit;
+use Symfony\Component\Messenger\Attribute\AsMessageHandler;
+
+#[AsMessageHandler]
+final readonly class SyncUserHandler
+{
+    public function __construct(private Permit $permit) {}
+
+    public function __invoke(SyncUser $message): void
+    {
+        $this->permit->users()->sync(new UserCreate(
+            $message->email,
+            email: $message->email,
+            firstName: $message->name,
+        ));
+    }
+}
+```
+
+Send the message with `$bus->dispatch(new SyncUser($user->getEmail(), $user->getName()))`, where `$bus` is a `MessageBusInterface`. Without a transport for the message in `config/packages/messenger.yaml`, Symfony runs the handler at once, in the web request.
+
+## How long the client lives \{#processes}
+
+The client keeps its connections open for the next call, so a process that keeps the client saves the time of a new connection:
+
+| Your application runs in | The client lives for |
+|---|---|
+| PHP-FPM, or a PHP module of a web server | One web request. The first call of each web request opens a connection. |
+| Laravel Octane | One web request, or as long as the worker with the list [`warm`](#laravel-octane). |
+| FrankenPHP in worker mode, or RoadRunner | As long as the worker, if the framework keeps its services. |
+| `php artisan queue:work` or `bin/console messenger:consume` | As long as the worker. |
+| A command | One run of the command. |
+
+### Settings for PHP-FPM \{#php-fpm}
+
+- **Run the PDP close to the application**, for example as a sidecar on the same machine, because each web request opens a connection.
+- **Set a short timeout for checks.** A check that waits holds a PHP-FPM worker, and the pool has a limited number of them. By default, a check waits up to 30 seconds for a PDP that accepts the connection and doesn't answer. Pass `options: new ClientOptions(pdpTimeout: 2.0)` to `new Permit()`. See [Timeouts](/sdk/php/configuration#timeouts).
+- **Set the scope when web requests call the Permit API.** Otherwise the client asks the Permit API for the project and environment of the API key in each web request. Pass `scope: new Scope('<PROJECT_KEY>', '<ENVIRONMENT_KEY>')` in the `ClientOptions`.
+- **Pass the variables to the pool.** By default, PHP-FPM hides the environment variables of its container from your code. If the client reads them itself, name them in the settings of the pool, such as `env[PERMIT_PDP_URL] = $PERMIT_PDP_URL`.
+
+### Workers and child processes \{#workers}
+
+- **A restarted PDP.** The client replaces a connection that the server closed, so a worker needs no restart after a restart of the PDP.
+- **A new API key.** A client keeps the API key that it was created with. Restart the workers after you [rotate the key](/sdk/php/environment-administration#rotate-an-api-key).
+- **`pcntl_fork()`.** Create the client in each process, after the fork. When a child process ends, PHP ends the `https` connections that its parent had open.
+- **`$permit->close()`.** Don't close a client that the framework shares. Every later call on it throws a `\LogicException`.
+
+## Test the application \{#test}
+
+The samples ask Permit in one class, `Permissions`. To run your tests without a PDP, set the PDP URL to a small local server, or put an interface in front of the class and give your tests another implementation. See [Test code that uses the PHP SDK](/sdk/php/testing).
+
+## Related pages
+
+- [Configure the PHP SDK](/sdk/php/configuration)
+- [Permission checks with the PHP SDK](/sdk/php/permission-checks)
+- [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries)
+- [Troubleshoot the PHP SDK](/sdk/php/troubleshooting)

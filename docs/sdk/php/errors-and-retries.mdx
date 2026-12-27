@@ -38,7 +38,24 @@ function mayRead(Permit $permit, string $user, CheckResource $document): bool
 }
 ```
 
-`$permit->bulkCheck()`, `$permit->filterObjects()`, and the other permission checks follow the same rule: a failed request throws, and never returns an empty result.
+A denied user gets `false`, and nothing goes to the log. When the PDP can't be reached, every user gets `false`, and the log has a line such as this one:
+
+```text
+Access denied, because the check failed: check: no reply from the PDP at http://localhost:7766 (Failed to connect to 127.0.0.1 port 7766 after 0 ms: Could not connect to server). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+`$permit->bulkCheck()`, `$permit->filterObjects()`, and the other permission checks follow the same rule: a failed request throws, and never returns an empty result. One check of a `bulkCheck()` without a decision makes the whole call throw.
+
+A check throws in these cases:
+
+| Failure | Exception |
+|---|---|
+| The PDP can't be reached, or the connection is lost. | `ConnectionException` |
+| The PDP doesn't answer in time. | `TimeoutException` |
+| The PDP doesn't accept the API key. | `UnauthorizedException` or `ForbiddenException` |
+| The PDP has an error, or a container hasn't loaded its policy yet. | `ServerException` |
+| The PDP answers, and the reply has no `true` or `false` in the field `allow`. | `UnexpectedResponseException` |
+| An argument can't be right, such as a blank user key. | `\InvalidArgumentException`, which isn't a `PermitException` |
 
 ## Exceptions \{#exceptions}
 
@@ -58,6 +75,26 @@ The exceptions of the SDK are in the namespace `Permit\Exception` and extend `Pe
 | `ConnectionException` | No reply | The server can't be reached, the connection was lost, or your code closed the client during the call, for example in a signal handler. The server may still have carried out the request. |
 | `TimeoutException` | No reply in time | The call took longer than its timeout. It extends `ConnectionException`. |
 | `UnexpectedResponseException` | 200 to 399 | The SDK can't use the reply, for example because it holds no decision or is a redirect. |
+
+Catch the specific exceptions first, and `PermitException` last. A `catch (ConnectionException $e)` also gets a `TimeoutException`, and a `catch (ApiException $e)` gets every exception with an error status.
+
+### Properties of the exceptions \{#properties}
+
+| Exception | Property | Content |
+|---|---|---|
+| Every `PermitException` | `$operation` | The name of the operation, such as `check` or `get_user` |
+| `ApiException` | `$status` | The HTTP status, such as `404` |
+| | `$errorCode` | The error code of the Permit API, such as `NOT_FOUND`, or null. The enum `Permit\Model\ApiErrorCode` lists the codes. |
+| | `$detail` | What the server says about the error, or null |
+| | `$requestId` | The ID of the request, or null |
+| | `$additionalInfo` | An array with other data that the API adds to some errors, or null |
+| `ValidationException` | `$errors` | A list of `FieldError` with `$location`, `$message`, and `$type` |
+| `RateLimitedException` | `$retryAfter` | The seconds to wait, or null |
+| `UnexpectedResponseException` | `$status`, `$requestId` | The HTTP status, and the ID of the request or null |
+
+`getMessage()` holds the operation, the status, the error code, the detail, the request ID, and for some failures what to check. No message has an API key, a header, or a whole reply.
+
+### Mistakes in a call \{#mistakes}
 
 A mistake in the call itself throws a class of PHP: a `\TypeError`, a `\LogicException` for a call on a closed client, or an `\InvalidArgumentException`, such as for a blank filter or a blank key in a check. These don't extend `PermitException`, so a `catch (PermitException $e)` doesn't handle them. A create, such as `$permit->users()->create()`, doesn't refuse a blank key of the new object. Check the values that come from a request, such as a key, before you use them.
 
@@ -91,6 +128,32 @@ function findUser(Permit $permit, string $key): ?UserRead
 }
 ```
 
+### Create an object that can exist already \{#conflict}
+
+A `ConflictException` means that the object exists, or that the request conflicts with another object. For a user, `$permit->users()->sync()` creates or updates, and needs no `catch`. For another object, update it when the create finds it:
+
+```php
+use Permit\Exception\ConflictException;
+use Permit\Model\TenantCreate;
+use Permit\Model\TenantUpdate;
+
+try {
+    $tenant = $permit->tenants()->create(new TenantCreate('acme-corp', 'Acme Corporation'));
+} catch (ConflictException $e) {
+    echo $e->errorCode, "\n";
+    $tenant = $permit->tenants()->update('acme-corp', new TenantUpdate(name: 'Acme Corporation'));
+}
+
+echo $tenant->name, "\n";
+```
+
+```text
+DUPLICATE_ENTITY
+Acme Corporation
+```
+
+### Read the fields that aren't valid \{#validation}
+
 A `ValidationException` names each field that the API didn't accept:
 
 ```php
@@ -106,6 +169,41 @@ try {
 }
 ```
 
+```text
+body.email: value is not a valid email address: An email address must have an @-sign.
+```
+
+The location starts with the part of the request, such as `body`, followed by the name of the field in the Permit API. For an entry of a list, it has the number of the entry, counted from 0.
+
+### Know whether a write happened \{#unclear-writes}
+
+After a `ConnectionException` or a `ServerException`, Permit may have carried out the write, because the reply can get lost after the change. Read the object to find out:
+
+```php
+use Permit\Exception\ConnectionException;
+use Permit\Exception\NotFoundException;
+use Permit\Exception\ServerException;
+use Permit\Model\RoleCreate;
+
+try {
+    $role = $permit->roles()->create(new RoleCreate('auditor', 'Auditor'));
+} catch (ConnectionException | ServerException) {
+    try {
+        $role = $permit->roles()->get('auditor');
+    } catch (NotFoundException) {
+        $role = $permit->roles()->create(new RoleCreate('auditor', 'Auditor'));
+    }
+}
+
+echo $role->key, "\n";
+```
+
+```text
+auditor
+```
+
+The client does this for you where a second request is safe. See [Retries](#retries).
+
 ## Retries \{#retries}
 
 The client sends a failed request again, up to 3 times by default. What the client retries depends on whether a second request is safe:
@@ -119,7 +217,16 @@ The client sends a failed request again, up to 3 times by default. What the clie
 
 After a server error or a lost connection, the client doesn't send any other create, or an update, again, because the server may have carried it out. Read the object to find out.
 
-With a `Retry-After` header in the reply, the client waits as long as the header says. If the header asks for more than a minute, the client doesn't retry. Without the header, the client waits a random time, up to 0.2 seconds before the first retry. The limit doubles with each retry, up to 5 seconds.
+With a `Retry-After` header in the reply, the client waits as long as the header says. If the header asks for more than a minute, the client doesn't retry. Without the header, the client waits a random time below a limit that doubles with each retry:
+
+| Before | Longest wait by default |
+|---|---|
+| The first retry | 0.2 seconds |
+| The second retry | 0.4 seconds |
+| The third retry | 0.8 seconds |
+| Any later retry, if you allow more than three | Twice the limit before, up to 5 seconds |
+
+When no PDP listens at the PDP URL, each request fails at once, and a check throws after at most 1.4 seconds of waits by default. When the PDP accepts the connection and doesn't answer, a check takes as long as its timeout.
 
 The waits count toward the [timeout](/sdk/php/configuration#timeouts) of the call. If the next wait doesn't fit into the time that is left, the call throws the exception of the last attempt. A call that ran out of time isn't sent again.
 
@@ -137,6 +244,32 @@ $permit = new Permit(options: new ClientOptions(
 ));
 ```
 
+- **In a web request,** use few retries and a short [timeout](/sdk/php/configuration#timeouts), because the visitor waits.
+- **In a queue or a scheduled job,** more retries help over a longer outage. Give the calls a longer timeout too, because the waits count toward it.
+- **In tests,** use `RetryPolicy::none()`, so that a test for an outage ends at once. See [Test code that uses the PHP SDK](/sdk/php/testing).
+
+To see each attempt, give the client a function for its log. See [Logging](/sdk/php/configuration#logging).
+
+### Wait after too many requests \{#rate-limit}
+
+After the retries, status 429 throws a `RateLimitedException`. A job can wait as long as Permit asks, and then go on:
+
+```php
+use Permit\Exception\RateLimitedException;
+use Permit\Model\UserCreate;
+
+foreach (['emma@permit.io', 'noah@permit.io'] as $email) {
+    try {
+        $permit->users()->sync(new UserCreate($email, email: $email));
+    } catch (RateLimitedException $e) {
+        sleep((int) ceil($e->retryAfter ?? 60.0));
+        $permit->users()->sync(new UserCreate($email, email: $email));
+    }
+}
+```
+
+For many objects, a [bulk call](/sdk/php/bulk-operations) sends one request in place of hundreds. For the limits, see [Rate limiting](/api/api-with-cli#rate-limiting).
+
 ## Delete an object that doesn't exist \{#delete-missing}
 
 A method that deletes an object by its key, such as `$permit->users()->delete()`, throws a `NotFoundException` when the object doesn't exist. If the first request gets a server error or no reply, and the retry finds no object, the delete succeeds, because the first request can have deleted it. The client can't tell this from a wrong key.
@@ -147,5 +280,6 @@ A method that deletes an object by its key, such as `$permit->users()->delete()`
 
 - [Configure the PHP SDK](/sdk/php/configuration): timeouts, proxies, certificates, and logging.
 - [Permission checks with the PHP SDK](/sdk/php/permission-checks).
+- [Troubleshoot the PHP SDK](/sdk/php/troubleshooting): messages, their causes, and what to do.
 - [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
 - [PHP SDK API reference](https://permitio.github.io/permit-php/): the exceptions of each method.
