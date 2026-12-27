@@ -1,0 +1,580 @@
+---
+sidebar_position: 12
+title: Administer an environment with the PHP SDK
+sidebar_label: Environment administration
+description: "Manage projects, environments, and API keys, copy an environment, read audit logs, refresh PDPs, and write condition sets with the PHP SDK."
+---
+
+Besides users and tenants, the PHP SDK manages the Permit.io account itself: projects, environments, API keys, audit logs, data refreshes of policy decision points (PDPs), and the policy of an environment. This reference is for PHP developers who automate the administration of Permit from scripts or CI/CD pipelines. It describes version 1 of the `permitio/permit-php` package.
+
+The examples assume an initialized `Permit` client in `$permit`, as set up in [Check permissions with the PHP SDK](/sdk/php/quickstart-php). No call on this page needs a PDP. The requests go to the Permit API.
+
+## API key levels \{#api-key-levels}
+
+Create the client with an API key of the level that the call needs:
+
+| Calls | API key |
+|---|---|
+| `$permit->projects()->list()`, `all()`, and `get()` | An organization API key reads all projects. A project or environment API key reads only its own project. |
+| `$permit->projects()->create()` | An organization API key. |
+| `$permit->projects()->update()` and `delete()` | An API key with write or admin access to the project. |
+| `$permit->environments()` | An organization API key works for every project, and a project API key for the environments of its project. An environment API key works only for its own environment, and can't create or copy one. `stats()` needs permission to change the environment. |
+| `$permit->apiKeys()->getEnvironmentKey()` | An API key with write or admin access to the environment. |
+| `$permit->apiKeys()->list()` and `all()` | An organization API key with admin access. |
+| `$permit->apiKeys()->get()`, `create()`, `delete()`, and `rotateSecret()` | An API key with admin access to the organization, project, or environment that the target key is for. |
+| `$permit->auditLogs()`, `$permit->pdps()`, `$permit->conditionSets()`, and the [other policy services](#other-policy-services) | An environment API key, or a project or organization API key with a [selected environment](#select-an-environment). |
+
+When the API key isn't allowed to do something, the call throws a `Permit\Exception\ForbiddenException`. Some reads limit the results instead. For example, `$permit->environments()->all('my-project')` leaves out the environments that the API key can't read, and is empty when the project doesn't exist. For what each level can do, see [API key levels](/manage-your-account/workspace-settings#organization-vs-project-vs-environment-keys).
+
+## Select an environment for a project or organization API key \{#select-an-environment}
+
+A client with an environment API key acts on the environment of the key. With a project or organization API key, name the environment with `$permit->withScope($project, $environment)`. This program lists the roles of two environments with one project API key:
+
+```php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
+
+use Permit\Permit;
+
+// PERMIT_API_KEY holds a project API key.
+$permit = new Permit();
+
+foreach (['staging', 'production'] as $environment) {
+    $scoped = $permit->withScope('my-project', $environment);
+    foreach ($scoped->roles()->all() as $role) {
+        echo "{$environment}: {$role->key}\n";
+    }
+}
+```
+
+Replace `my-project` with the key or ID of your project. The program prints one line for each role:
+
+```text
+staging: admin
+staging: editor
+staging: viewer
+production: admin
+production: editor
+production: viewer
+```
+
+`withScope()` returns another client on the same connections, and leaves the first client as it is. It sends no request, so a wrong key shows up in the next call. To set the scope once for a whole application, pass a `Permit\Scope` in the [client options](/sdk/php/configuration#scope).
+
+- **Permission checks ignore the scope.** A PDP decides with the data of the environment of its own API key.
+- **Some services ignore the scope.** The methods of `$permit->projects()`, `$permit->environments()`, `$permit->apiKeys()`, and `$permit->policyGuards()` take every identifier as an argument.
+- **Without a scope, the client looks up the API key.** The first call that needs the environment asks the Permit API for the scope of the key, and the client keeps the answer. `$permit->getScope()` returns it.
+
+When neither the scope nor the API key names an environment, the call throws an `\InvalidArgumentException` before it sends the request:
+
+```php
+try {
+    $permit->roles()->list();
+} catch (\InvalidArgumentException $e) {
+    echo $e->getMessage(), "\n";
+}
+```
+
+```text
+list_roles needs the environment, and neither the API key nor the scope of this client has one. Use withScope to choose it.
+```
+
+## Projects \{#projects}
+
+`$permit->projects()` creates, reads, updates, and deletes the projects of your Permit workspace. This code creates a project with one environment:
+
+```php
+use Permit\Exception\ConflictException;
+use Permit\Model\EnvironmentCreate;
+use Permit\Model\ProjectCreate;
+
+try {
+    $project = $permit->projects()->create(new ProjectCreate(
+        'billing',
+        'Billing',
+        initialEnvironments: [new EnvironmentCreate('dev', 'Development')],
+    ));
+    echo "Created the project {$project->key}\n";
+} catch (ConflictException) {
+    echo "The workspace has a project billing already\n";
+}
+```
+
+```text
+Created the project billing
+```
+
+| Method | Returns | What it does |
+|---|---|---|
+| `list(int $page = 1, ?int $perPage = null)` | `Page<ProjectRead>` | Reads one page. |
+| `all(int $page = 1, ?int $perPage = null)` | `Paged<ProjectRead>` | Reads all pages in a loop. |
+| `get(string $project)` | `ProjectRead` | Reads one project by key or ID. |
+| `create(ProjectCreate $project)` | `ProjectRead` | Creates a project. Without `initialEnvironments`, Permit creates the environments `dev` and `production`. An empty list creates none. |
+| `update(string $project, ProjectUpdate $changes)` | `ProjectRead` | Changes the fields that `$changes` sets, such as `new ProjectUpdate(name: 'Billing and invoices')`. |
+| `delete(string $project)` | `void` | Deletes the project, its environments, and all their data. |
+
+:::danger
+`$permit->projects()->delete()` deletes a project with all its environments and their data. `$permit->environments()->delete()` deletes one environment with all its data. The PHP SDK has no method that restores them.
+:::
+
+## Environments \{#environments}
+
+Each method of `$permit->environments()` takes the key or ID of the project first. This code creates an environment, and then prints every environment of the project:
+
+```php
+use Permit\Model\EnvironmentCreate;
+
+$created = $permit->environments()->create(
+    'my-project',
+    new EnvironmentCreate('qa', 'QA', description: 'Manual tests'),
+);
+echo "Created {$created->key}\n";
+
+foreach ($permit->environments()->all('my-project') as $environment) {
+    echo "{$environment->key} - {$environment->name}\n";
+}
+```
+
+```text
+Created qa
+staging - Staging
+production - Production
+qa - QA
+```
+
+| Method | Returns | What it does |
+|---|---|---|
+| `list(string $project, int $page = 1, ?int $perPage = null)` | `Page<EnvironmentRead>` | Reads one page. |
+| `all(string $project, int $page = 1, ?int $perPage = null)` | `Paged<EnvironmentRead>` | Reads all pages in a loop. |
+| `get(string $project, string $environment)` | `EnvironmentRead` | Reads one environment by key or ID. |
+| `create(string $project, EnvironmentCreate $environment)` | `EnvironmentRead` | Creates an environment. A key that the project has already throws a `ConflictException`. |
+| `update(string $project, string $environment, EnvironmentUpdate $changes)` | `EnvironmentRead` | Changes the fields that `$changes` sets. |
+| `delete(string $project, string $environment)` | `void` | Deletes the environment with all its data. |
+| [`stats(string $project, string $environment)`](#environment-statistics) | `EnvironmentWithStatistics` | Reads the environment with the number of its objects. |
+| [`copy()`, `startCopy()`, and `getCopyResult()`](#copy-an-environment) | | Copy the policy of an environment. |
+
+`EnvironmentCreate` takes `string $key` and `string $name`, and the optional arguments `customBranchName`, `description`, `jwks`, and `settings`.
+
+### Read the statistics of an environment \{#environment-statistics}
+
+```php
+$environment = $permit->environments()->stats('my-project', 'production');
+
+echo "users: {$environment->stats->users}\n";
+echo "tenants: {$environment->stats->tenants}\n";
+echo "roles: {$environment->stats->roles}\n";
+echo "resources: {$environment->stats->resources}\n";
+echo "monthly active users: {$environment->stats->mau}\n";
+```
+
+```text
+users: 2
+tenants: 3
+roles: 3
+resources: 1
+monthly active users: 2
+```
+
+`$environment->pdpConfigs` lists the PDP configurations of the environment, without their API keys. To read the API key of the environment, use [`$permit->apiKeys()->getEnvironmentKey()`](#api-keys).
+
+### Copy an environment \{#copy-an-environment}
+
+A copy writes the policy of one environment into another environment of the same project: resources, roles, condition sets and their rules, relations, and role derivations. It doesn't copy users, tenants, resource instances, or role assignments.
+
+Three methods copy an environment:
+
+| Method | Returns | When it returns |
+|---|---|---|
+| `copy(string $project, string $environment, EnvironmentCopy $copy)` | `EnvironmentRead`, the target | After the copy. A copy can take longer than the [timeout](/sdk/php/configuration#timeouts) of the client. The call then throws a `TimeoutException`, and the copy can still end. |
+| `startCopy(string $project, string $environment, EnvironmentCopy $copy, ?float $wait = null)` | `TaskResultEnvironmentRead` | At once, or after up to `$wait` seconds. The copy runs in a background task. |
+| `getCopyResult(string $project, string $environment, string $taskId, ?float $wait = null)` | `TaskResultEnvironmentRead` | At once, or after up to `$wait` seconds. `$environment` is the source of the copy. |
+
+This code copies `staging` into a new environment, and waits for the end of the copy:
+
+```php
+use Permit\Model\EnvironmentCopy;
+use Permit\Model\EnvironmentCopyTarget;
+use Permit\Model\EnvironmentCreate;
+
+$copy = $permit->environments()->copy('my-project', 'staging', new EnvironmentCopy(
+    new EnvironmentCopyTarget(newEnvironment: new EnvironmentCreate('review-42', 'Review 42')),
+));
+echo "Created {$copy->key} from staging\n";
+```
+
+```text
+Created review-42 from staging
+```
+
+For a large environment, start a background task. This code merges `staging` into the existing environment `production`, leaves out the roles whose keys start with `test-`, and asks for the result until the task ends:
+
+```php
+use Permit\Model\{EnvironmentCopy, EnvironmentCopyConflictStrategy, EnvironmentCopyScope};
+use Permit\Model\{EnvironmentCopyScopeFilters, EnvironmentCopyTarget, TaskStatus};
+
+$copy = new EnvironmentCopy(
+    new EnvironmentCopyTarget(existing: 'production'),
+    conflictStrategy: EnvironmentCopyConflictStrategy::Overwrite,
+    scope: new EnvironmentCopyScope(roles: new EnvironmentCopyScopeFilters(exclude: ['test-*'])),
+);
+$task = $permit->environments()->startCopy('my-project', 'staging', $copy);
+$deadline = time() + 600;
+
+while ($task->status === TaskStatus::Processing->value) {
+    if (time() > $deadline) {
+        exit("The copy still runs as the task {$task->taskId}\n");
+    }
+    // Permit answers when the copy ends, or after 20 seconds.
+    $task = $permit->environments()->getCopyResult('my-project', 'staging', $task->taskId, wait: 20.0);
+}
+if ($task->status !== TaskStatus::Success->value) {
+    exit("The copy ended as {$task->status}: {$task->error?->message}\n");
+}
+echo "Merged staging into {$task->result?->key}\n";
+```
+
+```text
+Merged staging into production
+```
+
+A task that fails doesn't throw an exception, so check `$task->status`. The code prints this line when Permit finds a conflict:
+
+```text
+The copy ended as failure: The target environment already has the resource 'document'.
+```
+
+`Permit\Model\EnvironmentCopy` has these arguments:
+
+| Argument | Type | Default | Description |
+|---|---|---|---|
+| `targetEnvironment` | `EnvironmentCopyTarget` | Required | `newEnvironment:` creates an environment that must not exist, and `existing:` names one by key or ID. |
+| `conflictStrategy` | `EnvironmentCopyConflictStrategy` | `Fail` | What to do when an existing target has the same object. `Fail` changes nothing and reports the conflict. `Overwrite` writes the values of the source. |
+| `scope` | `EnvironmentCopyScope` | Everything | `include:` and `exclude:` lists for `resources`, `roles`, `userSets`, `resourceSets`, and `customPolicies`. `*` matches any text. An object that matches an `exclude` pattern isn't copied, also when it matches an `include` pattern. |
+| `deleteTargetOnlyConditionSets` | `bool` | `false` | `true` deletes the condition sets of the target that the source doesn't have, with their rules. |
+
+:::warning
+You can't undo a copy with `EnvironmentCopyConflictStrategy::Overwrite`. In the resources that it copies, Permit also deletes the attributes, actions, and relations that only the target has, with the permissions and rules on them. Users of the target can lose access. Copy the target into a new environment first if you need a way back.
+:::
+
+`$wait` is a number of seconds from 0 to 60, and the SDK adds it to the timeout of the call. The Permit API keeps a task for a limited time. After that, `getCopyResult()` throws a `NotFoundException`. For the copy rules, see [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments).
+
+## API keys \{#api-keys}
+
+`$permit->apiKeys()` reads, creates, rotates, and deletes the API keys of your Permit workspace. This code reads the API key of an environment, and creates a client for the environment:
+
+```php
+use Permit\Permit;
+
+$key = $permit->apiKeys()->getEnvironmentKey('my-project', 'production');
+$secret = $key->secret ?? throw new \RuntimeException('The reply has no secret.');
+echo "The secret prints as {$secret}\n";
+
+$production = new Permit($secret->reveal());
+echo 'Users in production: ', count($production->users()->list()), "\n";
+```
+
+```text
+The secret prints as [REDACTED]
+Users in production: 2
+```
+
+`$key->secret` is a `Permit\Secret`. It prints `[REDACTED]`, also in `var_dump()`, so that it doesn't end up in a log. Call `reveal()` only where you need the text.
+
+| Method | Returns | What it does |
+|---|---|---|
+| `list(?ApiKeyFilter $filter = null, int $page = 1, ?int $perPage = null)` | `Page<ApiKeyRead>` | Reads one page of API keys. `$secret` is `null`. |
+| `all(?ApiKeyFilter $filter = null, int $page = 1, ?int $perPage = null)` | `Paged<ApiKeyRead>` | Reads all pages in a loop. `$secret` is `null`. |
+| `get(string $apiKeyId)` | `ApiKeyRead` | Reads one API key with its secret. |
+| `getEnvironmentKey(string $project, string $environment)` | `ApiKeyRead` | Reads the API key of an environment with its secret. A PDP of the environment uses this key. |
+| [`create(ApiKeyCreate $apiKey)`](#create-an-api-key) | `ApiKeyRead` | Creates an API key, and returns it with its secret. |
+| [`rotateSecret(string $apiKeyId)`](#rotate-an-api-key) | `ApiKeyRead` | Replaces the secret. |
+| `delete(string $apiKeyId)` | `void` | Deletes the API key. Every client and PDP that uses it loses access. Permit refuses to delete the key that `getEnvironmentKey()` returns. |
+
+`new ApiKeyFilter(objectType: ApiKeyObjectType::Env, projectId: '<PROJECT_ID>')` limits a list to the keys of one level and one project.
+
+### Create an API key \{#create-an-api-key}
+
+To create a read-only API key for an environment, use a client with admin access to that environment. `ApiKeyCreate` takes IDs and not keys, so this code reads the environment first:
+
+```php
+use Permit\Model\ApiKeyCreate;
+use Permit\Model\ApiKeyObjectType;
+use Permit\Model\MemberAccessLevel;
+
+$environment = $permit->environments()->get('my-project', 'production');
+
+$key = $permit->apiKeys()->create(new ApiKeyCreate(
+    $environment->organizationId,
+    accessLevel: MemberAccessLevel::Read,
+    environmentId: $environment->id,
+    name: 'Reporting job',
+    objectType: ApiKeyObjectType::Env,
+    projectId: $environment->projectId,
+));
+echo "Created the {$key->accessLevel} key {$key->name}\n";
+```
+
+```text
+Created the read key Reporting job
+```
+
+| Argument | Type | Default |
+|---|---|---|
+| `organizationId` | `string` | Required. |
+| `accessLevel` | `MemberAccessLevel` | `Admin`. Set it to `Read` or `Write` for a key with less access. |
+| `objectType` | `ApiKeyObjectType` | `Env`. The key is for one environment, and needs `projectId` and `environmentId`. The other values are `Project` and `Org`. |
+| `ownerType` | `ApiKeyOwnerType` | `Member`. |
+| `name` | `string` | No name. |
+
+### Rotate an API key \{#rotate-an-api-key}
+
+`$permit->apiKeys()->rotateSecret()` gives an API key a new secret, and revokes the old one.
+
+:::warning
+After a rotation, every application and PDP that uses the old secret fails to call Permit until you configure the new one. A `Permit` client keeps the secret that it was created with, so create a new client after you rotate its API key.
+:::
+
+```php
+use Permit\Exception\RateLimitedException;
+
+$key = $permit->apiKeys()->getEnvironmentKey('my-project', 'production');
+try {
+    $rotated = $permit->apiKeys()->rotateSecret($key->id);
+} catch (RateLimitedException) {
+    exit("The secret is not rotated. Try again later.\n");
+}
+$newSecret = $rotated->secret?->reveal();
+echo "Rotated the key {$rotated->name}\n";
+```
+
+```text
+Rotated the key Default PDP config
+```
+
+Store `$newSecret` in your secret manager before you update the applications that use the API key. The SDK sends a rotation once and never repeats it, whatever the retry policy of the client says. After a `ConnectionException` or a `ServerException`, the API key can have a new secret that you didn't receive. Read it with `$permit->apiKeys()->get($key->id)`. If the client uses the rotated key itself, read the new secret with another API key or in the Permit dashboard.
+
+## Audit logs \{#audit-logs}
+
+`$permit->auditLogs()` reads the decisions that PDPs sent to Permit. This code prints the denied permission checks of the tenant `acme-corp` in the last 24 hours, newest first:
+
+```php
+use Permit\Filter\AuditLogFilter;
+
+$denied = new AuditLogFilter(
+    decision: false,
+    tenant: 'acme-corp',
+    from: new \DateTimeImmutable('-1 day'),
+);
+
+foreach ($permit->auditLogs()->all($denied) as $log) {
+    echo "{$log->timestamp->format('H:i')} {$log->userKey} {$log->action} {$log->resourceType}\n";
+}
+```
+
+```text
+09:33 jane@permit.io write document
+09:31 jane@permit.io delete document
+```
+
+`Permit\Filter\AuditLogFilter` has these arguments. All are optional:
+
+| Argument | Type | Keeps the audit logs of |
+|---|---|---|
+| `users` | `list<string>` | These users, by key, email, or name. Permit searches for the text, so `ann@acme.com` also finds `joann@acme.com`. Compare `$log->userKey` when you need exactly one user. A text with fewer than 3 characters can find nothing. |
+| `decision` | `bool` | Allowed (`true`) or denied (`false`) checks. |
+| `resources` | `list<string>` | These resource types, such as `document`. There is no filter for one resource instance. |
+| `tenant` | `string` | This tenant, by key. |
+| `action` | `string` | This action. Use it only for a key without capital letters and hyphens. For a key such as `createUser` or `read-all`, Permit can return an empty list. Leave the filter out, and compare `$log->action`. |
+| `from`, `to` | `\DateTimeInterface` | This time range. You can set one of them without the other. |
+| `queryType` | `AuditLogQueryType` | This kind of query. Without it, the list has permission checks only. `AuditLogQueryType::None` lists every kind. |
+| `pdpId` | `string` | The PDP configuration with this ID. |
+
+- **The first 10,000 audit logs.** The Permit API answers a page after them with status 400, and the loop throws an `ApiException`. To read more, set `from` and `to` to shorter time ranges.
+- **A delay.** An audit log appears some time after the PDP made the decision.
+- **One audit log.** `$permit->auditLogs()->get($log->id)` returns an `AuditLogDetailedRead` with the decision log of the policy engine in `$rawData`. For a short time after the list has an audit log, `get()` can throw a `NotFoundException`. Try again.
+
+:::note
+An audit log holds what your application sent to the PDP, such as user attributes. The text form of `AuditLogRead` leaves these values out. Don't print `$log->input` or `$log->context` to a log that others can read.
+:::
+
+For what the fields mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
+
+## Refresh the data of PDPs \{#refresh-pdps}
+
+`$permit->pdps()->refresh()` makes every PDP of the environment read its data again. Use it when data that your policy depends on changed outside Permit, such as in an [external data source](/how-to/manage-data/use-external-data-source). The API key needs write or admin access to the environment:
+
+```php
+use Permit\Exception\NotFoundException;
+use Permit\Model\PdpDataRefreshRequest;
+
+foreach ($permit->pdps()->all() as $pdp) {
+    echo "Found the PDP configuration {$pdp->name}\n";
+}
+
+try {
+    $refresh = $permit->pdps()->refresh(new PdpDataRefreshRequest('The billing data changed'));
+    echo 'Told ', count($refresh->pdpIds), " to refresh\n";
+} catch (NotFoundException) {
+    echo "The environment has no PDP configuration\n";
+}
+```
+
+```text
+Found the PDP configuration Default PDP config
+Told 1 to refresh
+```
+
+The call returns when Permit accepts the refresh, not when the PDPs have the data. A permission check right after the call can still use the old data. The reason appears in the logs of the PDPs, so don't write personal data into it.
+
+To refresh one PDP configuration, pass its ID: `$permit->pdps()->refreshPdp($pdp->id, new PdpDataRefreshRequest('…'))`. For a sharded PDP, `new PdpDataRefreshRequest('…', shardId: 2)` refreshes one shard. Only `refreshPdp()` accepts a shard ID.
+
+## Condition sets and their rules \{#condition-sets}
+
+Attribute-based access control (ABAC) policies grant permissions with condition sets: a user set matches users by attributes, and a resource set matches resources. A condition set rule grants a permission to a user set on a resource set.
+
+This code creates a user set for users in the finance department and a resource set for internal documents:
+
+```php
+use Permit\Model\ConditionSetCreate;
+use Permit\Model\ConditionSetType;
+
+$finance = ['user.department' => ['equals' => 'finance']];
+$permit->conditionSets()->create(new ConditionSetCreate(
+    'finance_team',
+    'Finance team',
+    conditions: ['allOf' => [['allOf' => [$finance]]]],
+    type: ConditionSetType::Userset,
+));
+
+$internal = ['resource.classification' => ['equals' => 'internal']];
+$permit->conditionSets()->create(new ConditionSetCreate(
+    'internal_documents',
+    'Internal documents',
+    conditions: ['allOf' => [['allOf' => [$internal]]]],
+    resourceId: 'document',
+    type: ConditionSetType::Resourceset,
+));
+echo "Created two condition sets\n";
+```
+
+```text
+Created two condition sets
+```
+
+The attribute `department` must exist on the user, and the attribute `classification` on the resource `document`. This code then lets the user set read the resource set:
+
+```php
+use Permit\Model\ConditionSetRuleCreate;
+
+$rules = $permit->conditionSetRules()->create(
+    new ConditionSetRuleCreate('finance_team', 'document:read', 'internal_documents'),
+);
+foreach ($rules as $rule) {
+    echo "{$rule->userSet} gets {$rule->permission} on {$rule->resourceSet}\n";
+}
+```
+
+```text
+finance_team gets document:read on internal_documents
+```
+
+To remove the permission, call `$permit->conditionSetRules()->delete()` with a `ConditionSetRuleRemove` that has the same three keys.
+
+- **A resource set needs a type and a resource.** Without `type`, a condition set is a user set. A user set with a `resourceId` throws an `\InvalidArgumentException`.
+- **A parent is an ID.** Pass the ID of the parent condition set in `parentId`, not its key.
+- **A condition set needs conditions.** Permit answers a set without them with status 400. An empty `allOf` or `anyOf` excludes nothing: a resource set with no other condition matches every resource of its type. Check a list that can be empty before you build conditions from it.
+- **Deleting a set takes access away.** `$permit->conditionSets()->delete()` also deletes the rules of the set, and every set below it.
+
+:::warning
+To take away the access of a user set, delete its rules. Don't empty its conditions: when Permit can't apply the conditions of a set, checks keep using the conditions from before the change, and users keep their access. After you create or update a set, read it again with `$permit->conditionSets()->get()`. When `$renderIssue` isn't `null`, it names the problem.
+:::
+
+For how ABAC policies work, see [Build an ABAC policy](/how-to/build-policies/abac/building-abac-policy).
+
+## URL mapping rules in a proxy config \{#proxy-configs}
+
+A proxy config maps URLs of your application to resources and actions. [`$permit->checkUrl()`](/sdk/php/container-pdp-queries#check-url) answers with these rules. A proxy config can also hold the credential that the Permit proxy sends to your service.
+
+This code maps two URLs. A rule with `MappingRuleUrlType::Regex` has a regular expression in Python syntax as its URL. The PDP passes its named groups, such as `(?P<id>…)`, to the check as resource attributes:
+
+```php
+use Permit\Model\{MappingRule, MappingRuleHttpMethod, MappingRuleUrlType, ProxyConfigCreate};
+use Permit\ProxyConfigSecret;
+
+$token = getenv('REPORTS_TOKEN') ?: throw new \RuntimeException('Set REPORTS_TOKEN.');
+$list = 'https://reports.example.com/documents';
+$one = '^https://reports\.example\.com/documents/(?P<id>[^/]+)$';
+
+$config = $permit->proxyConfigs()->create(new ProxyConfigCreate(
+    'reports',
+    'Reports',
+    mappingRules: [
+        new MappingRule(MappingRuleHttpMethod::Get, $list, 'document', action: 'list'),
+        new MappingRule(MappingRuleHttpMethod::Delete, $one, 'document', action: 'delete',
+            urlType: MappingRuleUrlType::Regex),
+    ],
+    secret: ProxyConfigSecret::bearer($token),
+));
+foreach ($config->mappingRules as $rule) {
+    echo "{$rule->httpMethod} {$rule->url} needs {$rule->resource}:{$rule->action}\n";
+}
+```
+
+```text
+get https://reports.example.com/documents needs document:list
+delete ^https://reports\.example\.com/documents/(?P<id>[^/]+)$ needs document:delete
+```
+
+| `MappingRule` argument | Type | Description |
+|---|---|---|
+| `httpMethod` | `MappingRuleHttpMethod` | Required. The HTTP method of the request. |
+| `url` | `string` | Required. The URL, with parts such as `{id}`, or a regular expression. |
+| `resource` | `string` | Required. The key of the resource. |
+| `action` | `string` | The key of the action. |
+| `headers` | `array<string, string>` | Headers that the request must have. |
+| `priority` | `int` | A rule with a higher priority comes first. |
+| `urlType` | `MappingRuleUrlType` | `Regex` for a regular expression. Leave it out for a plain URL. |
+
+`ProxyConfigSecret` also has `basic(string $user, string $password)` and `headers(array $headers)`. It doesn't print. `create()` also creates the resources, actions, and attributes that the rules name and the environment doesn't have. `update()` doesn't. In an update, a mapping rule replaces the rule with the same URL and HTTP method, and the other rules stay. `new MappingRuleUpdate(…, shouldDelete: true)` removes a rule.
+
+For how a PDP matches a URL, see [URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+
+## Other policy services \{#other-policy-services}
+
+Keep the roles, resources, and condition sets of an environment in PHP code, and apply them from a CI/CD pipeline. To write many roles in one call, use [`$permit->roles()->bulkReplace()`](/sdk/php/bulk-operations#bulk-roles). To write a resource with its actions, attributes, and roles, use [`$permit->resources()->replace()`](/sdk/php/resource/replace).
+
+| Service | Objects |
+|---|---|
+| [`$permit->roles()`](/sdk/php/role/create) | The tenant roles of the environment. |
+| [`$permit->resources()`](/sdk/php/resource/create) | The resources, with their actions, attributes, and roles. |
+| `$permit->resourceActions()` and `$permit->resourceActionGroups()` | The actions of a resource, and groups of them. |
+| `$permit->resourceAttributes()` and [`$permit->userAttributes()`](/sdk/php/user/user-attributes-and-invites) | The attributes that conditions use. |
+| `$permit->resourceRoles()` | The roles of a resource, and role derivations, which give users a role through a role on a related resource. |
+| `$permit->resourceRelations()` | The relations between resources. |
+
+For every method, see the [API reference of the PHP SDK](https://permitio.github.io/permit-php/).
+
+## Errors of administration calls \{#errors}
+
+Each exception is in the namespace `Permit\Exception`:
+
+| Exception | HTTP status | Cause |
+|---|---|---|
+| `ForbiddenException` | 403 | The level or the access of the API key is too low, or a [Policy Guard](/sdk/php/early-access#policy-guards) protects the object. |
+| `UnauthorizedException` | 401 | The Permit API doesn't accept the API key, for example after a rotation. |
+| `ConflictException` | 409 | An object with the same key exists, or `copy()` found a conflict. |
+| `NotFoundException` | 404 | The project, environment, or object doesn't exist, or the API key can't read it. |
+| `ValidationException` | 422 | A field failed validation. `$errors` names the field. |
+| `ApiException` | 400 or another status | Permit refuses the request, for example a page after the first 10,000 audit logs. |
+| `\InvalidArgumentException` | No request | An argument isn't valid, or the call needs an environment and the client has none. |
+
+For all exceptions and the retry rules, see [Handle errors and retries with the PHP SDK](/sdk/php/errors-and-retries).
+
+## Related pages
+
+- [Bulk operations with the PHP SDK](/sdk/php/bulk-operations)
+- [Early access APIs in the PHP SDK](/sdk/php/early-access)
+- [Create, copy, and merge environments](/manage-your-account/creating-environments)
+- [Policy life cycle with Permit](/how-to/SDLC/CI-CD)
