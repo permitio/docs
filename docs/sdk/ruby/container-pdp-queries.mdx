@@ -1,0 +1,277 @@
+---
+sidebar_position: 1.09
+title: Query a container PDP with the Ruby SDK
+sidebar_label: Container PDP queries
+description: "See which Ruby SDK calls need a container PDP, check access to a URL, find the tenants where a user can act, list local role assignments, and include ABAC rules in queries."
+---
+
+A container PDP is a policy decision point (PDP) that you run next to your application. It serves every call of the Ruby SDK, and the Cloud PDP that Permit.io runs serves only a part of them. This reference is for Ruby developers who choose a PDP for an application, or whose call raised an error with the text `Only the PDP container serves this call`.
+
+## Calls that each PDP serves \{#pdp-support}
+
+Every call in the table goes to the `pdp_url` of the client, and needs an environment API key:
+
+| Method of the client | PDP endpoint | Container PDP | Cloud PDP |
+|---|---|---|---|
+| [`check`](/sdk/ruby/permission-checks#check) | `POST /allowed` | Yes | Yes |
+| [`bulk_check`](/sdk/ruby/permission-checks#bulk-check), [`filter_objects`](/sdk/ruby/permission-checks#filter-objects) | `POST /allowed/bulk` | Yes | Yes |
+| [`get_user_permissions`](/sdk/ruby/permission-checks#user-permissions) | `POST /user-permissions` | Yes | Yes |
+| [`get_authorized_users`](/sdk/ruby/permission-checks#authorized-users) | `POST /authorized_users` | Yes | Yes |
+| [`get_user_tenants`](/sdk/ruby/permission-checks#user-tenants) | `POST /user-tenants` | Yes | Yes |
+| [`auth_zen`](/sdk/ruby/authzen) | `POST /access/v1/*`, `GET /.well-known/authzen-configuration` | Yes | Yes |
+| [`check_url`](#check-url) | `POST /allowed_url` | Yes | No |
+| [`check_in_all_tenants`](#all-tenants-check) | `POST /allowed/all-tenants` | Yes | No |
+| [`get_local_role_assignments`, `get_all_local_role_assignments`](#local-role-assignments) | `GET /local/role_assignments` | Yes | No |
+
+Two more cases need a container PDP:
+
+- **Attribute-based access control (ABAC) policies.** The Cloud PDP ignores ABAC rules, whatever the call, and the reply doesn't say so. See [Include ABAC rules in a query](#abac).
+- **Facts through the PDP.** With `facts_via_pdp: true`, the calls for users, tenants, role assignments, resource instances, and relationship tuples go to the PDP too. See [Facts through the PDP](/sdk/ruby/configuration#facts-via-pdp).
+
+For the calls that Permit Nexus PDP serves, see [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
+
+## Prerequisites
+
+- Ruby 3.3 or later, and version 1 of the `permit-sdk` gem. See [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby).
+- Your environment API key. See [Get your API key](/overview/get-api-key).
+- A container PDP that runs with the same API key. See [Run the PDP](/overview/run-pdp).
+
+Some calls need a minimum version of the container:
+
+| Method | PDP version |
+|---|---|
+| `check_url` | 0.2.19, and 0.8.0 for regex mapping rules |
+| `get_local_role_assignments`, `get_all_local_role_assignments` | 0.3.0 |
+| `get_authorized_users` | 0.4.0 |
+
+## Connect the client to a container PDP \{#client}
+
+Pass the address of the container as `pdp_url:`, or set the environment variable `PERMIT_PDP_URL`. Without either, the client uses `http://localhost:7766`:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(api_key: '<YOUR_API_KEY>', pdp_url: 'http://localhost:7766')
+
+permitted = permit.check('john@permit.io', 'read', 'document')
+puts permitted ? 'John can read documents' : "John can't read documents"
+```
+
+Replace `<YOUR_API_KEY>` with your environment API key. When John has a role in the tenant `default` that grants `read` on `document`, the program prints:
+
+```text
+John can read documents
+```
+
+If your application runs in a container too, `localhost` is the container of the application, and not the machine. Use the name of the PDP container in the Docker network, such as `http://permit-pdp:7000`. Port 7766 is the port that the machine publishes, and 7000 is the port inside the network.
+
+The other examples on this page use the `permit` of this program.
+
+## Check access to a URL with `check_url` \{#check-url}
+
+`permit.check_url` asks whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule:
+
+```ruby
+url = 'https://api.example.com/documents/report-7'
+
+if permit.check_url('john@permit.io', 'GET', url, tenant: 'acme-corp')
+  puts 'John can send the request'
+else
+  puts "John can't send the request"
+end
+```
+
+```text
+John can send the request
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `user` | `String` or `Hash` | Required | A user key, or a hash with `key` and `attributes`, as in [`permit.check`](/sdk/ruby/permission-checks#check). |
+| `http_method` | `String` | Required | The HTTP method, such as `'GET'`. |
+| `url` | `String` | Required | The full URL, with the scheme and the host. The SDK doesn't open the URL. |
+| `tenant:` | `String` | Required | The tenant key. Your application must then answer with data of this tenant only. `check_url` doesn't use the default tenant of the client. |
+| `context:` | `Hash` | `{}` | Data about the request that only your own policy code can read. |
+
+:::warning `check_url` checks the resource type and not the object
+The PDP checks the resource type of the mapping rule. The parts of the URL, such as `report-7`, become attributes, and not the key of a resource instance. A role on `document:report-7` therefore doesn't count, and a role in the tenant counts for every document. To decide about one object, call [`permit.check`](/sdk/ruby/permission-checks#check) with its key and the tenant of its record.
+:::
+
+`check_url` returns `true` when a rule matches and the policy allows the action. It returns `false` in these cases, and the result doesn't tell them apart:
+
+- The policy denies the action.
+- No rule matches the URL and the method.
+- The URL has two different values for a query parameter that the rule reads (PDP version 0.9.17 or later).
+- The container has started, and hasn't loaded its policy yet.
+
+Create the rules in the Permit dashboard, or with [`permit.proxy_configs`](/sdk/ruby/environment-administration#proxy-configs). See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+
+## Find the tenants where a user can act with `check_in_all_tenants` \{#all-tenants-check}
+
+`permit.check_in_all_tenants` checks one action in every tenant of the environment, and returns the tenants that allow it:
+
+```ruby
+tenants = permit.check_in_all_tenants('john@permit.io', 'read', 'document')
+
+tenants.each { |tenant| puts tenant.key }
+puts "John can read documents in #{tenants.size} tenants"
+```
+
+For a user who can read documents in two tenants, the code prints:
+
+```text
+default
+acme-corp
+John can read documents in 2 tenants
+```
+
+The parameters are those of [`permit.check`](/sdk/ruby/permission-checks#check): `user`, `action`, `resource`, and `context:`. The return value is an array of `Permit::Models::TenantDetails`:
+
+| Field | Type | Description |
+|---|---|---|
+| `key` | `String` | The tenant key. |
+| `attributes` | `Hash` | The attributes of the tenant, with strings as names. |
+
+- **The tenant of the resource.** The PDP decides for each tenant, so a tenant in the resource doesn't change the result.
+- **One object.** For a resource instance, the PDP doesn't compare the tenant with the one that the object is stored in. The result can have a tenant that the object isn't in.
+- **An empty array.** No tenant allows the action, or the container hasn't loaded its policy yet.
+- **Cost.** The PDP evaluates the policy once for each tenant, so the call takes longer in an environment with many tenants.
+
+On the Cloud PDP, call `permit.get_user_permissions` without `tenants:` instead. The entries whose key starts with `__tenant:` hold the permissions of the user in each tenant:
+
+```ruby
+found = permit.get_user_permissions('john@permit.io')
+readable = found.select do |object, entry|
+  object.start_with?('__tenant:') && entry.permissions.include?('document:read')
+end
+
+puts readable.keys.map { |object| object.delete_prefix('__tenant:') }
+```
+
+```text
+default
+acme-corp
+```
+
+## List role assignments from the PDP \{#local-role-assignments}
+
+`permit.get_all_local_role_assignments` reads the role assignments that the container holds, and asks for the next page when the loop gets there:
+
+```ruby
+found = permit.get_all_local_role_assignments(user: 'john@permit.io', tenant: 'acme-corp')
+
+found.each do |assignment|
+  puts "#{assignment.role} on #{assignment.resource_instance || assignment.tenant}"
+end
+```
+
+For a user with the role `viewer` in the tenant and the role `editor` on one document, the code prints:
+
+```text
+viewer on acme-corp
+editor on document:report-7
+```
+
+`permit.get_local_role_assignments` takes the same arguments and returns one [`Permit::Page`](/sdk/ruby/lists-and-pagination#read-one-page). The PDP doesn't report how many role assignments there are, so `total_count` and `page_count` are `nil`.
+
+| Parameter | Type | Finds role assignments |
+|---|---|---|
+| `user:` | `String` | Of the user with this key. |
+| `role:` | `String` | Of the role with this key. |
+| `tenant:` | `String` | In the tenant with this key. Without `tenant:`, the result covers all tenants. |
+| `resource:` | `String` | On the objects of this resource type. |
+| `resource_instance:` | `String` | On this object, such as `document:report-7`. |
+| `page:` | `Integer` | On this page, from 1. For `get_all_local_role_assignments`, the first page to read. |
+| `per_page:` | `Integer` | At most 100. The default is 30 for one page, and 100 for all pages. |
+
+Every parameter is optional. `nil` and a blank text raise an `ArgumentError`, because they would list the role assignments of every user.
+
+| Field of an item | Type | Description |
+|---|---|---|
+| `user` | `String` | The user key. |
+| `role` | `String` | The role key. |
+| `tenant` | `String` | The tenant key. |
+| `resource_instance` | `String` or `nil` | The object, or `nil` for a role in the tenant. |
+
+:::warning A role assignment isn't a decision
+The list doesn't include what a role grants, or roles that a user gets through role derivation. To allow an action, call `permit.check`.
+:::
+
+The PDP answers from the data that it has loaded, so a role that you assigned a moment ago can be missing. To read the role assignments that Permit stores, call `permit.role_assignments.all`. Comparing the two lists shows whether a change reached the PDP.
+
+## Include ABAC rules in a query \{#abac}
+
+`permit.check`, `permit.bulk_check`, and the other checks evaluate ABAC rules on a container PDP without a setting. Two queries leave out what only an ABAC rule allows, unless a flag in `context:` asks for it:
+
+| Method | Flag in `context:` | Also needed |
+|---|---|---|
+| `get_user_permissions` | `enable_abac_user_permissions: true` | `resource_types:` with each type to evaluate, and `__tenant` to keep the permissions of the roles in tenants |
+| `get_authorized_users` | `enable_abac_authorized_users: true` | |
+
+```ruby
+found = permit.get_user_permissions(
+  'john@permit.io',
+  tenants: ['acme-corp'],
+  resource_types: %w[document __tenant],
+  context: { enable_abac_user_permissions: true }
+)
+found.each { |object, entry| puts "#{object}: #{entry.permissions.join(', ')}" }
+
+report = { type: 'document', key: 'report-7', tenant: 'acme-corp' }
+users = permit.get_authorized_users('read', report,
+                                    context: { enable_abac_authorized_users: true }).users
+puts "Users who can read the report: #{users.keys.join(', ')}"
+```
+
+ABAC evaluation needs more resources of the PDP, so set a flag only for the queries that need it. The Cloud PDP accepts the flags and doesn't evaluate the rules.
+
+## A container that hasn't loaded its policy yet \{#not-loaded}
+
+A container PDP that has started needs a moment to load the policy and the data of the environment. Until then, its answers depend on the call:
+
+| Method | Before the policy is loaded |
+|---|---|
+| `check` | Raises a `Permit::ServerError` with status 500, after the retries. A container older than version 0.9.0 answers `false`. |
+| `bulk_check`, `filter_objects` | Raise an error. For a container older than 0.9.0, the error is a `Permit::UnexpectedResponseError`. |
+| `check_url` | Returns `false`. |
+| `check_in_all_tenants`, `get_user_tenants` | Return an empty array. |
+
+No answer allows an action, so the application stays safe, but users can be denied for a moment. Send traffic to a new container only after its health check answers with status 200. See [Verify the PDP is healthy](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints).
+
+## Handle a container-only call on the Cloud PDP \{#container-pdp-only-error}
+
+The Cloud PDP answers a call that only a container PDP serves with status 404 and an empty body. The method then raises a `Permit::NotFoundError`, after one request and without a retry:
+
+```ruby
+begin
+  permit.check_url('john@permit.io', 'GET', 'https://api.example.com/documents',
+                   tenant: 'acme-corp')
+rescue Permit::NotFoundError => e
+  puts e.message
+end
+```
+
+```text
+check_url: status 404. Only the PDP container serves this call. The cloud PDP does not.
+```
+
+The error means a wrong PDP, and not a missing object. Set `pdp_url:` or `PERMIT_PDP_URL` to a container PDP.
+
+These errors can come from every call on this page:
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | An argument is missing, blank, or unknown. The SDK sends no request. |
+| `Permit::ConnectionError` | No PDP answers at the `pdp_url`. |
+| `Permit::UnauthorizedError`, `Permit::ForbiddenError` | The PDP doesn't accept the API key. Start the container with the API key of the client. |
+| `Permit::ServerError` | The PDP failed. Read the logs of the container. |
+| `Permit::UnexpectedResponseError` | The PDP answered with status 200, and the body isn't the result of the call. |
+
+A failed call raises an error and returns nothing, so `false` and an empty array are always answers of the PDP. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+
+## Related pages
+
+- [Permission checks with the Ruby SDK](/sdk/ruby/permission-checks)
+- [Use the AuthZEN API with the Ruby SDK](/sdk/ruby/authzen)
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities)
+- [Troubleshoot the Ruby SDK](/sdk/ruby/troubleshooting)

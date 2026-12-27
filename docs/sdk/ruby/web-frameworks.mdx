@@ -1,0 +1,341 @@
+---
+sidebar_position: 1.03
+title: Check permissions in Rails, Rack, and Sinatra apps
+sidebar_label: Web frameworks
+description: "Use the Ruby SDK in a web app: one client for all threads and workers, checks in Rails controllers, Rack middleware, and Sinatra routes that deny on failure."
+---
+
+A web app asks Permit.io before it answers a request, and it has to deny the request when there is no answer. This guide is for Ruby developers who add permission checks to a Rails, Rack, or Sinatra app. It shows where to keep the client, where to put the check, and which HTTP status to send.
+
+To build a Rails app step by step, from the policy to the first check, see [Add permission checks to a Ruby on Rails app](/quick-start/rails).
+
+## Prerequisites
+
+- The `permit-sdk` gem, and a running policy decision point (PDP). See [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby).
+- The environment variables `PERMIT_API_KEY` and `PERMIT_PDP_URL`.
+- A login that tells your app who the user is. Permit doesn't authenticate users.
+
+## Create one client for the app \{#client}
+
+Create the client once, when the app starts, and use it for every request. In Rails, put it in an initializer:
+
+```ruby
+# config/initializers/permit.rb
+PERMIT = Permit::Client.new(logger: Rails.logger, pdp_timeout: 2)
+```
+
+`pdp_timeout: 2` ends a permission check after two seconds. The default is 30 seconds, and for that time a check without an answer holds a thread of your web server. See [Timeouts](/sdk/ruby/configuration#timeouts).
+
+| Where the code runs | What to do |
+|---|---|
+| Threads of Puma or another web server | Share the client. All threads can use it at the same time. |
+| Worker processes made with `fork`, with or without `preload_app!` | Nothing. The client works after a `fork`, and each process opens its own connections. |
+| Background jobs | Use the same constant. Don't pass the client as an argument of a job, because it can't be stored. |
+| `assets:precompile` and other build steps that load the app | Set `PERMIT_API_KEY` to any value. `Permit::Client.new` raises an `ArgumentError` without an API key, and sends no request. |
+| A server with a fiber scheduler, such as Falcon | Test it first. The SDK isn't tested with a fiber scheduler. |
+
+Don't create a client in a controller or a middleware call. Each client opens its own connections, so every request would then wait for a new connection to the PDP.
+
+## Choose where to check \{#where-to-check}
+
+| Place | What it knows | Use it for |
+|---|---|---|
+| [A Rack middleware](#rack) | The user, the HTTP method, and the path | One rule for every route, such as "who may read reports" |
+| [A Rails controller](#rails) or [a Sinatra route](#sinatra) | Also the record from your database, with its tenant | A decision about one object |
+
+You can use both. Whatever the place, send the user a different status for each outcome:
+
+| Outcome | HTTP status |
+|---|---|
+| Nobody is logged in | 401 |
+| `permit.check` returns `false` | 403 |
+| The call raises a `Permit::Error`, so there is no decision | 503 |
+
+:::danger Take the user and the tenant from your own data
+Read the user from the session or the verified token, and the tenant from the record. A user key or a tenant in the parameters, the body, or a header of the request is a claim of the caller. With it, a caller can act as somebody else.
+
+The PDP doesn't compare the tenant of a check with the tenant of the stored object. A check with a wrong tenant can allow an object that the user must not see.
+:::
+
+:::warning Confirm the email before you use it as the user key
+If your app doesn't confirm an email, a visitor can sign up with the email of somebody who has access in Permit, and gets that access. An ID that never changes, such as the ID in your database, is a safer user key.
+:::
+
+## Check permissions in Rails controllers \{#rails}
+
+### 1. Add a concern \{#rails-concern}
+
+This concern has the check and the answer to a failure, for every controller that includes it:
+
+```ruby
+# app/controllers/concerns/permit_authorization.rb
+module PermitAuthorization
+  extend ActiveSupport::Concern
+
+  included { rescue_from Permit::Error, with: :no_decision }
+
+  private
+
+  def require_permission(action, resource)
+    head :forbidden unless PERMIT.check(current_user.id.to_s, action, resource)
+  end
+
+  def no_decision(error)
+    logger.error("No access, because a call to Permit failed: #{error.message}")
+    head :service_unavailable
+  end
+end
+```
+
+`current_user` stands for the method of your login that returns the logged-in user. Your login has to run first, and answer with 401 when nobody is logged in. The SDK takes a user key as a `String` or a `Symbol`, so convert a numeric ID with `to_s`.
+
+### 2. Check before the action \{#rails-before-action}
+
+A `before_action` loads the record and checks the permission. When it answers with `head :forbidden`, Rails doesn't run the action:
+
+```ruby
+# app/controllers/reports_controller.rb
+class ReportsController < ApplicationController
+  include PermitAuthorization
+
+  before_action(only: :show) { authorize_report('read') }
+  before_action(only: :destroy) { authorize_report('delete') }
+
+  def show = render(json: { title: @report.title })
+
+  def destroy
+    @report.destroy!
+    head :no_content
+  end
+
+  private
+
+  def authorize_report(action)
+    @report = Report.find(params[:id])
+    resource = { type: 'document', key: "report-#{@report.id}", tenant: @report.account_key }
+    require_permission(action, resource)
+  end
+end
+```
+
+The tenant is the `account_key` of the record. A user of another account has no role in that tenant, so the PDP denies the request.
+
+:::warning An action without a `before_action` runs without a check
+In this controller, an action that no `before_action` names runs for every logged-in user. When you add an action, such as `update`, add its check in the same change. Test each action with a user who is denied.
+
+The check counts only for the record and the tenant that you pass. When an action moves the record to another account, or changes another record too, call `require_permission` again with that key and tenant before you save, and stop if it answered: `return if performed?`.
+:::
+
+### 3. Filter a list \{#rails-list}
+
+An index action has many records. `filter_objects` checks them in one request:
+
+```ruby
+# app/controllers/report_lists_controller.rb
+class ReportListsController < ApplicationController
+  include PermitAuthorization
+
+  def index
+    reports = Report.where(account_key: current_user.account_key).limit(100).to_a
+    readable = PERMIT.filter_objects(current_user.id.to_s, 'read', reports) do |report|
+      { type: 'document', key: "report-#{report.id}", tenant: report.account_key }
+    end
+
+    render json: readable.map(&:title)
+  end
+end
+```
+
+- **Pass an array.** `filter_objects` raises an `ArgumentError` for an Active Record relation, so call `to_a`.
+- **Limit the query first.** The PDP gets one check for each record, and a page of results can have fewer records than the limit after the filter.
+
+### Show only the buttons that work \{#rails-buttons}
+
+A page can hide what the user isn't allowed to do. This method asks for several actions on one record in one request. Pass the same resource as in the check of the action, with the tenant of the record:
+
+```ruby
+def permissions_on(resource, actions = %w[read update delete])
+  checks = actions.map { |action| { user: current_user.id.to_s, action:, resource: } }
+  actions.zip(PERMIT.bulk_check(checks)).to_h
+end
+```
+
+For a user who may read and update a report, it returns `{"read" => true, "update" => true, "delete" => false}`. A hidden button protects nothing, so keep the check in the action that the button calls.
+
+## Check permissions in a Rack middleware \{#rack}
+
+A middleware sees each request before your app does. This example allows a request only if its method and path are in a list, and if the PDP allows the matching action.
+
+### 1. Map the request to a permission \{#rack-map}
+
+```ruby
+# request_access.rb
+class RequestAccess
+  ACTIONS = { 'GET' => 'read', 'HEAD' => 'read', 'POST' => 'create', 'DELETE' => 'delete' }.freeze
+  RESOURCES = { 'reports' => 'document' }.freeze
+
+  def initialize(permit)
+    @permit = permit
+  end
+
+  def allowed?(user, http_method, path)
+    action = ACTIONS[http_method]
+    resource = RESOURCES[path.split('/')[1]]
+    return false unless action && resource
+
+    @permit.check(user, action, resource)
+  end
+end
+```
+
+A path or a method that isn't in the list is denied. A new route then stays closed until you add it.
+
+:::warning This check doesn't protect a single report
+The middleware doesn't know the record. It asks about the type `document` in the default tenant of the client, so whoever may read documents there gets past it for `/reports/7` and for every other report. In the route of a single report, load the record and check it with its own tenant, as in [the Sinatra example](#sinatra).
+
+If your app has more tenants, pass the tenant of the session to `allowed?`, and check `{ type: resource, tenant: tenant }`. Your app must then read only the records of that tenant.
+:::
+
+### 2. Add the middleware \{#rack-middleware}
+
+```ruby
+# permit_access.rb
+class PermitAccess
+  def initialize(app, permit)
+    @app = app
+    @access = RequestAccess.new(permit)
+  end
+
+  def call(env)
+    status = refusal(env)
+    status ? [status, { 'content-type' => 'text/plain' }, ["No access\n"]] : @app.call(env)
+  end
+
+  private
+
+  # The status for a request that stops here, or nil for a request that may go on.
+  def refusal(env)
+    user, http_method, path = env.values_at('REMOTE_USER', 'REQUEST_METHOD', 'PATH_INFO')
+    return 401 unless user
+
+    403 unless @access.allowed?(user, http_method, path)
+  rescue Permit::Error => e
+    env['rack.errors'].puts("No access, because a call to Permit failed: #{e.message}")
+    503
+  end
+end
+```
+
+The `rescue` covers the check and not your app, so an error of your app stays an error of your app. `REMOTE_USER` is the variable in which `Rack::Auth::Basic` stores the user. If your login keeps the user in a session, read `env['rack.session']` instead.
+
+### 3. Run it \{#rack-run}
+
+This `config.ru` puts the middleware behind a login. The login of the example gives every user the same password, so use it only on your own machine:
+
+```ruby
+# config.ru
+require 'permit-sdk'
+require_relative 'request_access'
+require_relative 'permit_access'
+
+use Rack::Auth::Basic do |_user, password|
+  Rack::Utils.secure_compare(password, ENV.fetch('DEMO_PASSWORD'))
+end
+use PermitAccess, Permit::Client.new(pdp_timeout: 2)
+
+run ->(_env) { [200, { 'content-type' => 'text/plain' }, ["The reports\n"]] }
+```
+
+Start the app:
+
+```bash
+gem install permit-sdk rackup webrick
+export DEMO_PASSWORD='only-for-this-test'
+rackup
+```
+
+Send a request as a user who has a role with the permission `read` on `document`, and one as a user without it:
+
+```bash
+curl -i -u 'john@permit.io:only-for-this-test' http://localhost:9292/reports
+curl -i -u 'jane@permit.io:only-for-this-test' http://localhost:9292/reports
+```
+
+The first request prints `The reports`. The second one prints `No access`, with status 403. Stop the PDP and send the first request again: it prints `No access`, with status 503.
+
+:::warning Put the middleware after the login and after Rack::MethodOverride
+`Rack::MethodOverride` turns a `POST` with the parameter `_method=DELETE` into a `DELETE`. A permission check in front of it asks for `create`, and your app then deletes. The same order applies to the login, which has to run first. With `config.middleware.use`, Rails adds your middleware after both `Rack::MethodOverride` and the session.
+:::
+
+To keep the list of URLs in Permit and not in your code, use [`permit.check_url`](/sdk/ruby/container-pdp-queries#check-url) with URL mapping rules.
+
+## Check permissions in Sinatra \{#sinatra}
+
+In Sinatra, a helper stops the route with `halt`, and an `error` block answers when the call fails. This route takes the tenant from the stored report:
+
+```ruby
+# reports_app.rb
+require 'permit-sdk'
+require 'sinatra/base'
+
+class ReportsApp < Sinatra::Base
+  # The tenant of each report by its ID. This stands for your database.
+  TENANTS = { '7' => 'acme-corp', '8' => 'globex' }.freeze
+
+  set :permit, Permit::Client.new(pdp_timeout: 2)
+  set :show_exceptions, :after_handler
+
+  before { halt 401, "Log in first\n" unless env['REMOTE_USER'] }
+
+  helpers do
+    def require_permission(action, resource)
+      allowed = settings.permit.check(env['REMOTE_USER'], action, resource)
+      halt 403, "No access\n" unless allowed
+    end
+  end
+
+  error Permit::Error do |error|
+    env['rack.errors'].puts("No access, because a call to Permit failed: #{error.message}")
+    [503, "Try again later\n"]
+  end
+
+  get '/reports/:id' do
+    id = params['id']
+    tenant = TENANTS[id] or halt 404, "No such report\n"
+    require_permission('read', { type: 'document', key: "report-#{id}", tenant: tenant })
+    "The report #{id}\n"
+  end
+end
+```
+
+- **The tenant.** Always take it from the stored report, and not from the request or from the logged-in user. A user with a role in `acme-corp` only gets the status 403 for report 8, because that report is in `globex`.
+- **`show_exceptions`.** In development, Sinatra shows its own page for an exception, and runs your `error` block only with `:after_handler`.
+- **The user.** Put your login in front of the app, as in the [`config.ru` of the Rack example](#rack-run), and end the file with `run ReportsApp`.
+- **`halt` in the helper.** The route ends there, so no code after `require_permission` runs for a user without the permission.
+
+:::warning A route without `require_permission` runs without a check
+The `before` block asks only for a login, so such a route runs for every logged-in user. Add the check together with the route, and test each route with a user who is denied. When a route moves a report to another tenant, or changes another report too, check again with that key and tenant before you save.
+:::
+
+## Check permissions in background jobs \{#jobs}
+
+A job runs after the request, and the user can lose the permission in between. Pass the user key to the job, and check again when the job starts. If the check raises, let the job fail, so that your job queue runs it again later. Don't pass "the user was allowed" as an argument.
+
+## Mistakes to avoid \{#mistakes}
+
+| Mistake | What happens | Do this |
+|---|---|---|
+| `rescue StandardError` around the check, and then the action | An error of the PDP opens access | Rescue `Permit::Error`, and answer with 503. |
+| `if PERMIT.check(...)` without an `else` that ends the request | The code after the `if` runs for everyone | End the request with `return head :forbidden`, or check in a `before_action`. |
+| The tenant of the request or of the logged-in user in a check of one record | A role in that tenant opens a record of another tenant | Take the tenant from the record. |
+| One check, and then a change of the tenant or of another record | The PDP never decided about the new tenant or the other record | Check again with that key and tenant before you save. |
+| A check for `'document'` where you mean one report | The PDP answers for the resource type, and not for this report | Name the `key` and the `tenant` of the record. |
+| Checks in a loop | One request to the PDP for each record | Use [`filter_objects` or `bulk_check`](/sdk/ruby/permission-checks#filter-objects). |
+| No `pdp_timeout:` | Each check holds a thread for up to 30 seconds when the PDP doesn't answer | Set a limit that is shorter than the timeout of your web server. |
+
+## Next steps
+
+- [Test code that uses the Ruby SDK](/sdk/ruby/testing)
+- [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries)
+- [Manage users and roles with the Ruby SDK](/sdk/ruby/users-and-roles)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

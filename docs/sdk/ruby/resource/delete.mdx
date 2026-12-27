@@ -1,0 +1,195 @@
+---
+sidebar_position: 6
+title: Delete a resource with the Ruby SDK
+sidebar_label: Delete
+description: "Reference for permit.resources.delete in the Ruby SDK, and for the methods that delete one action, attribute, role, relation, or role derivation of a resource."
+---
+
+`permit.resources.delete` deletes a resource from a Permit.io environment with everything that belongs to the resource, such as its instances and the roles that users have on them. This reference is for Ruby developers who maintain their policy schema from code. It describes version 1 of the `permit-sdk` gem.
+
+To delete one action, attribute, role, or relation, see [Delete one part of a resource](#delete-one-part). To delete one object, such as one document, use [`permit.resource_instances.delete`](/sdk/ruby/resource-instance/resource-instances#delete-a-resource-instance).
+
+## Signature and parameter \{#parameters}
+
+`permit.resources.delete(resource)`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `resource` | String | Yes | The key of the resource, such as `document`, or the ID that Permit gave the resource. |
+
+The method returns `nil`.
+
+:::warning You can't restore a deleted resource
+A resource that you create later with the same key starts without the old roles, permissions, instances, and relationships. Users who had access through them are denied.
+:::
+
+## What is deleted with a resource \{#what-is-deleted}
+
+- The actions and action groups of the resource, and the permissions that roles had for them
+- The attributes of the resource, and its resource sets with their rules
+- The roles of the resource, and their assignments to users
+- The instances of the resource, and their relationship tuples
+- The relations of the resource, the relations that other resources have to it, and the role derivations that use these relations
+
+The other resources stay, and so do the users, the tenants, and the roles in tenants.
+
+## Example: delete a resource \{#implementation}
+
+The example deletes the resource `folder` and then shows what happened to `document`, which had a relation to it. Set `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new
+
+puts "Relations before: #{permit.resources.get('document').relations.keys.join(', ')}"
+
+permit.resources.delete('folder')
+
+puts "Relations after: #{permit.resources.get('document').relations.size}"
+puts "Documents: #{permit.resource_instances.all(resource: 'document').count}"
+```
+
+```text
+Relations before: parent
+Relations after: 0
+Documents: 1
+```
+
+The instance of `document` stays, without its relationship to a folder.
+
+## Example: delete a resource that may not exist \{#missing-resource}
+
+`delete` raises a `Permit::NotFoundError` when there is no such resource, so a mistyped key doesn't go unnoticed. If your code only needs the resource to be gone, rescue the error:
+
+```ruby
+begin
+  permit.resources.delete('invoice')
+  puts 'Deleted'
+rescue Permit::NotFoundError
+  puts 'There was no such resource'
+end
+```
+
+```text
+There was no such resource
+```
+
+## Delete one part of a resource \{#delete-one-part}
+
+These methods delete one part and return `nil`. The first argument is the key or the ID of the resource, and the second is the key or the ID of the part:
+
+| Part | Method | Also deleted |
+|---|---|---|
+| [An action](#delete-an-action) | `permit.resource_actions.delete` | The permissions and the condition set rules that allow the action. Action groups lose it. |
+| An action group | `permit.resource_action_groups.delete` | The permissions that name the group. The actions stay. |
+| [An attribute](#delete-an-attribute) | `permit.resource_attributes.delete` | The resource sets of this resource whose conditions use the attribute, the sets below them, and the rules of all these sets. |
+| [A resource role](#delete-a-resource-role) | `permit.resource_roles.delete` | The role's permissions, its assignments to users, its derivations, and the derivations that give other roles to users who have it. |
+| [A relation](#delete-a-relation) | `permit.resource_relations.delete` | The relationship tuples with the relation, and the role derivations that use it. |
+| [A role derivation](#delete-a-role-derivation) | `permit.resource_roles.delete_role_derivation` | Nothing. |
+
+Each of these methods can take access away from users.
+
+### Delete an action \{#delete-an-action}
+
+`permit.resource_actions.delete(resource, action)` also takes the action out of every role:
+
+```ruby
+permit.resource_actions.delete('document', 'update')
+
+puts permit.roles.get('editor').permissions.join(', ')
+puts permit.resource_roles.get('document', 'editor').permissions.join(', ')
+```
+
+```text
+document:read
+read
+```
+
+### Delete an attribute \{#delete-an-attribute}
+
+`permit.resource_attributes.delete(resource, attribute)` deletes the definition of the attribute, and the resource sets of attribute-based access control (ABAC) that depend on the attribute. The Permit API keeps a resource set that uses the attribute only inside a `not`, and the sets of other resources. Read the conditions of your resource sets before you delete an attribute:
+
+```ruby
+permit.resource_attributes.delete('document', 'classification')
+puts permit.resource_attributes.all('document').count
+```
+
+```text
+0
+```
+
+### Delete a resource role \{#delete-a-resource-role}
+
+`permit.resource_roles.delete(resource, role)` takes the role away from every user who has it on an instance. In this example, John is a `reader` of one document until the role is deleted:
+
+```ruby
+permit.users.assign_role('john@permit.io', role: 'reader', resource_instance: 'document:budget')
+puts permit.users.get_assigned_roles('john@permit.io').map(&:role).join(', ')
+
+permit.resource_roles.delete('document', 'reader')
+puts permit.users.get_assigned_roles('john@permit.io').map(&:role).join(', ')
+```
+
+```text
+editor, reader
+editor
+```
+
+Roles that extend the deleted role stay, without the permissions that they had from it.
+
+### Delete a relation \{#delete-a-relation}
+
+`permit.resource_relations.delete(resource, relation)` deletes the relation and every relationship tuple that uses the relation:
+
+```ruby
+puts permit.relationship_tuples.all(relation: 'parent').count
+
+permit.resource_relations.delete('document', 'parent')
+puts permit.relationship_tuples.all(object_type: 'document').count
+```
+
+```text
+1
+0
+```
+
+### Delete a role derivation \{#delete-a-role-derivation}
+
+`permit.resource_roles.delete_role_derivation(resource, role, role:, on_resource:, linked_by_relation:)` takes the same rule as [`create_role_derivation`](/sdk/ruby/resource/create#create-a-role-derivation). Users keep the role that they have on the related resource, and lose the derived one:
+
+```ruby
+rule = { role: 'owner', on_resource: 'folder', linked_by_relation: 'parent' }
+permit.resource_roles.create_role_derivation('document', 'editor', rule)
+
+permit.resource_roles.delete_role_derivation('document', 'editor', rule)
+
+begin
+  permit.resource_roles.delete_role_derivation('document', 'editor', rule)
+rescue Permit::NotFoundError
+  puts 'The role has no such derivation'
+end
+```
+
+```text
+The role has no such derivation
+```
+
+## Errors \{#errors}
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | A key is `nil`, blank, not a string, or holds a character that a URL path can't hold, such as `/`. The client sends nothing. |
+| `Permit::NotFoundError` | Status 404: the environment has no resource with that key or ID, or the resource doesn't have the part. |
+| `Permit::UnauthorizedError`, `Permit::ForbiddenError` | Status 401 or 403: the API key is wrong, or it has no access to the environment. |
+
+The client sends these calls again after status 429, 500, 502, 503, or 504, and after a lost connection. If a retry finds no object after such a failure, the delete succeeds, because the first request can have deleted the object. `delete_role_derivation` is the exception: it raises a `Permit::NotFoundError` then. See [Delete an object that doesn't exist](/sdk/ruby/errors-and-retries#delete-missing).
+
+A policy decision point (PDP) can still allow a user for a moment after a delete returns, until the change reaches it.
+
+## Related resource methods
+
+- [Create a resource with the Ruby SDK](/sdk/ruby/resource/create)
+- [Update a resource with the Ruby SDK](/sdk/ruby/resource/update)
+- [Delete a resource instance with the Ruby SDK](/sdk/ruby/resource-instance/resource-instances#delete-a-resource-instance)
+- [Delete a role with the Ruby SDK](/sdk/ruby/role/delete)

@@ -1,0 +1,303 @@
+---
+sidebar_position: 1.06
+title: Manage user groups with the PHP SDK
+sidebar_label: Groups
+description: "Create groups with the PHP SDK, add users, give a group a role on a resource instance, let a group join another group, and review the access of a group."
+---
+
+`$permit->groups()` gives a set of users the same access in Permit.io: assign a role to a group, and every member of the group gets that role, including users you add later. This page is for PHP developers who manage relationship-based access control (ReBAC) groups from backend code. It describes version 1 of the `permitio/permit-php` package.
+
+A group is a resource instance of a group resource type, in one tenant. Members get the group's roles through role derivation. [How groups work](/api/rebac/groups#key-features) describes the objects that Permit creates for a group.
+
+## Prerequisites
+
+- Version 1 of the PHP SDK, and an environment API key. See [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+- A tenant for the group. The samples use the tenant `acme-corp`.
+- The users to add to the group. See [Create or update a user with the PHP SDK](/sdk/php/user/sync).
+- A resource with a resource role. The samples use the resource `document` with the actions `read` and `write`, and its role `editor`, which grants both. See [Create a resource with the PHP SDK](/sdk/php/resource/create).
+
+The samples after the first program assume its `Permit` client in `$permit`.
+
+## Create a group, give it a role, and add a user \{#create-group}
+
+This complete program creates the group `support`, gives it the role `editor` on the document `handbook`, and adds the user `jane@permit.io`. Set the environment variable `PERMIT_API_KEY` to your environment API key before you run it.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
+
+use Permit\Model\{GroupAddRole, GroupAssignUser, GroupCreate};
+use Permit\Permit;
+
+$permit = new Permit();
+$groups = $permit->groups();
+
+$groups->create(new GroupCreate('support', 'acme-corp'));
+$groups->assignRoleToGroup('support', new GroupAddRole(
+    role: 'editor',
+    resourceInstance: 'handbook',
+    resource: 'document',
+    tenant: 'acme-corp',
+));
+$group = $groups->assignUserToGroup('jane@permit.io', 'support', new GroupAssignUser('acme-corp'));
+
+echo $group->groupInstanceKey, ' has ', count($group->users ?? []), ' user', PHP_EOL;
+```
+
+The program prints:
+
+```text
+support has 1 user
+```
+
+A second run throws a `ConflictException`, because the group exists. `assignRoleToGroup()` and `assignUserToGroup()` succeed when the group has the role or the user already.
+
+### Check a permission that a group grants \{#check-group-permission}
+
+After the policy decision point (PDP) has the change, a member of the group can write the document, and a user outside the group can't:
+
+```php
+use Permit\CheckResource;
+
+$handbook = new CheckResource('document', 'handbook', tenant: 'acme-corp');
+
+foreach (['jane@permit.io', 'noah@permit.io'] as $user) {
+    $allowed = $permit->check($user, 'write', $handbook);
+    echo $user, ': ', $allowed ? 'allowed' : 'denied', PHP_EOL;
+}
+```
+
+```text
+jane@permit.io: allowed
+noah@permit.io: denied
+```
+
+Name the resource instance in the check, because the group has the role on that instance only. A check of the resource type alone, such as `'document'`, doesn't use the group's role.
+
+## Methods of `$permit->groups()` \{#methods}
+
+| Method | Effect | Returns |
+|---|---|---|
+| [`create(GroupCreate $group)`](#create-group) | Creates a group. | `GroupWithMembers` |
+| `get(string $group)` | Reads a group. | `GroupRead` |
+| [`list()`, `all()`](#list-groups) | Read the groups of the environment. | `Page`, `Paged` of `GroupRead` |
+| [`delete(string $group)`](#delete-group) | Deletes a group. | `void` |
+| [`assignUserToGroup($user, $group, $assignment)`](#group-users) | Adds a user. | `GroupWithMembers` |
+| [`removeUserFromGroup($user, $group, $assignment)`](#group-users) | Removes a user. | `void` |
+| [`assignRoleToGroup($group, $role)`](#group-roles) | Gives the group a role on a resource instance. | `GroupWithMembers` |
+| [`removeRoleFromGroup($group, $role)`](#group-roles) | Removes a role from the group. | `void` |
+| [`joinGroup($member, $group)`](#nest-groups) | Lets a group join another group. | `GroupWithMembers` |
+| [`leaveGroup($member, $group)`](#nest-groups) | Lets a group leave a group that it joined. | `void` |
+| [`listUsers()`, `listRoles()`, `listChildren()`, `listParents()`](#list-groups) | Read what belongs to a group. | `Page` |
+
+`GroupWithMembers` has the properties `$groupInstanceKey`, `$groupResourceTypeKey`, `$groupTenant`, `$assignedRoles`, and `$users`. `$users` has the IDs of the users, not their keys. `GroupRead` has the group's `$id` and no users or roles.
+
+## Name a group in a call \{#group-identifiers}
+
+`GroupCreate` takes the instance key, such as `marketing`, the tenant, and optionally the resource type in `groupResourceTypeKey`. When you leave the type out, it is `group`. The other methods take one of these values for `$group`:
+
+| Value | Example | Finds |
+|---|---|---|
+| Instance key | `support` | A group of the default resource type `group` |
+| Resource type and instance key | `team:marketing` | A group of any resource type |
+| Group ID | The `$id` that `get()` or `list()` returns | A group of any resource type. The lists of users, roles, children, and parents take the key, not the ID. |
+
+This example creates the group `marketing` with the resource type `team`, and reads it:
+
+```php
+use Permit\Model\GroupCreate;
+
+$permit->groups()->create(new GroupCreate('marketing', 'acme-corp', groupResourceTypeKey: 'team'));
+
+$group = $permit->groups()->get('team:marketing');
+echo $group->groupResourceTypeKey, ' ', $group->groupInstanceKey, ' in ', $group->groupTenant, PHP_EOL;
+```
+
+```text
+team marketing in acme-corp
+```
+
+When the environment doesn't have the resource type, `create()` creates it, with a role `member` without permissions.
+
+Two kinds of keys need the resource type in front of them, such as `group:direct`: the key `direct`, and a key in the form of a UUID. Without it, the Permit API reads the first as another operation, and the second as an ID.
+
+## Add and remove users \{#group-users}
+
+`assignUserToGroup()` adds a user to a group, and `removeUserFromGroup()` removes the user. Both take the user key or the user ID first, and the group second. A user who leaves the group loses the roles that come from the group:
+
+```php
+use Permit\Model\GroupAssignUser;
+
+$inAcme = new GroupAssignUser('acme-corp');
+
+$permit->groups()->assignUserToGroup('john@permit.io', 'support', $inAcme);
+$permit->groups()->removeUserFromGroup('john@permit.io', 'support', $inAcme);
+```
+
+The tenant in `GroupAssignUser` is the group's tenant. The Permit API needs the field but doesn't use it: the membership always applies in the group's own tenant, and Permit adds the user to that tenant if the user isn't in it. Removing a user who isn't a member also succeeds.
+
+:::danger Check the group's tenant and the user's tenant in your app
+Permit doesn't check which tenants the user already belongs to. If your app lets the admins of a tenant add users to groups, an admin can add a user from another tenant, or add a user to another tenant's group. The user then gets every role that the group has. Before you call `assignUserToGroup()`, check in your app that the group and the user both belong to the admin's tenant.
+:::
+
+## Give a group a role and remove it \{#group-roles}
+
+`assignRoleToGroup()` gives a group a role on one resource instance, and `removeRoleFromGroup()` removes it. Both take a `GroupAddRole`, in which every argument is required:
+
+| Argument | Type | Description |
+|---|---|---|
+| `role` | `string` | The key of the role. It must be a role of the resource in `resource`. |
+| `resourceInstance` | `string` | The key of the resource instance alone, such as `handbook`. |
+| `resource` | `string` | The key of the resource, such as `document`. |
+| `tenant` | `string` | The key of the group's tenant. |
+
+```php
+use Permit\Model\GroupAddRole;
+
+$permit->groups()->removeRoleFromGroup('support', new GroupAddRole(
+    role: 'editor',
+    resourceInstance: 'handbook',
+    resource: 'document',
+    tenant: 'acme-corp',
+));
+```
+
+- **An instance that doesn't exist** is created by `assignRoleToGroup()` in the group's tenant. A mistyped key creates a resource instance instead of an error.
+- **Name the instance by its key.** The Permit API reads an ID here as the key of a new instance.
+- **An instance in another tenant** throws a `ConflictException`.
+- **A role that the group doesn't have** can make `removeRoleFromGroup()` throw a `NotFoundException`, or succeed. It depends on the roles of the other groups.
+
+## Let a group join another group \{#nest-groups}
+
+`joinGroup()` makes the members of one group members of another. The first argument is the group that joins, and the `GroupAssignment` names the group that it joins. In this example, the members of `backend` get the roles of `engineering`:
+
+```php
+use Permit\Model\GroupAssignment;
+use Permit\Model\GroupCreate;
+
+$groups = $permit->groups();
+$groups->create(new GroupCreate('engineering', 'acme-corp'));
+$groups->create(new GroupCreate('backend', 'acme-corp'));
+
+$groups->joinGroup('backend', new GroupAssignment('engineering'));
+
+foreach ($groups->allChildren('backend') as $child) {
+    echo 'backend joined ', $child->groupInstanceKey, PHP_EOL;
+}
+```
+
+```text
+backend joined engineering
+```
+
+The assignment works in that direction only: the members of `engineering` get nothing from `backend`. If you swap the two groups, the members of `engineering` get the roles of `backend` instead.
+
+- **Resource type.** Both groups must have the same resource type.
+- **Group names.** `GroupAssignment` takes the instance key alone, or the group ID. With a value such as `group:engineering`, the call throws a `NotFoundException`.
+- **Children and parents.** The Permit API lists `engineering` as a child of `backend`, and `backend` as a parent of `engineering`.
+- **A second call** with the same groups throws a `ConflictException`.
+
+To undo the assignment, call `leaveGroup()` with the same arguments. It also succeeds when the group hasn't joined the other one. It throws a `NotFoundException` when one of the two groups doesn't exist, or when no group of the resource type has ever joined another:
+
+```php
+use Permit\Model\GroupAssignment;
+
+$permit->groups()->leaveGroup('backend', new GroupAssignment('engineering'));
+```
+
+## List groups, members, and roles \{#list-groups}
+
+Each list has a method that returns one page, and a method that reads every page:
+
+| Returns | One page | Every page | Type of each item |
+|---|---|---|---|
+| The groups of the environment | `list()` | `all()` | `GroupRead` |
+| The users of a group | `listUsers($group)` | `allUsers($group)` | `GroupUserRead` |
+| The roles of a group | `listRoles($group)` | `allRoles($group)` | `GroupRoleRead` |
+| The groups that a group joined | `listChildren($group)` | `allChildren($group)` | `GroupRead` |
+| The groups that joined a group | `listParents($group)` | `allParents($group)` | `GroupRead` |
+
+The lists of users, roles, children, and parents are early access: the Permit API can change them, and the SDK with it, also in a minor release. See [Early access APIs in the PHP SDK](/sdk/php/early-access).
+
+This example prints the groups of the tenant `acme-corp`, and the users and the roles of the group `support`:
+
+```php
+use Permit\Filter\GroupFilter;
+
+foreach ($permit->groups()->all(new GroupFilter(tenant: 'acme-corp')) as $group) {
+    echo 'group: ', $group->groupResourceTypeKey, ' ', $group->groupInstanceKey, PHP_EOL;
+}
+foreach ($permit->groups()->allUsers('support') as $user) {
+    echo 'user: ', $user->key, PHP_EOL;
+}
+foreach ($permit->groups()->allRoles('support') as $role) {
+    echo 'role: ', $role->key, ' on ', $role->resource->key, ':', $role->resourceInstance->key, PHP_EOL;
+}
+```
+
+```text
+group: group support
+user: jane@permit.io
+role: editor on document:handbook
+```
+
+- **`GroupFilter`** filters the groups by `tenant`, `resource` (the resource type of the group), and `search`. A `resource` that isn't a group type makes the call throw an `ApiException` with status 400.
+- **A group that doesn't exist** has an empty list of users. The lists of roles, children, and parents throw a `NotFoundException`.
+- **The `$id` of a child or a parent** is the ID of the relationship between the two groups, not of the group. Name the group by its type and key, such as `team:marketing`.
+
+[Lists and pagination](/sdk/php/lists-and-pagination) describes pages, counts, and loops for every list of the SDK.
+
+### Review the access of a group \{#review-access}
+
+`allRoles()` leaves out the roles that the group has through the groups it joined. To see everything that a group reaches, read the relationship tuples whose subject is the group:
+
+```php
+use Permit\Filter\RelationshipTupleFilter;
+
+$ofSupport = new RelationshipTupleFilter(subject: 'group:support');
+
+foreach ($permit->relationshipTuples()->all($ofSupport) as $tuple) {
+    echo $tuple->subject, ' ', $tuple->relation, ' ', $tuple->objectKey, PHP_EOL;
+}
+```
+
+Each tuple names a resource instance on which the group has a role, or a group that it joined.
+
+## Delete a group \{#delete-group}
+
+`delete()` deletes a group, and its members lose the roles that they had through it. When the environment has no such group, the call throws a `NotFoundException`:
+
+```php
+use Permit\Exception\NotFoundException;
+
+try {
+    $permit->groups()->delete('support');
+    echo 'Deleted the group', PHP_EOL;
+} catch (NotFoundException) {
+    echo 'The environment has no such group', PHP_EOL;
+}
+```
+
+When the group is the last one of its resource type, the Permit API also deletes the role `member` of the type, with the permissions that you gave it. The next `create()` makes the role again, without permissions.
+
+## Errors of the group methods \{#errors}
+
+| Exception | Cause |
+|---|---|
+| `NotFoundException` | The environment doesn't have a group, user, role, resource, or tenant that the call names. |
+| `ConflictException` | The group exists already, the group has joined the other one already, or the resource instance is in another tenant. |
+| `ValidationException` | A field failed validation. `$e->errors` lists the fields. |
+| `\InvalidArgumentException` | The group or the user is blank, or has a character that a URL path can't hold, such as `/`. The SDK sends no request. |
+| `UnauthorizedException`, `ForbiddenException` | The API key is invalid, or has no access to the environment. |
+
+The SDK sends `joinGroup()` again only when the Permit API refused the request with status 429. After a lost reply, read `listChildren()` to see whether the group joined. [Errors and retries](/sdk/php/errors-and-retries) describes the exceptions and the retry rules.
+
+## Related pages
+
+- [Groups API](/api/rebac/groups)
+- [Assign a resource role to a user with the PHP SDK](/sdk/php/user/assign-resource-role)
+- [Manage resource instances with the PHP SDK](/sdk/php/resource-instance/resource-instances)
+- [Role derivation in ReBAC](/how-to/build-policies/rebac/overview#role-derivation)

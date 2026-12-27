@@ -1,0 +1,350 @@
+---
+title: Relationship tuples with the Erlang SDK
+sidebar_label: Relationship tuples
+description: "Reference for permitio_relationship_tuples in the Erlang SDK, which links two resource instances with a relation, lists the links, and deletes them."
+---
+
+A relationship tuple links two objects with a relation, such as "the folder `finance` is the parent of the document `budget`". This reference is for Erlang and Elixir developers who keep the relationships of a relationship-based access control (ReBAC) policy in Permit.io in step with the data of their application.
+
+A tuple alone gives nobody access. It gives access together with a [role derivation](/sdk/erlang/resource/resource-roles-and-relations#role-derivations), such as "a viewer of a folder is a viewer of each document in it".
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client). The examples use the resources `folder` and `document`, with the relation `parent` between them. [Create a resource with roles and relations](/sdk/erlang/resource/create#roles-and-relations) shows how to define them.
+
+## Functions of `permitio_relationship_tuples` \{#functions}
+
+| Function | What it does |
+|---|---|
+| [`permitio_relationship_tuples:create/2`](#create) | Links two instances. |
+| [`permitio_relationship_tuples:list/2`, `permitio_relationship_tuples:all/2`](#list) | Read one page of the tuples, or all of them. |
+| [`permitio_relationship_tuples:list_detailed/2`, `permitio_relationship_tuples:all_detailed/2`](#list-with-details) | Read tuples with the details of both instances, the relation, and the tenant. |
+| [`permitio_relationship_tuples:delete/2`](#delete) | Removes the link between two instances. |
+| [`permitio_relationship_tuples:bulk_create/2`, `permitio_relationship_tuples:bulk_delete/2`](#bulk) | Create or delete up to 1,000 tuples in one request. |
+
+The four functions that read lists also exist without the `Options` parameter. There is no function to read or to update a single tuple: list with a filter, or delete the tuple and create another one.
+
+## Parts of a relationship tuple \{#parts-of-a-tuple}
+
+Read a tuple as a sentence: the subject is the relation of the object.
+
+| Field | Example | Description |
+|---|---|---|
+| `subject` | `~"folder:finance"` | The instance that has the relation. |
+| `relation` | `~"parent"` | The key of a relation that the resource of the object has. |
+| `object_key` | `~"document:budget"` | The instance that the subject has the relation to. |
+
+An instance is written as the key of its resource and its own key with a colon between them, or as its ID. In the options of a list, the object is called `object`.
+
+## Create a relationship tuple \{#create}
+
+`permitio_relationship_tuples:create/2` links two instances. If the link exists already, the call returns it, and isn't an error:
+
+```erlang
+-spec create(permitio:client(), permitio_models:relationship_tuple_create()) ->
+    {ok, permitio_models:relationship_tuple_read()} | {error, permitio:error()}.
+```
+
+The second parameter is a map with the three [parts of a tuple](#parts-of-a-tuple), which are required, and the field `tenant`. Permit creates an instance that doesn't exist, if you name it by its key and not by its ID. `tenant` is the key or the ID of the tenant for the new instances:
+
+| Instances that exist | What to do with `tenant` |
+|---|---|
+| Neither | Required. Permit creates both in this tenant. |
+| One of the two | Leave it out, or give the tenant of the one that exists. Permit creates the other there. |
+| Both | Leave it out. Permit doesn't use it. |
+
+Both instances have to be in one tenant. If they aren't, the call fails.
+
+This module puts the new document `forecast` into the folder `finance`:
+
+```erlang
+-module(add_to_folder).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Link = #{
+        subject => ~"folder:finance",
+        relation => ~"parent",
+        object_key => ~"document:forecast",
+        tenant => ~"acme-corp"
+    },
+    case permitio_relationship_tuples:create(Permit, Link) of
+        {ok, #{subject := Folder, object_key := Document, tenant := Tenant}} ->
+            io:format("~ts has ~ts in ~ts~n", [Folder, Document, Tenant]);
+        {error, #{message := Message}} ->
+            io:format("the tuple was not created: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/add_to_folder.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "add_to_folder:run()."
+```
+
+```text
+folder:finance has document:forecast in acme-corp
+```
+
+The module prints the same line when you run it again.
+
+## Example: check access through a relationship \{#check-access}
+
+`sam@permit.io` is a viewer of the folder `finance`, and a viewer of a folder is a viewer of each document in it. This code asks the policy decision point (PDP) about a document in the folder, and about one that isn't in it:
+
+```erlang
+Print = fun(Key) ->
+    Document = #{type => ~"document", key => Key, tenant => ~"acme-corp"},
+    case permitio:check(my_permit, ~"sam@permit.io", ~"read", Document) of
+        {ok, true} -> io:format("sam@permit.io can read ~ts~n", [Key]);
+        {ok, false} -> io:format("sam@permit.io can't read ~ts~n", [Key]);
+        {error, #{message := Message}} -> io:format("no access to ~ts: ~ts~n", [Key, Message])
+    end
+end,
+lists:foreach(Print, [~"budget", ~"salaries"]).
+```
+
+```text
+sam@permit.io can read budget
+sam@permit.io can't read salaries
+```
+
+If the PDP can't be reached, the check returns an error, and the code gives no access. For checks, see [Check permissions with the Erlang SDK](/sdk/erlang/permission-checks).
+
+## List relationship tuples \{#list}
+
+`permitio_relationship_tuples:list/2` reads one page of the tuples, and `permitio_relationship_tuples:all/2` returns an iterator over all of them:
+
+```erlang
+-spec list(permitio:client(), list_options()) ->
+    {ok, permitio_pages:page(permitio_models:relationship_tuple_read())}
+    | {error, permitio:error()}.
+-spec all(permitio:client(), list_options()) ->
+    permitio_pages:iterator(permitio_models:relationship_tuple_read()).
+```
+
+### List options \{#list-options}
+
+| Option | Type | Default | Finds the tuples |
+|---|---|---|---|
+| `subject` | `binary()` | None | With this subject, such as `~"folder:finance"`, or its ID. |
+| `subject_type` | `binary()` | None | Whose subject is an instance of this resource, such as `~"folder"`. |
+| `relation` | `binary()` | None | With this relation, by the key or the ID. |
+| `object` | `binary()` | None | With this object, such as `~"document:budget"`, or its ID. |
+| `object_type` | `binary()` | None | Whose object is an instance of this resource, such as `~"document"`. |
+| `tenant` | `binary()` | None | In this tenant, by the key or the ID. |
+| `page` | `pos_integer()` | 1 | The number of the page, from 1. `permitio_relationship_tuples:all/2` starts there. |
+| `per_page` | `pos_integer()` | 30, and 100 for `permitio_relationship_tuples:all/2` | How many items a page has, up to 100. |
+
+A tuple has to match every option. An option with an unknown name, a value of another type, or an empty value is an error. An instance, a relation, a resource, or a tenant that doesn't exist gives an empty list, and no error.
+
+### Example: list the documents in a folder \{#list-of-a-folder}
+
+```erlang
+Options = #{
+    subject => ~"folder:finance", relation => ~"parent", object_type => ~"document"
+},
+Iterator = permitio_relationship_tuples:all(my_permit, Options),
+{ok, Tuples} = permitio_pages:to_list(Iterator),
+[io:format("~ts~n", [Document]) || #{object_key := Document} <- Tuples].
+```
+
+```text
+document:budget
+document:forecast
+```
+
+`total_count` in a page of `permitio_relationship_tuples:list/2` is `null`. To count tuples, read `total_count` from `permitio_relationship_tuples:list_detailed/2` with `per_page => 1`. For the ways to read a list, see [Lists and pagination in the Erlang SDK](/sdk/erlang/lists-and-pagination).
+
+### `relationship_tuple_read()` fields \{#tuple-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `binary()` | The ID of the tuple. |
+| `subject`, `subject_id` | `binary()` | The subject as `<resource>:<key>`, and its ID. |
+| `relation`, `relation_id` | `binary()` | The key and the ID of the relation. |
+| `object_key` | `binary()` | The object as `<resource>:<key>`. |
+| `object_id` | `binary()` or `null` | The ID of the object. |
+| `tenant`, `tenant_id` | `binary()` | The key and the ID of the tenant of both instances. |
+| `organization_id`, `project_id`, `environment_id` | `binary()` | The IDs of the organization, the project, and the environment that the tuple belongs to. |
+| `created_at`, `updated_at` | `binary()` | The times when the tuple was created and last changed, in the ISO 8601 format. |
+
+## List relationship tuples with details \{#list-with-details}
+
+`permitio_relationship_tuples:list_detailed/2` and `permitio_relationship_tuples:all_detailed/2` take the same options. Each item is a `relationship_tuple_detailed_read()` map, which has the [fields of a tuple](#tuple-fields) and four more. Each of the four can be `null`:
+
+| Field | Its fields |
+|---|---|
+| `subject_details`, `object_details` | `key`, `resource`, `tenant`, and the hidden `attributes` of the instance. |
+| `relation_details` | `key`, `name`, and `description` of the relation. |
+| `tenant_details` | `key`, `name`, `description`, and the hidden `attributes` of the tenant. |
+
+This code prints the documents in the folder with their classification, in one request:
+
+```erlang
+Options = #{subject => ~"folder:finance"},
+{ok, #{items := Tuples, total_count := Count}} =
+    permitio_relationship_tuples:list_detailed(my_permit, Options),
+io:format("~b tuples~n", [Count]),
+[
+    io:format("~ts is ~ts~n", [Key, maps:get(~"classification", Attributes(), ~"unclassified")])
+ || #{object_details := #{key := Key, attributes := Attributes}} <- Tuples
+].
+```
+
+```text
+1 tuples
+budget is internal
+```
+
+`attributes` is a hidden value, so the code calls it. A hidden value is a function without arguments, so that a print, a log, or a crash report doesn't show the data. Call the function to read the value, or open all the values of a reply with `permitio:reveal/1`.
+
+## Delete a relationship tuple \{#delete}
+
+`permitio_relationship_tuples:delete/2` removes the link between two instances. The instances stay:
+
+```erlang
+-spec delete(permitio:client(), permitio_models:relationship_tuple_delete()) ->
+    ok | {error, permitio:error()}.
+```
+
+The second parameter is a map with `subject`, `relation`, and `object_key`, which are all required. `relation` is the key of the relation, and not its ID.
+
+:::warning
+Users lose the access that a role derivation gave them through the link.
+:::
+
+```erlang
+Link = #{
+    subject => ~"folder:finance", relation => ~"parent", object_key => ~"document:budget"
+},
+ok = permitio_relationship_tuples:delete(my_permit, Link),
+{ok, #{items := Tuples}} =
+    permitio_relationship_tuples:list(my_permit, #{object => ~"document:budget"}),
+io:format("~b links to document:budget~n", [length(Tuples)]).
+```
+
+```text
+0 links to document:budget
+```
+
+The PDP gets the deletion after the call returns, so for a short time a check can still allow what the link allowed. This call can't wait for the PDP.
+
+If both instances exist but the tuple doesn't, the call returns `ok` and does nothing. If an instance or the relation doesn't exist, it returns an error of the kind `not_found`.
+
+To move a document to another folder, create the new tuple first, and then delete the old one. In between, the viewers of both folders have access. With the other order, neither have it.
+
+## Create or delete many tuples \{#bulk}
+
+`permitio_relationship_tuples:bulk_create/2` and `permitio_relationship_tuples:bulk_delete/2` take a list of 1 to 1,000 maps, with the same fields as `create/2` and `delete/2`:
+
+```erlang
+Link = fun(Key) ->
+    #{
+        subject => ~"folder:finance",
+        relation => ~"parent",
+        object_key => <<"document:", Key/binary>>
+    }
+end,
+Links = [Link(Key) || Key <- [~"plan-2026", ~"plan-2027"]],
+ok = permitio_relationship_tuples:bulk_create(my_permit, Links),
+{ok, #{total_count := Count}} =
+    permitio_relationship_tuples:list_detailed(my_permit, #{subject => ~"folder:finance"}),
+io:format("~b documents in the folder~n", [Count]),
+ok = permitio_relationship_tuples:bulk_delete(my_permit, Links).
+```
+
+```text
+3 documents in the folder
+```
+
+- **Creating** keeps the tuples that exist already. If the Permit API returns an error, it has created none of them. If neither instance of a tuple exists, `tenant` is required, and has to be the key of the tenant, not its ID.
+- **Deleting** skips a tuple that doesn't exist, if both its instances do. If one tuple names an instance or a relation that doesn't exist, the call returns `not_found` and deletes nothing.
+
+See [Bulk relationship tuples](/sdk/erlang/bulk-operations#bulk-relationship-tuples) for longer lists.
+
+## Example: create a tuple from Elixir \{#elixir}
+
+```elixir
+link = %{
+  subject: "folder:finance",
+  relation: "parent",
+  object_key: "document:forecast"
+}
+
+case :permitio_relationship_tuples.create(:my_permit, link) do
+  {:ok, tuple} -> IO.puts("#{tuple.object_key} is in #{tuple.subject}")
+  {:error, %{message: message}} -> IO.puts("the tuple was not created: #{message}")
+end
+```
+
+```text
+document:forecast is in folder:finance
+```
+
+## Wait until the policy decision point has the tuple \{#wait-for-the-pdp}
+
+A policy decision point (PDP) gets each change from Permit after the call returns, so a permission check right after `permitio_relationship_tuples:create/2` can miss the tuple. A PDP container can hold its reply until it has the tuple. Start the client with `facts_via_pdp`, and make the call with a view that `permitio:wait_for_sync/2` returns:
+
+```erlang
+{ok, _} = permitio:start_link(#{
+    name => my_permit,
+    pdp_url => ~"http://localhost:7766",
+    facts_via_pdp => true
+}),
+View = permitio:wait_for_sync(my_permit, {5000, fail}),
+{ok, #{object_key := Document}} = permitio_relationship_tuples:create(View, #{
+    subject => ~"folder:finance", relation => ~"parent", object_key => ~"document:forecast"
+}),
+io:format("the PDP has the parent of ~ts~n", [Document]).
+```
+
+```text
+the PDP has the parent of document:forecast
+```
+
+The PDP waits up to 5,000 milliseconds. With `fail`, the call returns an error when that time is over, although Permit has made the change. With `ignore`, the call succeeds. The Cloud PDP doesn't serve these calls. See [Send facts through the PDP](/sdk/erlang/configuration#facts-via-pdp). Only `create/2` can wait. With the view, every other function of the module returns an error of the kind `invalid_argument` and sends no request.
+
+## Errors for relationship tuples \{#errors}
+
+If a call fails, it returns `{error, Error}`. `Error` is a map with the `kind` of the error and a `message` for your log:
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `not_found` | 404 | The two resources don't have this relation. For a delete, also if one of the instances doesn't exist. |
+| `api` | 400 | The Permit API refused the tuple, for example because the two instances are in different tenants, or because neither exists and the tuple has no `tenant`. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | A map has no required field, has a field with an unknown name, or has a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats every call of this module up to 3 times after status 429, 500, 502, 503, or 504, and after a lost connection. That is safe for `create/2` too, because it returns the tuple that exists. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Common mistakes with relationship tuples \{#common-mistakes}
+
+The object of a tuple is the field `object_key`. This code prints the error for a map with `object`:
+
+```erlang
+{error, #{kind := invalid_argument, message := Message}} =
+    permitio_relationship_tuples:create(my_permit, #{
+        subject => ~"folder:finance", relation => ~"parent", object => ~"document:budget"
+    }),
+io:format("~ts~n", [Message]).
+```
+
+```text
+create_relationship_tuple: tuple has no field object
+```
+
+- **The subject and the object the wrong way round.** For the relation `parent` of the resource `document`, the document is the object. With the folder as the object, the call returns `not_found`, because `folder` has no such relation.
+- **A user as the subject.** A tuple links two resource instances. To link a user and an object, [assign a role on the instance](/sdk/erlang/user/assign-resource-role).
+- **A typing error in a key.** The call creates an instance with the wrong key, and returns no error. If the objects have to exist, read them with [`permitio_resource_instances:get/2`](/sdk/erlang/resource-instance/resource-instances#get) first.
+- **A tuple without a role derivation.** Nobody gets access from the tuple alone. Add the [role derivation](/sdk/erlang/resource/resource-roles-and-relations#role-derivations) to the policy.
+
+## Related functions \{#related}
+
+- [Resource instances with the Erlang SDK](/sdk/erlang/resource-instance/resource-instances)
+- [Resource roles and relations with the Erlang SDK](/sdk/erlang/resource/resource-roles-and-relations)
+- [Bulk operations with the Erlang SDK](/sdk/erlang/bulk-operations)
+- [Building ReBAC policies](/how-to/build-policies/rebac/building-rebac-policies)

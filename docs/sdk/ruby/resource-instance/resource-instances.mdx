@@ -1,0 +1,396 @@
+---
+title: Manage resource instances with the Ruby SDK
+sidebar_label: Resource instances
+description: "Create, get, list, search, update, and delete resource instances with permit.resource_instances in the Ruby SDK, and wait until the PDP has a change."
+---
+
+A resource instance is one object of a resource in a tenant, such as the document `budget` of the resource `document` in the tenant `acme-corp`. This reference is for Ruby developers who keep resource instances in Permit.io in step with their application data. It describes version 1 of the `permit-sdk` gem.
+
+Relationship-based access control (ReBAC) policies need the instances, because users have roles on them and relationships connect them. Attribute-based access control (ABAC) policies can use the attributes that Permit stores for an instance. A policy with role-based access control (RBAC) alone needs no instances.
+
+`permit.resource_instances` has these methods:
+
+| Method | Effect |
+|---|---|
+| [`create`](#create-a-resource-instance) | Creates one instance. |
+| [`get`](#get-a-resource-instance) | Reads one instance. |
+| [`list`, `all`](#list-resource-instances) | Read one page of instances, or all pages. |
+| [`list_detailed`, `all_detailed`](#list-with-relationships) | Read instances with their relationships, and count them. |
+| [`update`](#update-a-resource-instance) | Replaces the attributes of one instance. |
+| [`delete`](#delete-a-resource-instance) | Deletes one instance. |
+| [`bulk_replace`, `bulk_delete`](#many-instances) | Create or replace, or delete, many instances in one request. |
+| [`wait_for_sync`](#wait-for-the-pdp) | Returns a copy of the service that waits until the policy decision point (PDP) has the change. |
+
+The resource and the tenant must exist first. See [Create a resource](/sdk/ruby/resource/create) and [Create a tenant](/sdk/ruby/tenant/create).
+
+## Name a resource instance \{#identify-an-instance}
+
+`get`, `update`, and `delete` take one string, in one of two forms:
+
+- **With the resource:** `<resource key>:<instance key>`, such as `document:budget`
+- **By ID:** the UUID that Permit gave the instance, which is `id` of the result
+
+The key alone, such as `budget`, doesn't name an instance, because two resources can have instances with the same key. This function builds the first form from an object of your application:
+
+```ruby
+def permit_name(resource, record_id) = "#{resource}:#{record_id}"
+
+instance = permit.resource_instances.get(permit_name('document', 'budget'))
+puts instance.key
+```
+
+```text
+budget
+```
+
+## Create a resource instance \{#create-a-resource-instance}
+
+`permit.resource_instances.create(key:, resource:, tenant:, attributes:)`
+
+Pass the fields as keywords, or as one hash in braces, but not both. The method returns a `Permit::Models::ResourceInstanceRead`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | String | Yes | The key of the instance, unique in the resource. Use the ID that the object has in your database. A key holds ASCII letters, digits, `-`, and `_`. You can't change the key later. |
+| `resource` | String | Yes | The key of the resource, such as `document`. |
+| `tenant` | String | Yes | The key of the tenant that the instance belongs to. An instance can't move to another tenant. |
+| `attributes` | Hash | No | The attributes that ABAC policies evaluate. `nil` raises an `ArgumentError`. |
+
+The example creates the document `roadmap`. Set `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new
+
+instance = permit.resource_instances.create(
+  key: 'roadmap',
+  resource: 'document',
+  tenant: 'acme-corp',
+  attributes: { classification: 'internal', pages: 12 }
+)
+
+puts "#{instance.resource}:#{instance.key} in #{instance.tenant}"
+puts instance.attributes['classification']
+```
+
+```text
+document:roadmap in acme-corp
+internal
+```
+
+A key is a string, so turn a number from your database into text: `key: document.id.to_s`. An integer raises an `ArgumentError`.
+
+### Attribute values \{#attribute-values}
+
+An attribute value is text, a number, `true`, `false`, `nil`, an array, or a hash. The client doesn't turn other objects into text for you:
+
+- **Times.** A `Time` or a `Date` raises an `ArgumentError`. Send `time.iso8601`.
+- **Large numbers.** The Permit API takes numbers from -2^63 to 2^64-1. Send a larger number as text.
+- **Names.** The names of the attributes in the result are strings, also if you sent them as symbols.
+
+[Define the attributes on the resource](/sdk/ruby/resource/create#create-an-attribute) too, so that you can use them in the conditions of a resource set.
+
+### Create an instance that may exist \{#existing-instance}
+
+`create` raises a `Permit::ConflictError` when the resource already has an instance with the key. Rescue the error if your code can run twice for the same object:
+
+```ruby
+begin
+  permit.resource_instances.create(key: 'budget', resource: 'document', tenant: 'acme-corp')
+  puts 'Created'
+rescue Permit::ConflictError
+  instance = permit.resource_instances.get('document:budget')
+  puts "Exists already in #{instance.tenant}"
+end
+```
+
+```text
+Exists already in acme-corp
+```
+
+To store the attributes whether the instance exists or not, use [`bulk_replace`](#many-instances) with one instance.
+
+Two other calls create a missing instance too: [`permit.relationship_tuples.create`](/sdk/ruby/relationship-tuple/relationship-tuples#create-a-relationship-tuple), and [`permit.users.assign_role`](/sdk/ruby/user/assign-resource-role#create-the-instance) with `resource_instance:` and `tenant:`. The new instance has no attributes.
+
+## Get a resource instance \{#get-a-resource-instance}
+
+`permit.resource_instances.get(instance)` reads one instance, and raises a `Permit::NotFoundError` when it doesn't exist:
+
+```ruby
+%w[document:budget document:payroll].each do |name|
+  instance = permit.resource_instances.get(name)
+  puts "#{name}: #{instance.attributes.map { |key, value| "#{key}=#{value}" }.join(', ')}"
+rescue Permit::NotFoundError
+  puts "#{name}: not found"
+end
+```
+
+```text
+document:budget: classification=internal, pages=12
+document:payroll: not found
+```
+
+### Fields of a resource instance \{#instance-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `key` | String | The key of the instance, without the resource. |
+| `id` | String | The ID that Permit gave the instance, a UUID. |
+| `resource`, `resource_id` | String | The key and the ID of the resource. |
+| `tenant`, `tenant_id` | String | The key and the ID of the tenant. |
+| `attributes` | Hash | The attributes, with strings as names. `{}` for an instance without attributes. |
+| `created_at`, `updated_at` | Time | When the instance was created and last changed, in UTC. |
+| `organization_id`, `project_id`, `environment_id` | String | The IDs of the organization, the project, and the environment. |
+
+The object can't be changed. `to_h` returns all the fields as a hash. `inspect` hides the values of the attributes, so they don't end up in a log by accident.
+
+## List resource instances \{#list-resource-instances}
+
+`permit.resource_instances.all(resource:, search:, tenant:, page: 1, per_page: nil)` reads every page when a loop gets there. `permit.resource_instances.list` takes the same parameters and returns one page. All parameters are optional:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `resource:` | String | No filter | Only instances of this resource, by its key or ID. |
+| `tenant:` | String | No filter | Only instances in this tenant, by its key or ID. |
+| `search:` | String or array of strings | No filter | Only instances whose key contains one of the texts, in upper or lower case, or whose ID is one of them. At most 25 texts. |
+| `page:` | Integer | `1` | The page to read, from 1. For `all`, the first page to read. |
+| `per_page:` | Integer | 30 for `list`, 100 for `all` | The number of instances on a page, at most 100. |
+
+An instance has to match all the filters that you pass:
+
+```ruby
+permit.resource_instances.create(key: 'roadmap', resource: 'document', tenant: 'globex')
+
+permit.resource_instances.all(resource: 'document', tenant: 'acme-corp').each do |instance|
+  puts "acme-corp: #{instance.key}"
+end
+
+permit.resource_instances.all(search: %w[ROAD fin]).each do |instance|
+  puts "search: #{instance.resource}:#{instance.key}"
+end
+```
+
+```text
+acme-corp: budget
+search: folder:finance
+search: document:roadmap
+```
+
+- **The key alone.** `search:` compares with the key, and not with the form `document:budget`. Filter by `resource:` for the resource.
+- **Attributes.** The lists have no filter for attributes of instances. To ask which instances a user can act on, use [`permit.filter_objects`](/sdk/ruby/permission-checks#filter-objects).
+- **Empty filters.** A filter that is `nil`, `''`, or `[]` raises an `ArgumentError`, because without the filter the call would list the instances of all tenants. See [Filter a list](/sdk/ruby/lists-and-pagination#blank-filters).
+
+### List resource instances with their relationships \{#list-with-relationships}
+
+`permit.resource_instances.all_detailed` and `list_detailed` take the same parameters. Each item also has `relationships`, the relationship tuples in which the instance is the subject or the object, with `subject`, `relation`, and `object_key`:
+
+```ruby
+permit.resource_instances.all_detailed(tenant: 'acme-corp').each do |instance|
+  puts "#{instance.resource}:#{instance.key}"
+  instance.relationships.each do |tuple|
+    puts "  #{tuple.subject} #{tuple.relation} #{tuple.object_key}"
+  end
+end
+```
+
+```text
+document:budget
+  folder:finance parent document:budget
+folder:finance
+  folder:finance parent document:budget
+```
+
+`search:` works differently here: it finds only equal keys or IDs, for at most 100 values. This code reads three documents by their keys in one request, and tells which one is missing:
+
+```ruby
+keys = %w[budget payroll]
+found = permit.resource_instances.all_detailed(resource: 'document', search: keys).map(&:key)
+
+puts "Found: #{found.join(', ')}"
+puts "Missing: #{(keys - found).join(', ')}"
+```
+
+```text
+Found: budget
+Missing: payroll
+```
+
+### Count resource instances \{#count}
+
+A page of `list` has no `total_count`. A page of `list_detailed` has one, so ask for a page with one item:
+
+```ruby
+page = permit.resource_instances.list_detailed(tenant: 'acme-corp', per_page: 1)
+puts page.total_count
+```
+
+```text
+2
+```
+
+## Update a resource instance \{#update-a-resource-instance}
+
+`permit.resource_instances.update(instance, attributes:)` replaces the attributes of an instance, and returns the instance after the change. Attributes are the only thing that can change.
+
+:::warning The new attributes replace all the old ones
+`update` removes every attribute that your hash doesn't name. An ABAC policy that depends on a removed attribute can deny users who had access, or match users who didn't.
+:::
+
+To change one attribute, read the instance and merge the change:
+
+```ruby
+instance = permit.resource_instances.get('document:budget')
+attributes = instance.attributes.merge('classification' => 'public')
+
+updated = permit.resource_instances.update('document:budget', attributes: attributes)
+puts updated.attributes.keys.join(', ')
+puts updated.attributes['classification']
+```
+
+```text
+classification, pages
+public
+```
+
+Use strings as names in `merge`, because the stored names are strings. With `classification: 'public'`, the hash would have the name twice, as a string and as a symbol. If two processes change the same instance at the same time, the last call wins, and the change of the other is lost.
+
+`attributes: nil` and `attributes: {}` remove all the attributes:
+
+```ruby
+updated = permit.resource_instances.update('document:budget', attributes: nil)
+puts updated.attributes.size
+```
+
+```text
+0
+```
+
+## Delete a resource instance \{#delete-a-resource-instance}
+
+`permit.resource_instances.delete(instance)` deletes an instance and returns `nil`.
+
+:::warning You can't restore a deleted instance
+`delete` also deletes the relationship tuples of the instance and the roles that users have on it. An instance that you create later with the same key starts without them.
+:::
+
+In this example, John has a role on the document `budget`, and the document is in a folder:
+
+```ruby
+permit.users.assign_role('john@permit.io', role: 'reader', resource_instance: 'document:budget')
+
+permit.resource_instances.delete('document:budget')
+
+puts permit.relationship_tuples.all(subject: 'folder:finance').count
+puts permit.users.get_assigned_roles('john@permit.io').map(&:role).join(', ')
+```
+
+The relationship and the role `reader` are gone. John's role `editor` is a role in the tenant, so it stays:
+
+```text
+0
+editor
+```
+
+A PDP can still allow a user on the instance for a moment after `delete` returns, until the change reaches it.
+
+`delete` raises a `Permit::NotFoundError` when there is no such instance, so a mistyped name doesn't go unnoticed. If your code only needs the instance to be gone, for example after you deleted the record in your database, rescue the error:
+
+```ruby
+begin
+  permit.resource_instances.delete('document:payroll')
+rescue Permit::NotFoundError
+  puts 'There was no such instance'
+end
+```
+
+```text
+There was no such instance
+```
+
+## Create, replace, or delete many instances \{#many-instances}
+
+`permit.resource_instances.bulk_replace(instances)` takes an array with the fields of `create`. The call creates the instances that don't exist, and replaces the attributes of the others. An instance that exists loses its attributes if its entry leaves them out, and it stays in its tenant even if the entry names another.
+
+`permit.resource_instances.bulk_delete(instances)` takes an array of names such as `document:budget`, and skips instances that don't exist. If a name has a resource that doesn't exist, the call raises a `Permit::NotFoundError` and deletes nothing:
+
+```ruby
+permit.resource_instances.bulk_replace(
+  [
+    { key: 'budget', resource: 'document', tenant: 'acme-corp',
+      attributes: { classification: 'secret' } },
+    { key: 'roadmap', resource: 'document', tenant: 'acme-corp' }
+  ]
+)
+puts permit.resource_instances.get('document:budget').attributes['classification']
+
+permit.resource_instances.bulk_delete(%w[document:roadmap document:payroll])
+puts permit.resource_instances.all(resource: 'document').map(&:key).join(', ')
+```
+
+```text
+secret
+budget
+```
+
+Both return `nil`, and neither takes the ID of an instance. For the largest number of instances in one call, see [Bulk limits](/how-to/bulk-operations#bulk-limits). For an example that splits a large import, see [Bulk operations with the Ruby SDK](/sdk/ruby/bulk-operations#bulk-resource-instances).
+
+## Wait until the PDP has the instance \{#wait-for-the-pdp}
+
+A PDP gets each change from Permit after the write returns, so a check right after `create` or `update` can use the old data. A container PDP can hold its answer to the write until it has the change. This needs a client with `facts_via_pdp: true`, and `PERMIT_PDP_URL` set to the address of your container.
+
+`permit.resource_instances.wait_for_sync(seconds, policy: nil)` returns a copy of the service that waits:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `seconds` | Integer or Float | Required | The longest wait. The client adds it to the time limit of the call. |
+| `policy:` | Symbol or String | The `sync_policy:` of the client | `:ignore` returns as usual after that time. `:fail` raises a `Permit::ApiError` with status 424. Permit made the change in both cases. |
+
+This example creates a document, gives John the role `reader` on it, and checks two users:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(facts_via_pdp: true)
+
+permit.resource_instances.wait_for_sync(5, policy: :fail).create(
+  key: 'roadmap', resource: 'document', tenant: 'globex'
+)
+permit.users.wait_for_sync(5, policy: :fail).assign_role(
+  'john@permit.io', role: 'reader', resource_instance: 'document:roadmap'
+)
+
+roadmap = { type: 'document', key: 'roadmap', tenant: 'globex' }
+%w[john@permit.io sam@permit.io].each do |user|
+  puts "#{user}: #{permit.check(user, 'read', roadmap) ? 'allowed' : 'denied'}"
+rescue Permit::Error
+  puts "#{user}: no access, because the check failed"
+end
+```
+
+```text
+john@permit.io: allowed
+sam@permit.io: denied
+```
+
+Only `create` and `update` can wait. Every other method of the copy raises a `Permit::StateError`, and so does `wait_for_sync` on a client without `facts_via_pdp: true`. After a `delete` or a bulk call, a check can use the old data until the change reaches the PDP. The Cloud PDP can't wait. See [Facts through the PDP](/sdk/ruby/configuration#facts-via-pdp).
+
+## Errors of `permit.resource_instances` \{#errors}
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | A required field is missing, a value has the wrong type, a field name doesn't exist, or the name of the instance is `nil`, blank, or holds a `/`. The client sends nothing. |
+| `Permit::StateError` | The client or the method can't wait for the PDP. The client sends nothing. |
+| `Permit::NotFoundError` | Status 404: `get`, `update`, or `delete` found no such instance, or `create` and the bulk methods name a resource or a tenant that doesn't exist. |
+| `Permit::ConflictError` | Status 409: the resource already has an instance with the key that `create` sent. |
+| `Permit::ValidationError` | Status 422: a field failed the validation of the API, such as a key with a space, the name of an instance is a key without its resource, such as `budget`, or `per_page:` of a list is above 100. |
+| `Permit::UnauthorizedError`, `Permit::ForbiddenError` | Status 401 or 403: the API key is wrong, or it has no access to the environment. |
+
+The client sends `create` and `update` again only after status 429. After a server error or a lost connection, the change can be made already, so read the instance before you repeat the call. The client repeats all the other methods after status 429, 500, 502, 503, or 504, and after a lost connection. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+
+## Related pages
+
+- [Manage relationship tuples with the Ruby SDK](/sdk/ruby/relationship-tuple/relationship-tuples)
+- [Assign a resource role to a user with the Ruby SDK](/sdk/ruby/user/assign-resource-role)
+- [Bulk operations with the Ruby SDK](/sdk/ruby/bulk-operations)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)

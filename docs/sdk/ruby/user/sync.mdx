@@ -1,0 +1,143 @@
+---
+sidebar_position: 1
+title: Sync a user with the Ruby SDK
+sidebar_label: Sync
+description: "Create or update a user's identity and attributes in Permit.io with permit.users.sync in the Ruby SDK when the user signs up or signs in."
+---
+
+`permit.users.sync` creates a user in the Permit.io environment that your API key belongs to, or updates the user if the key already exists. Call the method from your backend when a user signs up or signs in, so that `permit.check` can evaluate checks for that user. This reference is for Ruby backend developers who connect their authentication flow to Permit. It describes version 1 of the `permit-sdk` gem. For the full sync workflow, see [Sync users](/how-to/sync-users).
+
+## Prerequisites
+
+- Install the `permit-sdk` gem, as [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby) shows. Set `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key).
+
+## Parameters \{#parameters}
+
+`permit.users.sync(key:, email:, first_name:, last_name:, attributes:, role_assignments:)`
+
+Pass the fields as keywords, or as one hash in braces with symbol or string keys.
+
+### User fields \{#hash-payload}
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | String | Yes | Unique identifier of the user in the environment. Use ASCII letters, digits, `@`, `+`, `-`, `.`, `_`, or a vertical bar. Pass the same key to `permit.check`. If you use the email as the key, confirm the email first. Otherwise a visitor can sign up with the email of somebody else, and gets that person's access. |
+| `email` | String | No | Email of the user. |
+| `first_name` | String | No | First name of the user. |
+| `last_name` | String | No | Last name of the user. |
+| `attributes` | Hash | No | User attributes that attribute-based access control (ABAC) policies can evaluate. They replace all stored attributes of the user. |
+| `role_assignments` | Array of hashes | No | Roles to add, each with `role` and a `tenant`, a `resource_instance`, or both. The user keeps the roles that aren't in the list. |
+
+A field that you leave out keeps its stored value, and so does an `email` or a name that is `nil`. To clear one of these fields, use [`permit.users.update`](/sdk/ruby/user/update). A blank key, or a field name that doesn't exist, raises an `ArgumentError`, and the client sends nothing.
+
+## Example \{#implementation}
+
+Replace the sample values with your user's data. Save the file as `sync.rb` and run `bundle exec ruby sync.rb`:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new
+result = permit.users.sync(
+  key: 'jane@permit.io',
+  email: 'jane@permit.io',
+  first_name: 'Jane',
+  last_name: 'Doe',
+  attributes: { age: 26 }
+)
+puts result.user.key
+puts result.created? ? 'Created' : 'Updated'
+```
+
+The first run creates the user, and prints:
+
+```text
+jane@permit.io
+Created
+```
+
+A second run prints `Updated`.
+
+## Return value \{#return-value}
+
+`permit.users.sync` returns a `Permit::UserSyncResult`:
+
+| Method | Returns |
+|---|---|
+| `user` | The stored user, with a method for each field, such as `key`, `email`, and `attributes`. [Get a user](/sdk/ruby/user/get#user-fields) lists the fields. |
+| `created?` | `true` if the call created the user, and `false` if it updated the user. |
+
+The client sends the request again after a lost reply, and `created?` can then be `false` for a user that the first request created. Don't use `created?` alone to decide whether to assign a role. Assign the role in each case, because `permit.users.assign_role` succeeds when the user already has it.
+
+## Add a role in the same request \{#roles}
+
+`role_assignments:` adds roles to the ones that the user has:
+
+```ruby
+permit.users.sync(
+  key: 'john@permit.io',
+  role_assignments: [{ role: 'viewer', tenant: 'globex' }]
+)
+
+permit.users.get('john@permit.io').roles.each { |held| puts "#{held.role} in #{held.tenant}" }
+```
+
+```text
+editor in acme-corp
+viewer in globex
+```
+
+## Change roles after a sync \{#change-roles-after-a-sync}
+
+`permit.users.sync` never removes a role. Assign and remove roles with `assign_role` and `unassign_role`:
+
+```ruby
+permit.users.assign_role('john@permit.io', role: 'viewer', tenant: 'acme-corp')
+permit.users.unassign_role('john@permit.io', role: 'editor', tenant: 'acme-corp')
+```
+
+You can also change roles in the [Permit dashboard](/how-to/sync-users#via-the-user-management-screen).
+
+## Check a user right after the sync \{#check-after-sync}
+
+The PDP gets a synced user from Permit a moment after `sync` returns, and a check in that moment can deny. With a [container PDP](/sdk/ruby/configuration#pdp), send the call through the PDP and wait until it has the user:
+
+```ruby
+permit = Permit::Client.new(facts_via_pdp: true, wait_for_sync: 5, sync_policy: :fail)
+
+permit.users.sync(key: 'jane@permit.io', email: 'jane@permit.io')
+permit.users.assign_role('jane@permit.io', role: 'viewer', tenant: 'acme-corp')
+
+document = { type: 'document', tenant: 'acme-corp' }
+puts "read: #{permit.check('jane@permit.io', 'read', document)}"
+puts "delete: #{permit.check('jane@permit.io', 'delete', document)}"
+```
+
+```text
+read: true
+delete: false
+```
+
+The example assigns the role in a call of its own. A role in `role_assignments:` can reach the PDP later than the user, and `sync` waits only for the user.
+
+## Errors \{#errors}
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | `key` is missing, blank, or holds a `/`, a field has the wrong type, or a field name doesn't exist. The client sends nothing. |
+| `Permit::ConflictError` | Status 409: a role assignment names a resource instance that belongs to another tenant. |
+| `Permit::NotFoundError` | Status 404: a role, a tenant, or a resource of a role assignment doesn't exist. |
+| `Permit::ValidationError` | Status 422: a field failed the validation of the API, such as an email that isn't an email address. `errors` lists the fields. |
+| `Permit::UnauthorizedError`, `Permit::ForbiddenError` | Status 401 or 403: the API key is wrong, or it has no access to the environment. |
+
+`sync` is safe to repeat. The client sends it again after status 409, 429, 500, 502, 503, or 504, and after a lost connection. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+
+If a sync at sign-in fails, decide whether the user may go on without it. `permit.check` still decides each request, with the data that Permit has. After a server error or a lost connection, Permit can have stored the change already.
+
+## Related pages
+
+- [Sync users](/how-to/sync-users)
+- [Assign a role to a user with the Ruby SDK](/sdk/ruby/user/assign-role)
+- [Sync many users in one request](/sdk/ruby/bulk-operations#bulk-users)
+- [Manage users and roles with the Ruby SDK](/sdk/ruby/users-and-roles)
+- [Permit Ruby SDK on GitHub](https://github.com/permitio/permit-ruby)

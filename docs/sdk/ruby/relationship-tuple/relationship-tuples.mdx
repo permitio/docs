@@ -1,0 +1,403 @@
+---
+title: Manage relationship tuples with the Ruby SDK
+sidebar_label: Relationship tuples
+description: "Create, list, count, and delete the relationships between resource instances with permit.relationship_tuples in the Ruby SDK, and give access through them."
+---
+
+A relationship tuple connects two resource instances with a relation, such as `folder:finance` `parent` `document:budget`: the folder `finance` is the parent of the document `budget`. This reference is for Ruby developers who keep the relationships of a relationship-based access control (ReBAC) policy in Permit.io in step with their application data. It describes version 1 of the `permit-sdk` gem.
+
+A tuple alone gives nobody access. A role derivation uses the tuple: whoever has a role on the folder gets a role on the documents in it. See [Give access through a relationship](#give-access-through-a-relationship).
+
+`permit.relationship_tuples` has these methods:
+
+| Method | Effect |
+|---|---|
+| [`create`](#create-a-relationship-tuple) | Creates one tuple, and the instances that don't exist. |
+| [`list`, `all`](#list-relationship-tuples) | Read one page of tuples, or all pages. |
+| [`list_detailed`, `all_detailed`](#list-with-details) | Read tuples with the details of the subject, relation, object, and tenant, and count them. |
+| [`delete`](#delete-a-relationship-tuple) | Deletes one tuple. |
+| [`bulk_create`, `bulk_delete`](#many-tuples) | Create or delete many tuples in one request. |
+| [`wait_for_sync`](#wait-for-the-pdp) | Returns a copy of the service that waits until the policy decision point (PDP) has a created tuple. |
+
+A tuple has no key and no method that changes it. To change a relationship, [create the new tuple and delete the old one](#move-an-object).
+
+## Parts of a relationship tuple \{#parts-of-a-tuple}
+
+| Part | Description |
+|---|---|
+| Subject | The resource instance that has the relation to the object, as `<resource key>:<instance key>`, such as `folder:finance`, or its ID. |
+| Relation | The key of a relation that the object's resource defines, such as `parent`. |
+| Object | The other resource instance, such as `document:budget`, or its ID. |
+
+Read a tuple as a sentence: the subject is the relation of the object. `folder:finance` is the `parent` of `document:budget`. The relation must exist on the resource of the object first. See [Create a relation](/sdk/ruby/resource/create#create-a-relation).
+
+In the Ruby SDK, the field for the object is `object_key`, which the Permit API calls `object`. The filters of the lists are `object:` and `object_type:`.
+
+## Create a relationship tuple \{#create-a-relationship-tuple}
+
+`permit.relationship_tuples.create(subject:, relation:, object_key:, tenant:)`
+
+Pass the fields as keywords, or as one hash in braces, but not both. The method returns a `Permit::Models::RelationshipTupleRead`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `subject` | String | Yes | The subject, such as `folder:finance`, or its ID. |
+| `relation` | String | Yes | The key of the relation, such as `parent`. |
+| `object_key` | String | Yes | The object, such as `document:roadmap`, or its ID. |
+| `tenant` | String | When neither instance exists | The key or the ID of the tenant that both instances belong to. `nil` raises an `ArgumentError`, so leave the field out if you don't need it. |
+
+The example puts the document `roadmap` into the folder `finance`. Set `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new
+
+tuple = permit.relationship_tuples.create(
+  subject: 'folder:finance', relation: 'parent', object_key: 'document:roadmap'
+)
+
+puts "#{tuple.subject} #{tuple.relation} #{tuple.object_key}"
+puts "in #{tuple.tenant}"
+```
+
+```text
+folder:finance parent document:roadmap
+in acme-corp
+```
+
+If the tuple exists already, `create` returns that tuple and raises no error, so your code can run it twice.
+
+### Which instances `create` creates \{#missing-instances}
+
+An instance that you name by its resource and key, and that doesn't exist, is created without attributes. What `tenant:` does depends on the instances:
+
+| Instances that exist | Effect of `tenant:` |
+|---|---|
+| None | Required. Permit creates both instances in the tenant. |
+| One | Optional. Permit creates the other instance in the tenant of the first. Another tenant raises an error. |
+| Both | Not used. |
+
+In this example, neither the folder `legal` nor the document `contract` exists:
+
+```ruby
+permit.relationship_tuples.create(
+  subject: 'folder:legal', relation: 'parent', object_key: 'document:contract', tenant: 'globex'
+)
+
+puts permit.resource_instances.all(tenant: 'globex').map { |one| "#{one.resource}:#{one.key}" }
+```
+
+```text
+folder:legal
+document:contract
+```
+
+:::warning A mistyped key creates a new instance
+`create` doesn't tell you that an instance was missing. A tuple with `document:budgett` creates that document, and the real document `budget` gets no relationship, so users who should have access are denied.
+:::
+
+### Connect instances of one tenant only \{#one-tenant}
+
+Two instances in different tenants can't be connected. The call raises a `Permit::ApiError` with status 400:
+
+```ruby
+permit.resource_instances.create(key: 'contract', resource: 'document', tenant: 'globex')
+
+begin
+  permit.relationship_tuples.create(
+    subject: 'folder:finance', relation: 'parent', object_key: 'document:contract'
+  )
+rescue Permit::ApiError => e
+  puts "Not connected, status #{e.status}"
+end
+```
+
+```text
+Not connected, status 400
+```
+
+## Give access through a relationship \{#give-access-through-a-relationship}
+
+This example lets Sam update the documents of one folder. The policy schema needs two parts, which you create once:
+
+- **A relation:** the resource `document` has the relation `parent` to `folder`.
+- **A role derivation:** the `owner` of a folder is an `editor` of each document in it. See [Create a role derivation](/sdk/ruby/resource/create#create-a-role-derivation).
+
+The program gives Sam the role `owner` on the folder, puts the document `roadmap` into it, and checks two documents. It waits until a container PDP has both changes, so `PERMIT_PDP_URL` must be the address of your container:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(facts_via_pdp: true, wait_for_sync: 5, sync_policy: :fail)
+
+permit.users.assign_role('sam@permit.io', role: 'owner', resource_instance: 'folder:finance')
+permit.relationship_tuples.create(
+  subject: 'folder:finance', relation: 'parent', object_key: 'document:roadmap'
+)
+
+%w[roadmap payroll].each do |key|
+  document = { type: 'document', key: key, tenant: 'acme-corp' }
+  allowed = permit.check('sam@permit.io', 'update', document)
+  puts "update #{key}: #{allowed ? 'allowed' : 'denied'}"
+rescue Permit::Error
+  puts "update #{key}: no access, because the check failed"
+end
+```
+
+The document `payroll` isn't in the folder, so Sam can't update it:
+
+```text
+update roadmap: allowed
+update payroll: denied
+```
+
+Sam's role on the document is derived, so it isn't in the list of `permit.users.get_assigned_roles`. When you [delete the tuple](#delete-a-relationship-tuple), Sam loses the access to `roadmap` and keeps the role on the folder.
+
+If a check denies a user who should have access, look at these causes:
+
+- The check has no `key`. A role on an instance counts only for a check of that instance.
+- The subject and the object are swapped in the relation or in the tuple.
+- The role derivation names another role, another resource, or another relation.
+- The user has a role directly on the document, and the derivation has the condition [`no_direct_roles_on_object`](/sdk/ruby/resource/update#update-role-derivations). Any direct role switches the derived role off.
+
+## List relationship tuples \{#list-relationship-tuples}
+
+`permit.relationship_tuples.all(object:, object_type:, relation:, subject:, subject_type:, tenant:, page: 1, per_page: nil)` reads every page when a loop gets there. `permit.relationship_tuples.list` takes the same parameters and returns one page. All parameters are optional:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `subject:` | String | No filter | Only tuples with this subject, such as `folder:finance`, or its ID. |
+| `object:` | String | No filter | Only tuples with this object, such as `document:budget`, or its ID. |
+| `relation:` | String | No filter | Only tuples with this relation, by its key or ID. |
+| `subject_type:` | String | No filter | Only tuples whose subject is an instance of this resource, such as `folder`, by its key or ID. |
+| `object_type:` | String | No filter | Only tuples whose object is an instance of this resource, such as `document`, by its key or ID. |
+| `tenant:` | String | No filter | Only tuples in this tenant, by its key or ID. |
+| `page:` | Integer | `1` | The page to read, from 1. For `all`, the first page to read. |
+| `per_page:` | Integer | 30 for `list`, 100 for `all` | The number of tuples on a page, at most 100. |
+
+A tuple has to match all the filters that you pass. This code prints the documents in a folder, and then the folder of a document:
+
+```ruby
+in_folder = permit.relationship_tuples.all(
+  subject: 'folder:finance', relation: 'parent', object_type: 'document'
+)
+in_folder.each { |tuple| puts "#{tuple.object_key} in #{tuple.tenant}" }
+
+parent = permit.relationship_tuples.all(object: 'document:budget', relation: 'parent').first
+puts parent ? "The parent is #{parent.subject}" : 'The document is in no folder'
+```
+
+```text
+document:budget in acme-corp
+The parent is folder:finance
+```
+
+- **One tuple.** The SDK has no method that reads one tuple by its parts. Pass `subject:`, `relation:`, and `object:` together, and ask with `empty?`.
+- **One level.** A list has the direct relationships only. If a folder is in another folder, call the list again for each folder.
+- **Unknown names.** A filter that names something that doesn't exist gives an empty list and no exception. Check the spelling when a list is empty.
+- **Empty filters.** A filter that is `nil` or `''` raises an `ArgumentError`, because without the filter the call would list all tuples. See [Filter a list](/sdk/ruby/lists-and-pagination#blank-filters).
+
+### Fields of a relationship tuple \{#tuple-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `subject`, `subject_id` | String | The subject, such as `folder:finance`, and its ID. |
+| `relation`, `relation_id` | String | The key and the ID of the relation. |
+| `object_key`, `object_uuid` | String | The object, such as `document:budget`, and its ID. The Permit API calls these fields `object` and `object_id`. |
+| `tenant`, `tenant_id` | String | The key and the ID of the tenant of both instances. |
+| `id` | String | The ID of the tuple. No method takes this ID. |
+| `created_at`, `updated_at` | Time | When the tuple was created and last changed, in UTC. |
+| `organization_id`, `project_id`, `environment_id` | String | The IDs of the organization, the project, and the environment. |
+
+`object_id` is a method of every Ruby object and returns a number of the Ruby process. Use `object_uuid` for the ID in Permit.
+
+### List relationship tuples with details \{#list-with-details}
+
+`permit.relationship_tuples.all_detailed` and `list_detailed` take the same parameters. Each item also has these fields, and each of them can be `nil`:
+
+| Field | Has |
+|---|---|
+| `subject_details`, `object_details` | `key`, `resource`, `tenant`, and `attributes` of the instance |
+| `relation_details` | `key`, `name`, and `description` of the relation |
+| `tenant_details` | `key`, `name`, `description`, and `attributes` of the tenant |
+
+This code reads an attribute of each document without another request:
+
+```ruby
+permit.relationship_tuples.all_detailed(subject: 'folder:finance').each do |tuple|
+  attributes = tuple.object_details&.attributes || {}
+  puts "#{tuple.object_key}: #{attributes['classification']}"
+end
+```
+
+```text
+document:budget: internal
+```
+
+### Count relationship tuples \{#count}
+
+A page of `list` has no `total_count`. A page of `list_detailed` has one, so ask for a page with one item:
+
+```ruby
+page = permit.relationship_tuples.list_detailed(tenant: 'acme-corp', per_page: 1)
+puts page.total_count
+```
+
+```text
+1
+```
+
+## Delete a relationship tuple \{#delete-a-relationship-tuple}
+
+`permit.relationship_tuples.delete(subject:, relation:, object_key:)` deletes one tuple and returns `nil`. All three fields are required, and `relation` is the key of the relation and not its ID. The two instances stay.
+
+Users lose the access that a role derivation gave them through the tuple:
+
+```ruby
+permit.relationship_tuples.delete(
+  subject: 'folder:finance', relation: 'parent', object_key: 'document:budget'
+)
+
+puts permit.relationship_tuples.all(subject: 'folder:finance').count
+puts permit.resource_instances.get('document:budget').key
+```
+
+```text
+0
+budget
+```
+
+`delete` treats a missing tuple and a missing instance differently:
+
+- **The tuple doesn't exist, but both instances and the relation do.** `delete` does nothing and raises no error.
+- **An instance or the relation doesn't exist.** `delete` raises a `Permit::NotFoundError`.
+
+```ruby
+permit.relationship_tuples.delete(
+  subject: 'folder:finance', relation: 'parent', object_key: 'document:budget'
+)
+permit.relationship_tuples.delete(
+  subject: 'folder:finance', relation: 'parent', object_key: 'document:budget'
+)
+puts 'The second call did nothing'
+
+begin
+  permit.relationship_tuples.delete(
+    subject: 'folder:finance', relation: 'parent', object_key: 'document:payroll'
+  )
+rescue Permit::NotFoundError
+  puts 'There is no such instance or relation'
+end
+```
+
+```text
+The second call did nothing
+There is no such instance or relation
+```
+
+A call that names the wrong folder of a document also does nothing, and the access stays. If you take access away for security reasons, list the tuples of the object afterwards.
+
+When you delete a resource instance, Permit deletes its tuples too, so don't delete them first.
+
+### Move an object to another subject \{#move-an-object}
+
+When a user moves a document to another folder in your application, create the new tuple and delete the old one. Two calls run one after the other, so the order decides what happens in between:
+
+- **Create first:** the users of both folders have access for a moment.
+- **Delete first:** neither has access for a moment. Use this order when the new folder has fewer users.
+
+```ruby
+def move_document(permit, document, from:, to:)
+  permit.relationship_tuples.delete(subject: from, relation: 'parent', object_key: document)
+  permit.relationship_tuples.create(subject: to, relation: 'parent', object_key: document)
+end
+
+move_document(permit, 'document:budget', from: 'folder:finance', to: 'folder:archive')
+
+puts permit.relationship_tuples.all(object: 'document:budget').map(&:subject)
+```
+
+```text
+folder:archive
+```
+
+If the second call fails, the document is in no folder. Both calls are safe to repeat, so run the function again.
+
+## Create or delete many relationship tuples \{#many-tuples}
+
+`permit.relationship_tuples.bulk_create(tuples)` and `permit.relationship_tuples.bulk_delete(tuples)` take an array with 1 to 1,000 tuples, and return `nil`. `bulk_create` leaves tuples that exist as they are, and creates missing instances as `create` does:
+
+```ruby
+tuples = %w[roadmap payroll].map do |key|
+  { subject: 'folder:finance', relation: 'parent', object_key: "document:#{key}" }
+end
+
+permit.relationship_tuples.bulk_create(tuples)
+puts permit.relationship_tuples.all(subject: 'folder:finance').map(&:object_key).join(', ')
+
+permit.relationship_tuples.bulk_delete(tuples)
+puts permit.relationship_tuples.all(subject: 'folder:finance').map(&:object_key).join(', ')
+```
+
+```text
+document:budget, document:roadmap, document:payroll
+document:budget
+```
+
+- **Errors.** If the Permit API answers with an error, `bulk_create` creates nothing and `bulk_delete` deletes nothing.
+- **Missing objects.** `bulk_delete` skips a tuple that doesn't exist. If an instance or the relation of a tuple doesn't exist, it raises a `Permit::NotFoundError`.
+- **Tenants.** In `bulk_create`, `tenant` must be the key of the tenant, and not its ID, when neither instance exists.
+
+For an example that splits a large import, see [Bulk operations with the Ruby SDK](/sdk/ruby/bulk-operations#bulk-relationship-tuples).
+
+## Wait until the PDP has the relationship \{#wait-for-the-pdp}
+
+A PDP gets each change from Permit after the write returns, so a check right after `create` can miss the relationship. A container PDP can hold its answer until it has the tuple. This needs a client with `facts_via_pdp: true`.
+
+`permit.relationship_tuples.wait_for_sync(seconds, policy: nil)` returns a copy of the service that waits for at most this time. With `policy: :fail`, a tuple that doesn't reach the PDP in time raises a `Permit::ApiError` with status 424, although Permit created the tuple. With `policy: :ignore`, the call returns as usual. Without `policy:`, the `sync_policy:` of the client decides:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(facts_via_pdp: true)
+tuples = permit.relationship_tuples.wait_for_sync(5, policy: :fail)
+
+begin
+  tuples.create(subject: 'folder:finance', relation: 'parent', object_key: 'document:roadmap')
+  puts 'The PDP has the relationship'
+rescue Permit::ApiError => e
+  raise unless e.status == 424
+
+  puts 'Permit created the tuple, but the PDP does not have it yet'
+end
+```
+
+```text
+The PDP has the relationship
+```
+
+Only `create` can wait. Every other method of the copy raises a `Permit::StateError`. After a `delete` or a bulk call, a check can use the old relationships until the change reaches the PDP. The Cloud PDP can't wait. See [Facts through the PDP](/sdk/ruby/configuration#facts-via-pdp).
+
+## Errors of `permit.relationship_tuples` \{#errors}
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | A required field is missing, a value has the wrong type, or a field name doesn't exist, such as `object:` in `create`. The client sends nothing. |
+| `Permit::StateError` | The client or the method can't wait for the PDP. The client sends nothing. |
+| `Permit::ApiError` with status 400 | The two instances are in different tenants, or neither exists and `tenant` is missing. In `bulk_create`, also a subject whose resource doesn't fit the relation. |
+| `Permit::NotFoundError` | Status 404: the resource of the object has no such relation to the resource of the subject, or `delete` or `bulk_delete` names an instance that doesn't exist. |
+| `Permit::ValidationError` | Status 422: a field failed the validation of the API, or `per_page:` of a list is above 100. |
+| `Permit::UnauthorizedError`, `Permit::ForbiddenError` | Status 401 or 403: the API key is wrong, or it has no access to the environment. |
+
+`Permit::NotFoundError` and the other classes with a status are kinds of `Permit::ApiError`, so rescue them first when you handle both.
+
+The client sends all these calls again after status 429, 500, 502, 503, or 504, and after a lost connection, because a tuple that is created or deleted twice gives the same result. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+
+## Related pages
+
+- [Manage resource instances with the Ruby SDK](/sdk/ruby/resource-instance/resource-instances)
+- [Create a resource with the Ruby SDK](/sdk/ruby/resource/create#roles-and-relations)
+- [Bulk operations with the Ruby SDK](/sdk/ruby/bulk-operations)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)
+- [How ReBAC policies work](/how-to/build-policies/rebac/overview)

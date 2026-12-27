@@ -1,0 +1,331 @@
+---
+sidebar_position: 8
+title: Test code that uses the Erlang SDK
+sidebar_label: Testing
+description: "Test your permission checks with EUnit or ExUnit against a small fake PDP on your own machine: an allowed user, a denied user, and a PDP that can't be reached."
+---
+
+Your tests can check that your application refuses the right requests, without a policy decision point (PDP) and without a Permit.io account. This guide starts a small fake PDP inside the test run and points the client at it. It is for developers who test an Erlang or Elixir application that uses the `permitio` package, version 1.
+
+## What to test \{#what-to-test}
+
+| Question | Test it with |
+|---|---|
+| Does my code let an allowed user in, and refuse everybody else? | The fake PDP on this page |
+| Does my code refuse the request when there is no decision? | The fake PDP, stopped or with an error status |
+| Does my policy give the right users access? | A [container PDP with a test environment](#real-pdp) |
+
+Write four tests for each place that checks a permission: a user who is allowed, a user who is denied, an object of another tenant, and a PDP that can't be reached. The third one finds code that checks in the wrong tenant, and the fourth one finds code that takes an error for a permission.
+
+## Start the client for tests \{#client-options}
+
+The client sends no request when it starts, so any text without spaces works as its API key. These options make tests quick:
+
+| Option | Value in tests | Reason |
+|---|---|---|
+| `api_key` | Any text without spaces, such as `~"test"` | The fake PDP doesn't check it. The option wins over `PERMIT_API_KEY`, so the tests don't use a real API key that your shell exports. Never put a real API key into a test. |
+| `pdp_url` | The URL of the fake PDP | Without it, the client reads `PERMIT_PDP_URL`, or uses `http://localhost:7766`. |
+| `max_retries` | `0` | A test of a failure doesn't wait for three more attempts. |
+| `pdp_timeout` | `1_000` | A test that hangs ends after a second. |
+
+## Test with EUnit \{#eunit}
+
+These files belong to an application that rebar3 builds. The code to test is a function that takes a document from your database, checks in the tenant of that document, and allows only for `{ok, true}`:
+
+```erlang title="src/documents.erl"
+-module(documents).
+-include_lib("kernel/include/logger.hrl").
+
+-export([may_read/2]).
+
+may_read(User, #{id := Id, tenant := Tenant}) ->
+    Resource = #{type => ~"document", key => Id, tenant => Tenant},
+    case permitio:check(my_permit, User, ~"read", Resource) of
+        {ok, Decision} ->
+            Decision;
+        {error, #{message := Message}} ->
+            ?LOG_ERROR("no decision: ~ts", [Message]),
+            false
+    end.
+```
+
+### Write a fake PDP \{#fake-pdp}
+
+The fake PDP runs on the web server of Erlang/OTP, so it needs no other package. It answers `permitio:check/4` and `permitio:bulk_check/2`, and allows only what the test names. The tenant is part of each entry, so a check in the wrong tenant is denied:
+
+```erlang title="test/fake_pdp.erl"
+-module(fake_pdp).
+-include_lib("inets/include/httpd.hrl").
+
+-export([start/1, stop/1, url/1, do/1]).
+
+%% Allowed is a list of {User, Action, Type, Key, Tenant}. Everything else is denied.
+start(Allowed) ->
+    {ok, _} = application:ensure_all_started(inets),
+    {ok, Server} = inets:start(httpd, [
+        {bind_address, {127, 0, 0, 1}},
+        {port, 0},
+        {server_name, "fake_pdp"},
+        {server_root, "."},
+        {document_root, "."},
+        {modules, [?MODULE]},
+        {allowed, Allowed}
+    ]),
+    Server.
+
+stop(Server) ->
+    ok = inets:stop(httpd, Server).
+
+url(Server) ->
+    [{port, Port}] = httpd:info(Server, [port]),
+    "http://127.0.0.1:" ++ integer_to_list(Port).
+
+%% The web server calls this function for each request.
+do(#mod{request_uri = Path, entity_body = Body, config_db = Config}) ->
+    Allowed = httpd_util:lookup(Config, allowed),
+    Question = json:decode(iolist_to_binary(Body)),
+    Answer =
+        case Path of
+            "/allowed" -> decide(Question, Allowed);
+            "/allowed/bulk" -> #{allow => [decide(Check, Allowed) || Check <- Question]}
+        end,
+    Json = iolist_to_binary(json:encode(Answer)),
+    Head = [{code, 200}, {content_length, integer_to_list(byte_size(Json))}],
+    {break, [{response, {response, Head, [Json]}}]}.
+
+decide(#{~"user" := #{~"key" := User}, ~"action" := Action, ~"resource" := Resource}, Allowed) ->
+    #{~"type" := Type, ~"tenant" := Tenant} = Resource,
+    Key = maps:get(~"key", Resource, none),
+    #{allow => lists:member({User, Action, Type, Key, Tenant}, Allowed)}.
+```
+
+`{port, 0}` takes a free port, so tests that run at the same time don't meet.
+
+### Write the tests \{#eunit-tests}
+
+The fixture starts the fake PDP and the client before the tests, and stops both after them. The last test stops the fake PDP first:
+
+```erlang title="test/documents_tests.erl"
+-module(documents_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+documents_test_() ->
+    {foreach, fun start/0, fun stop/1, [
+        fun(_) -> {"an allowed user", ?_assert(may_read(~"john@permit.io"))} end,
+        fun(_) -> {"a denied user", ?_assertNot(may_read(~"jane@permit.io"))} end,
+        fun(_) ->
+            Moved = #{id => ~"2026-report", tenant => ~"example-corp"},
+            {"another tenant", ?_assertNot(documents:may_read(~"john@permit.io", Moved))}
+        end,
+        fun({Pdp, _}) ->
+            {"no PDP", fun() ->
+                fake_pdp:stop(Pdp),
+                ?assertNot(may_read(~"john@permit.io"))
+            end}
+        end
+    ]}.
+
+may_read(User) ->
+    documents:may_read(User, #{id => ~"2026-report", tenant => ~"acme-corp"}).
+
+start() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    Pdp = fake_pdp:start([
+        {~"john@permit.io", ~"read", ~"document", ~"2026-report", ~"acme-corp"}
+    ]),
+    {ok, Permit} = permitio:start_link(#{
+        name => my_permit,
+        api_key => ~"test",
+        pdp_url => fake_pdp:url(Pdp),
+        pdp_timeout => 1_000,
+        max_retries => 0
+    }),
+    {Pdp, Permit}.
+
+stop({Pdp, Permit}) ->
+    ok = permitio:stop(Permit),
+    _ = inets:stop(httpd, Pdp).
+```
+
+Run the tests:
+
+```bash
+rebar3 eunit --module=documents_tests
+```
+
+The output ends with this line:
+
+```text title="Output"
+4 tests, 0 failures
+```
+
+In Common Test, call the same functions in `init_per_testcase/2` and `end_per_testcase/2`.
+
+## Test a Phoenix application with ExUnit \{#exunit}
+
+This example tests the controller from [Check permissions in Cowboy and Phoenix](/sdk/erlang/web-frameworks#phoenix). The application starts the client itself, so the tests change its options and not the application.
+
+### Read the options from the configuration \{#exunit-config}
+
+1. Take the options of the client from the configuration of your application, in place of the map in `start/2`:
+
+   ```elixir title="lib/my_app/application.ex"
+   {:permitio, Application.fetch_env!(:my_app, :permit)},
+   ```
+
+2. Add the options for development and production:
+
+   ```elixir title="config/config.exs"
+   config :my_app, :permit, %{name: :my_permit, pdp_timeout: 2_000}
+   ```
+
+3. Add the options for tests. The fake PDP listens on this port:
+
+   ```elixir title="config/test.exs"
+   config :my_app, :permit, %{
+     name: :my_permit,
+     api_key: "test",
+     pdp_url: "http://127.0.0.1:17766",
+     pdp_timeout: 1_000,
+     max_retries: 0
+   }
+   ```
+
+### Write a fake PDP as a plug \{#exunit-fake-pdp}
+
+A new Phoenix application runs on Bandit, so the fake PDP can be a plug that Bandit serves:
+
+```elixir title="test/support/fake_pdp.ex"
+defmodule MyApp.FakePdp do
+  @behaviour Plug
+  import Plug.Conn
+
+  # A list of {user, action, type, key, tenant}. Everything else is denied.
+  @impl true
+  def init(allowed), do: allowed
+
+  @impl true
+  def call(conn, allowed) do
+    {:ok, body, conn} = read_body(conn)
+    question = Jason.decode!(body)
+
+    answer =
+      case conn.request_path do
+        "/allowed" -> decide(question, allowed)
+        "/allowed/bulk" -> %{allow: Enum.map(question, &decide(&1, allowed))}
+      end
+
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(200, Jason.encode!(answer))
+  end
+
+  defp decide(%{"user" => user, "action" => action, "resource" => resource}, allowed) do
+    %{"type" => type, "tenant" => tenant} = resource
+    %{allow: {user["key"], action, type, resource["key"], tenant} in allowed}
+  end
+end
+```
+
+### Write the tests \{#exunit-tests}
+
+```elixir title="test/my_app_web/controllers/document_controller_test.exs"
+defmodule MyAppWeb.DocumentControllerTest do
+  use MyAppWeb.ConnCase
+  import ExUnit.CaptureLog
+
+  # The second entry has the wrong tenant: the document `budget` is in `example-corp`.
+  @allowed [
+    {"john@permit.io", "read", "document", "2026-report", "acme-corp"},
+    {"john@permit.io", "read", "document", "budget", "acme-corp"}
+  ]
+
+  defp start_pdp(_context) do
+    pdp = {Bandit, plug: {MyApp.FakePdp, @allowed}, ip: :loopback, port: 17_766}
+    start_supervised!(pdp)
+    :ok
+  end
+
+  defp get_as(conn, token, path) do
+    conn |> put_req_header("authorization", "Bearer #{token}") |> get(path)
+  end
+
+  describe "with a PDP" do
+    setup :start_pdp
+
+    test "an allowed user reads the document", %{conn: conn} do
+      conn = get_as(conn, "john-token", ~p"/api/documents/2026-report")
+      assert %{"id" => "2026-report"} = json_response(conn, 200)
+    end
+
+    test "a denied user gets 403", %{conn: conn} do
+      conn = get_as(conn, "jane-token", ~p"/api/documents/2026-report")
+      assert json_response(conn, 403) == %{"error" => "forbidden"}
+    end
+
+    test "a document of another tenant gets 403", %{conn: conn} do
+      conn = get_as(conn, "john-token", ~p"/api/documents/budget")
+      assert json_response(conn, 403) == %{"error" => "forbidden"}
+    end
+
+    test "an unknown document gets 404", %{conn: conn} do
+      conn = get_as(conn, "john-token", ~p"/api/documents/unknown")
+      assert json_response(conn, 404) == %{"error" => "not_found"}
+    end
+
+    test "a list has only the allowed documents", %{conn: conn} do
+      conn = get_as(conn, "john-token", ~p"/api/documents")
+      assert [%{"id" => "2026-report"}] = json_response(conn, 200)
+    end
+  end
+
+  test "without a PDP, nobody reads the document", %{conn: conn} do
+    log =
+      capture_log(fn ->
+        conn = get_as(conn, "john-token", ~p"/api/documents/2026-report")
+        assert json_response(conn, 503) == %{"error" => "service_unavailable"}
+      end)
+
+    assert log =~ "no decision: check: no reply from the PDP"
+  end
+end
+```
+
+Run the tests:
+
+```bash
+mix test test/my_app_web/controllers/document_controller_test.exs
+```
+
+The tests share one port and one client, so don't add `async: true`.
+
+## Test an error status of the PDP \{#error-status}
+
+To test how your code handles one kind of error, let the fake PDP answer with a status in place of a decision. In `do/1` of the Erlang fake, set `code` in `Head`. In the plug, change the status in `send_resp/3`:
+
+| Status of the fake PDP | Result of `permitio:check/4` |
+|---|---|
+| `403` | An error of the kind `forbidden`, as for a wrong API key |
+| `500` | An error of the kind `server`, after the retries that the client allows |
+| `200` with the body `{}` | An error of the kind `unexpected_response`, because the reply is no decision |
+| No answer within `pdp_timeout` | An error of the kind `timeout` |
+
+Your code must refuse the request for each of them. See [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Test your policy with a real PDP \{#real-pdp}
+
+A fake PDP says nothing about your policy, because the test decides who is allowed. To test the policy:
+
+1. Create an environment for tests, for example as a [copy of your development environment](/sdk/erlang/environment-administration#copy-an-environment).
+2. [Run a container PDP](/overview/run-pdp) with the API key of that environment.
+3. Sync the users of the test, and assign their roles. With the options `facts_via_pdp => true` and `wait_for_sync => {5_000, fail}`, the [functions that can wait](/sdk/erlang/reference-of-calls#wait-for-the-pdp) return when the PDP has the change, or with an error after 5 seconds. Without `fail`, such a call can also succeed when the PDP doesn't have the change in time. The other writes don't wait. See [Facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
+4. Call `permitio:check/4` for each user, and compare the decision.
+
+Keep these tests apart from the quick ones, because they need the network and an API key.
+
+## Related pages
+
+- [Check permissions in Cowboy and Phoenix](/sdk/erlang/web-frameworks)
+- [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries)
+- [Configure the Erlang SDK](/sdk/erlang/configuration)
+- [Policy life cycle with Permit](/how-to/SDLC/CI-CD)

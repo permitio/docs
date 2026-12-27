@@ -1,0 +1,149 @@
+---
+title: Update a role with the Erlang SDK
+sidebar_label: Update
+sidebar_position: 4
+description: "Reference for permitio_roles:update/3 in the Erlang SDK, which changes the name, permissions, or extended roles of a tenant role."
+---
+
+`permitio_roles:update/3` changes a tenant role of a Permit.io environment. Fields that you leave out keep their stored values. This reference is for Erlang and Elixir developers who maintain role-based access control (RBAC) roles from backend code. To add or remove single permissions, use [`permitio_roles:assign_permissions/3` and `permitio_roles:remove_permissions/3`](/sdk/erlang/role/assign-permissions).
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## `permitio_roles:update/3` specification \{#signature}
+
+```erlang
+-spec update(permitio:client(), Role :: binary(), permitio_models:role_update()) ->
+    {ok, permitio_models:role_read()} | {error, permitio:error()}.
+```
+
+## `permitio_roles:update/3` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `Role` | `binary()` | Yes | The key or the ID of the role. |
+| `Update` | `permitio_models:role_update()` | Yes | A map with the fields to change. |
+
+## `role_update()` fields \{#payload}
+
+| Field | Type | Effect |
+|---|---|---|
+| `name` | `binary()` | Replaces the name. You can't clear a name. |
+| `description` | `binary()` or `null` | Replaces the description. `null` clears it. |
+| `permissions` | List of `binary()` | Replaces all the permissions of the role. `[]` removes them all. |
+| `extended_roles` | List of `binary()` | Replaces the list of the extended roles. `[]` removes them all. |
+| `attributes` | A map or `null` | Replaces all the attributes of the role. `null` removes them all. |
+| `granted_to` | `derived_role_block_edit()` or `null` | Changes the rules that derive the role from roles on related resources. See [Role derivations](/sdk/erlang/resource/resource-roles-and-relations#role-derivations). |
+
+You can't change the key of a role.
+
+:::warning `permissions` replaces the whole list
+Users lose each permission that the list leaves out, in every tenant, unless another role grants it.
+:::
+
+## Example: replace the permissions of a role \{#implementation}
+
+This module changes the description of the role `editor`, and sets its permissions to three actions:
+
+```erlang
+-module(update_role).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Update = #{
+        description => ~"Writes documents",
+        permissions => [~"document:create", ~"document:read", ~"document:update"]
+    },
+    case permitio_roles:update(Permit, ~"editor", Update) of
+        {ok, #{name := Name, permissions := Permissions}} ->
+            io:format("~ts has ~b permissions~n", [Name, length(Permissions)]);
+        {error, #{kind := not_found, message := Message}} ->
+            io:format("no such role or permission: ~ts~n", [Message]);
+        {error, #{message := Message}} ->
+            io:format("the role was not updated: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/update_role.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "update_role:run()."
+```
+
+The name isn't in the map, so the role keeps it:
+
+```text
+Editor has 3 permissions
+```
+
+## Example: make a role extend another role \{#extended-roles}
+
+The role `admin` gets every permission of `editor`, also those that `editor` gets later. Send the roles that `admin` extends already too, because the list replaces the old one:
+
+```erlang
+{ok, #{extended_roles := Stored}} = permitio_roles:get(my_permit, ~"admin"),
+Extended = lists:usort([~"editor" | Stored]),
+{ok, #{extended_roles := Changed}} =
+    permitio_roles:update(my_permit, ~"admin", #{extended_roles => Extended}),
+io:format("admin extends ~0p~n", [Changed]).
+```
+
+```text
+admin extends [<<"editor">>]
+```
+
+## `permitio_roles:update/3` return value \{#return-value}
+
+On success, `permitio_roles:update/3` returns `{ok, Role}`. `Role` is a `role_read()` map with the role after the update. [Get a role](/sdk/erlang/role/get#role-read-fields) lists its fields.
+
+A policy decision point (PDP) gets the new definition after the call returns, so for a short time a check can use the old one.
+
+## `permitio_roles:update/3` errors \{#errors}
+
+If the call fails, it returns `{error, Error}`. `Error` is a map with the `kind` of the error and a `message` for your log:
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `not_found` | 404 | The environment has no role with this key or ID, or the map names a permission or a role that doesn't exist. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | `Role` is blank or has a character such as `/`, or `Update` has a field with an unknown name or a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats the request only after status 429. After another failure, the first request may have done its work, so read the role before you send it again. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Create or replace many roles \{#bulk-replace}
+
+`permitio_roles:bulk_replace/2` takes a list of roles. The number of roles in one call is limited: see [Bulk limits](/how-to/bulk-operations#bulk-limits). The function creates each role that doesn't exist, and replaces each one that does. If it returns an error reply of the Permit API, nothing has changed:
+
+```erlang
+{ok, #{created := Created, updated := Updated}} = permitio_roles:bulk_replace(my_permit, [
+    #{key => ~"viewer", name => ~"Viewer", permissions => [~"document:read"]},
+    #{key => ~"writer", name => ~"Writer", permissions => [~"document:update"]}
+]),
+io:format("created ~0p, updated ~0p~n", [Created, Updated]).
+```
+
+```text
+created [<<"writer">>], updated [<<"viewer">>]
+```
+
+The reply has the keys of the new roles in `created`, and the keys of the replaced roles in `updated`. After a lost reply, the client sends the request again, and the roles that the first request created are in `updated`.
+
+A role that exists loses its description, its attributes, and its permissions if the map leaves them out. It keeps the roles that it extends, its derivations, and its permissions for action groups. See [Bulk operations with the Erlang SDK](/sdk/erlang/bulk-operations).
+
+## Common mistakes with `permitio_roles:update/3` \{#common-mistakes}
+
+- **One permission in the list.** `#{permissions => [~"document:create"]}` removes all other permissions. To add one, use [`permitio_roles:assign_permissions/3`](/sdk/erlang/role/assign-permissions).
+- **An action without its resource.** The Permit API refuses `~"read"`. Write `~"document:read"`.
+- **`permissions => null`.** The list can't be cleared with `null`, so the SDK refuses it. Send `[]`.
+
+## Related role functions \{#related}
+
+- [Add or remove the permissions of a role with the Erlang SDK](/sdk/erlang/role/assign-permissions)
+- [Get a role with the Erlang SDK](/sdk/erlang/role/get)
+- [Create a role with the Erlang SDK](/sdk/erlang/role/create)
+- [Delete a role with the Erlang SDK](/sdk/erlang/role/delete)

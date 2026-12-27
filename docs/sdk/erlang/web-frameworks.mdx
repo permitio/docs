@@ -1,0 +1,516 @@
+---
+sidebar_position: 1.03
+title: Check permissions in Cowboy and Phoenix
+sidebar_label: Cowboy and Phoenix
+description: "Start the Permit client in the supervision tree of a web application, and check permissions in a Cowboy middleware or a Phoenix plug, so that each refused request ends without access."
+---
+
+A web application checks permissions in one place, before its handlers run. This guide shows that place in Cowboy and in Phoenix, and how the client of the Permit.io Erlang SDK lives in the supervision tree of each. It is for Erlang and Elixir developers who add authorization to a web application. It describes version 1 of the `permitio` package.
+
+## Prerequisites
+
+- A policy decision point (PDP) that your application can reach ([Run the PDP](/overview/run-pdp))
+- Your environment API key ([Get your API key](/overview/get-api-key))
+- In your Permit environment, a `document` resource with the actions `read` and `delete`, and the tenants `acme-corp` and `example-corp`
+- Two users in Permit: `john@permit.io`, who has a role with both permissions in the tenant `acme-corp` only, and `jane@permit.io`, who has no role in either tenant. The examples use these keys.
+
+Set the environment variables `PERMIT_API_KEY` and `PERMIT_PDP_URL` for your application. The client reads them when it starts, so a release needs no key at build time.
+
+## How the client works in a web application \{#client-life}
+
+- **Start one client for the application.** Put it in a supervisor, before the web server, and give it a name. A supervisor starts its children in order and stops them in the reverse order, so no request comes in while the client is down.
+- **Call it from any process.** A call runs in the process that makes it, which is the process of the request in Cowboy and in Phoenix. Requests don't wait for each other, and you need no pool. Each call in progress uses one connection.
+- **Use the name and not the process identifier.** After a restart by the supervisor, the name `my_permit` still works.
+- **Set a short time limit for checks.** A check can take 30 seconds by default, including its retries. A person who waits for a page needs an answer earlier, so the examples set `pdp_timeout` to 2 seconds.
+- **Don't check in a shared `gen_server`.** A slow PDP then holds up every process that waits for that server. Check in the process that sends the message, before it sends.
+
+## Which user and tenant to check \{#user-and-tenant}
+
+- **Take the user from the session.** Never take the user from the body or the query of a request.
+- **Take the tenant from the stored object.** The examples load the document by the ID in the URL, and check with the tenant of that document. The PDP counts the roles of the user in the tenant that you name, and doesn't compare this tenant with the object. A check with the tenant of the signed-in user can thus allow a document of another tenant.
+
+:::warning Confirm an email before you use it as the user key
+The examples use emails as user keys. If your application doesn't confirm an email, a visitor can sign up with the email of another person, and gets that person's access. An ID that never changes, such as the ID in your database, is a safer user key.
+:::
+
+## Answers for refused requests \{#answers}
+
+Both examples answer in the same way. Only `{ok, true}` lets a request reach its handler:
+
+| Result | HTTP status | Meaning |
+|---|---|---|
+| No valid session | `401` | The application doesn't know who sends the request, so it doesn't ask the PDP. |
+| No document with this ID | `404` | There is no object to check, so the application doesn't ask the PDP. |
+| `{ok, true}` | The status of the handler | The PDP allows the action. |
+| `{ok, false}` | `403` | The PDP denies the action. |
+| `{error, Error}` | `503` | There is no decision, for example because the PDP can't be reached. The application logs `message` and refuses the request. |
+
+With `404` and `403`, a user can find out which IDs exist. If that is a secret in your application, answer a denied request with `404` too.
+
+## Cowboy \{#cowboy}
+
+These files make a complete application with the name `my_app`, as `rebar3 new app my_app` creates it.
+
+### 1. Add the dependencies \{#cowboy-dependencies}
+
+```erlang title="rebar.config"
+{deps, [{cowboy, "~> 2.23"}, {permitio, "~> 1.0"}]}.
+```
+
+Add both to `applications` in `src/my_app.app.src`, so that they start before your application:
+
+```erlang title="src/my_app.app.src"
+{applications, [kernel, stdlib, cowboy, permitio]}
+```
+
+### 2. Start the client in the supervisor \{#cowboy-supervisor}
+
+```erlang title="src/my_app_sup.erl"
+-module(my_app_sup).
+-behaviour(supervisor).
+
+-export([start_link/0, init/1]).
+
+start_link() ->
+    supervisor:start_link({local, ?MODULE}, ?MODULE, []).
+
+init([]) ->
+    Permit = permitio:child_spec(#{name => my_permit, pdp_timeout => 2_000}),
+    {ok, {#{strategy => one_for_one}, [Permit]}}.
+```
+
+### 3. Start the web server after the supervisor \{#cowboy-application}
+
+Each route says which resource it is about, which module loads the object, and which action each HTTP method stands for. The middleware runs after `cowboy_router`, which finds the route, and before `cowboy_handler`, which runs the handler:
+
+```erlang title="src/my_app_app.erl"
+-module(my_app_app).
+-behaviour(application).
+
+-export([start/2, prep_stop/1, stop/1]).
+
+start(_Type, _Args) ->
+    {ok, Supervisor} = my_app_sup:start_link(),
+    Document = #{
+        resource => ~"document",
+        store => document_store,
+        actions => #{~"GET" => ~"read", ~"DELETE" => ~"delete"}
+    },
+    Dispatch = cowboy_router:compile([
+        {'_', [{"/documents/:id", document_handler, Document}]}
+    ]),
+    {ok, _} = cowboy:start_clear(my_app_http, [{ip, {127, 0, 0, 1}}, {port, 8080}], #{
+        env => #{dispatch => Dispatch},
+        middlewares => [cowboy_router, permit_middleware, cowboy_handler]
+    }),
+    {ok, Supervisor}.
+
+%% Runs before the supervisor stops, so that no request comes in without a client.
+prep_stop(State) ->
+    ok = cowboy:stop_listener(my_app_http),
+    State.
+
+stop(_State) ->
+    ok.
+```
+
+The server listens on your own machine only. Leave out `ip` to listen on every address, for example in a container.
+
+### 4. Check the permission in a middleware \{#cowboy-middleware}
+
+A middleware returns `{ok, Req, Env}` to go on, or `{stop, Req}` after it sent a reply. This one loads the document first, and takes the tenant of the check from it:
+
+```erlang title="src/permit_middleware.erl"
+-module(permit_middleware).
+-behaviour(cowboy_middleware).
+-include_lib("kernel/include/logger.hrl").
+
+-export([execute/2]).
+
+execute(Req, #{handler_opts := #{public := true}} = Env) ->
+    {ok, Req, Env};
+execute(Req, #{handler_opts := #{store := Store, actions := Actions}} = Env) ->
+    Method = cowboy_req:method(Req),
+    case {my_app_auth:user(Req), Actions} of
+        {none, _} -> refuse(401, Req);
+        {User, #{Method := Action}} -> authorize(User, Action, find(Store, Req), Req, Env);
+        {_, _} -> refuse(405, Req)
+    end;
+%% A route that names no resource stays closed.
+execute(Req, _) ->
+    refuse(403, Req).
+
+find(Store, Req) ->
+    Store:find(cowboy_req:binding(id, Req)).
+
+authorize(_User, _Action, not_found, Req, _Env) ->
+    refuse(404, Req);
+authorize(User, Action, {ok, #{id := Id, tenant := Tenant} = Object}, Req, Env) ->
+    #{handler_opts := #{resource := Type}} = Env,
+    Resource = #{type => Type, key => Id, tenant => Tenant},
+    case permitio:check(my_permit, User, Action, Resource) of
+        {ok, true} ->
+            {ok, Req, Env#{handler_opts := Object}};
+        {ok, false} ->
+            refuse(403, Req);
+        {error, #{message := Message}} ->
+            ?LOG_ERROR("no decision: ~ts", [Message]),
+            refuse(503, Req)
+    end.
+
+refuse(Status, Req) ->
+    {stop, cowboy_req:reply(Status, Req)}.
+```
+
+A new route is closed until you name its resource, its store, and its actions, or open it with `#{public => true}`, for example for a health check.
+
+### 5. Add the session, the storage, and the handler \{#cowboy-handler}
+
+The module `my_app_auth` stands for your own authentication. This version knows two fixed tokens, so that you can try the example. Replace it with a function that verifies a signed session or token, and take the user from there:
+
+```erlang title="src/my_app_auth.erl"
+-module(my_app_auth).
+
+-export([user/1]).
+
+%% Only for a first try. Verify a real session here.
+user(Req) ->
+    case cowboy_req:header(~"authorization", Req) of
+        ~"Bearer john-token" -> ~"john@permit.io";
+        ~"Bearer jane-token" -> ~"jane@permit.io";
+        _ -> none
+    end.
+```
+
+The module `document_store` stands for your database. Each document has its tenant:
+
+```erlang title="src/document_store.erl"
+-module(document_store).
+
+-export([find/1]).
+
+%% Only for a first try. Read your database here.
+find(~"2026-report" = Id) -> {ok, #{id => Id, tenant => ~"acme-corp"}};
+find(~"budget" = Id) -> {ok, #{id => Id, tenant => ~"example-corp"}};
+find(_) -> not_found.
+```
+
+The handler has no check of its own, because it runs only for allowed requests. The middleware gives it the document as its state:
+
+```erlang title="src/document_handler.erl"
+-module(document_handler).
+-behaviour(cowboy_handler).
+
+-export([init/2]).
+
+init(Req, #{id := Id} = Document) ->
+    Body = [cowboy_req:method(Req), ~" document ", Id, ~"\n"],
+    {ok, cowboy_req:reply(200, #{~"content-type" => ~"text/plain"}, Body, Req), Document}.
+```
+
+### 6. Try the application \{#cowboy-try}
+
+Start the application with `rebar3 shell`, and send requests from another terminal:
+
+```bash
+curl -i -H "Authorization: Bearer john-token" http://localhost:8080/documents/2026-report
+```
+
+If the policy lets John read the documents of `acme-corp` and gives Jane no access, the requests have these answers:
+
+| Request | Status | Body |
+|---|---|---|
+| `/documents/2026-report` with `john-token` | `200` | `GET document 2026-report` |
+| `/documents/2026-report` with `jane-token` | `403` | Empty |
+| `/documents/budget` with `john-token`. This document is in the tenant `example-corp`. | `403` | Empty |
+| `/documents/unknown` with `john-token` | `404` | Empty |
+| `/documents/2026-report` without a token | `401` | Empty |
+| `/documents/2026-report` with `john-token`, while the PDP is stopped | `503` | Empty |
+
+For the last request, the application logs a line such as this one:
+
+```text title="Log"
+no decision: check: no reply from the PDP at http://localhost:7766 (connection refused). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+## Phoenix \{#phoenix}
+
+These files add permission checks to a Phoenix 1.8 application with the name `my_app` and a JSON API.
+
+### 1. Add the dependency \{#phoenix-dependency}
+
+Add the package to `deps` in `mix.exs`, and run `mix deps.get`. Mix starts `permitio` before your application:
+
+```elixir title="mix.exs"
+{:permitio, "~> 1.0"},
+```
+
+### 2. Start the client before the endpoint \{#phoenix-application}
+
+Add the client to the children in `start/2` of your application, above `MyAppWeb.Endpoint`:
+
+```elixir title="lib/my_app/application.ex"
+{:permitio, %{name: :my_permit, pdp_timeout: 2_000}},
+```
+
+### 3. Check the permission in a plug \{#phoenix-plug}
+
+This plug takes the resource, the action, and the module that loads the object as options. It loads the object, takes the tenant of the check from it, and halts each request that the PDP doesn't allow:
+
+```elixir title="lib/my_app_web/authorize.ex"
+defmodule MyAppWeb.Authorize do
+  @behaviour Plug
+
+  import Phoenix.Controller, only: [json: 2]
+  import Plug.Conn
+  require Logger
+
+  @impl true
+  def init(options) do
+    %{
+      resource: Keyword.fetch!(options, :resource),
+      store: Keyword.fetch!(options, :store),
+      action: Keyword.fetch!(options, :action)
+    }
+  end
+
+  @impl true
+  def call(conn, %{store: store} = options) do
+    case store.get(conn.path_params["id"]) do
+      nil -> refuse(conn, :not_found)
+      object -> authorize(conn, options, object)
+    end
+  end
+
+  defp authorize(conn, %{resource: type, action: action}, object) do
+    resource = %{type: type, key: object.id, tenant: object.tenant}
+
+    case :permitio.check(:my_permit, conn.assigns.current_scope.user, action, resource) do
+      {:ok, true} ->
+        assign(conn, :object, object)
+
+      {:ok, false} ->
+        refuse(conn, :forbidden)
+
+      {:error, error} ->
+        Logger.error("no decision: #{error.message}")
+        refuse(conn, :service_unavailable)
+    end
+  end
+
+  defp refuse(conn, status) do
+    conn |> put_status(status) |> json(%{error: status}) |> halt()
+  end
+end
+```
+
+The action gets the loaded object in `conn.assigns.object`. On a route without `:id`, the plug finds no object and refuses the request. For an action on the whole type, such as creating a document, check in the action itself: leave `key` out of the map, and name the tenant in which your code creates the document.
+
+### 4. Set the user of the request \{#phoenix-authentication}
+
+`current_scope` holds who sends the request. `mix phx.gen.auth` generates a plug that sets it from the session. Read the user key from the user of its scope. This stand-in knows two fixed tokens, so that you can try the example:
+
+```elixir title="lib/my_app_web/authenticate.ex"
+defmodule MyAppWeb.Authenticate do
+  @behaviour Plug
+
+  import Phoenix.Controller, only: [json: 2]
+  import Plug.Conn
+
+  @impl true
+  def init(options), do: options
+
+  # Only for a first try. Verify a real session here.
+  @impl true
+  def call(conn, _options) do
+    case get_req_header(conn, "authorization") do
+      ["Bearer john-token"] -> sign_in(conn, "john@permit.io")
+      ["Bearer jane-token"] -> sign_in(conn, "jane@permit.io")
+      _ -> conn |> put_status(:unauthorized) |> json(%{error: :unauthorized}) |> halt()
+    end
+  end
+
+  defp sign_in(conn, user) do
+    assign(conn, :current_scope, %{user: user})
+  end
+end
+```
+
+### 5. Use the plugs in the router and the controller \{#phoenix-controller}
+
+The router identifies the user of every API request:
+
+```elixir title="lib/my_app_web/router.ex"
+defmodule MyAppWeb.Router do
+  use MyAppWeb, :router
+
+  pipeline :api do
+    plug :accepts, ["json"]
+    plug MyAppWeb.Authenticate
+  end
+
+  scope "/api", MyAppWeb do
+    pipe_through :api
+
+    resources "/documents", DocumentController, only: [:index, :show, :delete]
+  end
+end
+```
+
+The controller names the permission of each action. A list has no single resource to check, so `index` keeps the documents that the user may read with `:permitio.filter_objects/5`, which checks each document in its own tenant:
+
+```elixir title="lib/my_app_web/controllers/document_controller.ex"
+defmodule MyAppWeb.DocumentController do
+  use MyAppWeb, :controller
+  require Logger
+
+  plug MyAppWeb.Authorize,
+       [resource: "document", store: MyApp.Documents, action: "read"] when action == :show
+
+  plug MyAppWeb.Authorize,
+       [resource: "document", store: MyApp.Documents, action: "delete"] when action == :delete
+
+  def index(conn, _params) do
+    user = conn.assigns.current_scope.user
+    resource = &%{type: "document", key: &1.id, tenant: &1.tenant}
+    documents = MyApp.Documents.list()
+
+    case :permitio.filter_objects(:my_permit, user, "read", documents, %{resource: resource}) do
+      {:ok, readable} ->
+        json(conn, readable)
+
+      {:error, error} ->
+        Logger.error("no decision: #{error.message}")
+        conn |> put_status(:service_unavailable) |> json(%{error: :service_unavailable})
+    end
+  end
+
+  def show(conn, _params), do: json(conn, conn.assigns.object)
+
+  def delete(conn, _params) do
+    :ok = MyApp.Documents.delete(conn.assigns.object)
+    send_resp(conn, :no_content, "")
+  end
+end
+```
+
+:::warning An action without a plug runs without a check
+In this controller, an action that no `plug MyAppWeb.Authorize` names runs for every signed-in user. When you add an action, such as `update`, add its plug in the same change, or check in the action itself as `index` does. Test each action with a user who is denied.
+:::
+
+`MyApp.Documents` stands for your database. Each document has its tenant:
+
+```elixir title="lib/my_app/documents.ex"
+defmodule MyApp.Documents do
+  @documents [
+    %{id: "2026-report", tenant: "acme-corp", title: "Report 2026"},
+    %{id: "handbook", tenant: "acme-corp", title: "Handbook"},
+    %{id: "budget", tenant: "example-corp", title: "Budget"}
+  ]
+
+  def list, do: @documents
+  def get(id), do: Enum.find(@documents, &(&1.id == id))
+  def delete(_document), do: :ok
+end
+```
+
+The filter sends a check for every document. In your application, load only the documents that the page is about, such as those of one tenant.
+
+### 6. Try the application \{#phoenix-try}
+
+Start the application with `mix phx.server`, and send requests from another terminal:
+
+```bash
+curl -i -H "Authorization: Bearer john-token" http://localhost:4000/api/documents/2026-report
+```
+
+If the policy lets John read the documents of `acme-corp`, and Jane has a role on the resource instance `document:handbook` that lets them read it, the requests have these answers:
+
+| Request | Status | Body |
+|---|---|---|
+| `GET /api/documents/2026-report` with `john-token` | `200` | The document `2026-report` |
+| `GET /api/documents/2026-report` with `jane-token` | `403` | `{"error":"forbidden"}` |
+| `GET /api/documents/budget` with `john-token`. This document is in the tenant `example-corp`. | `403` | `{"error":"forbidden"}` |
+| `GET /api/documents/unknown` with `john-token` | `404` | `{"error":"not_found"}` |
+| `GET /api/documents` with `jane-token` | `200` | A list with the document `handbook` only |
+| `GET /api/documents` without a token | `401` | `{"error":"unauthorized"}` |
+| `GET /api/documents` with `john-token`, while the PDP is stopped | `503` | `{"error":"service_unavailable"}` |
+
+### Check permissions in LiveView \{#live-view}
+
+A plug runs for an HTTP request. The events of a LiveView come over its open connection, and a live navigation doesn't go through the plugs either. Check in `mount/3` whether the user may see the page, and in `handle_event/3` whether the user may do what the event asks for:
+
+```elixir title="lib/my_app_web/live/document_live.ex"
+defmodule MyAppWeb.DocumentLive do
+  use Phoenix.LiveView
+  require Logger
+
+  @impl true
+  def mount(%{"id" => id}, _session, socket) do
+    case authorize(socket, "read", MyApp.Documents.get(id)) do
+      :ok -> {:ok, assign(socket, id: id, message: "Document #{id}")}
+      {:refused, message} -> {:ok, socket |> put_flash(:error, message) |> redirect(to: "/")}
+    end
+  end
+
+  @impl true
+  def render(assigns) do
+    ~H"""
+    <p>{@message}</p>
+    <button phx-click="delete">Delete</button>
+    """
+  end
+
+  @impl true
+  def handle_event("delete", _params, socket) do
+    document = MyApp.Documents.get(socket.assigns.id)
+
+    case authorize(socket, "delete", document) do
+      :ok ->
+        :ok = MyApp.Documents.delete(document)
+        {:noreply, assign(socket, :message, "Deleted")}
+
+      {:refused, message} ->
+        {:noreply, assign(socket, :message, message)}
+    end
+  end
+
+  defp authorize(_socket, _action, nil), do: {:refused, "There is no such document"}
+
+  defp authorize(socket, action, document) do
+    resource = %{type: "document", key: document.id, tenant: document.tenant}
+
+    case :permitio.check(:my_permit, socket.assigns.current_scope.user, action, resource) do
+      {:ok, true} ->
+        :ok
+
+      {:ok, false} ->
+        {:refused, "You have no permission for this"}
+
+      {:error, error} ->
+        Logger.error("no decision: #{error.message}")
+        {:refused, "Try again later"}
+    end
+  end
+end
+```
+
+An `on_mount` hook sets `current_scope` before `mount/3` runs. `mix phx.gen.auth` generates one. Phoenix calls `mount/3` twice for a page that a browser opens, once for the HTML and once for the live connection, so the PDP gets two checks.
+
+The event loads the document again, because the page can stay open for hours, and the document can change in that time.
+
+If a page changes its document with `push_patch/2`, `mount/3` doesn't run again. Check the permission in `handle_params/3` too.
+
+A button that you hide in the page is no protection, because the browser can send every event. For the pages of Phoenix about this, see [Security considerations of LiveView](https://phoenix-live-view.hexdocs.pm/security-model.html).
+
+## Other web servers \{#other-servers}
+
+The SDK needs nothing from the web server, so the same pattern works with any of them. Put the check where the server lets you stop a request before the handler, such as `forbidden/2` of a `cowboy_rest` handler, or a plug in a `Plug.Router` with Bandit. For the web server of Erlang/OTP, see the example in the [Erlang quickstart](/sdk/erlang/quickstart-erlang).
+
+## Related pages
+
+- [Test code that uses the Erlang SDK](/sdk/erlang/testing)
+- [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries)
+- [Configure the Erlang SDK](/sdk/erlang/configuration)
+- [Permission checks with the Erlang SDK](/sdk/erlang/permission-checks)
+- [Troubleshoot the Erlang SDK](/sdk/erlang/troubleshooting)

@@ -1,0 +1,295 @@
+---
+sidebar_position: 1.10
+title: Use the AuthZEN API with the C++ SDK
+sidebar_label: AuthZEN API
+description: "Send AuthZEN evaluations, batches of evaluations, and subject, resource, and action searches to a PDP with the C++ SDK, and read the limits of each search."
+---
+
+`client.auth_zen()` asks the policy decision point (PDP) for decisions in the terms of AuthZEN, the Authorization API 1.0 of the OpenID AuthZEN working group. It evaluates the same policy as `client.check()`. This reference is for C++ developers whose application already uses AuthZEN's subjects, resources, and actions. For other applications, [`client.check()`](/sdk/cpp/permission-checks) needs less code.
+
+## Prerequisites
+
+- The C++ SDK in your project ([CMake setup](/sdk/cpp/quickstart-cpp#install-the-cpp-sdk))
+- A container PDP or the Cloud PDP ([Run the PDP](/overview/run-pdp)). Both serve every AuthZEN call.
+- Your environment API key in the variable `PERMIT_API_KEY` ([Get your API key](/overview/get-api-key)), and the URL of the PDP in `PERMIT_PDP_URL` if it is not `http://localhost:7766`
+
+`#include <permit/permit.h>` declares everything on this page. To include less, use `<permit/client.h>` and `<permit/services/auth_zen.h>`.
+
+## AuthZEN methods of the C++ SDK \{#methods}
+
+| Method | PDP endpoint | Returns |
+| --- | --- | --- |
+| [`evaluation`](#evaluation) | `POST /access/v1/evaluation` | The decision of one evaluation, a `permit::AuthZenDecision`. |
+| [`evaluations`](#evaluations) | `POST /access/v1/evaluations` | One `permit::AuthZenDecision` for each evaluation, in the same order. |
+| [`search_subjects`](#search-subjects) | `POST /access/v1/search/subject` | The users who can perform an action on a resource, a vector of `permit::AuthZenSubject`. |
+| [`search_resources`](#search-resources) | `POST /access/v1/search/resource` | The resource instances on which a user has a role, a vector of `permit::AuthZenResource`. |
+| [`search_actions`](#search-actions) | `POST /access/v1/search/action` | The permissions that a user's resource roles grant, a vector of texts such as `document:read`. |
+| [`metadata`](#metadata) | `GET /.well-known/authzen-configuration` | The URLs of the PDP's AuthZEN endpoints, a `permit::AuthZenMetadata`. |
+
+Each search reads every page of the result, and returns all items in one vector. The time limit of the call, `ClientOptions::pdp_timeout`, covers all pages together.
+
+## How AuthZEN fields map to Permit \{#mapping}
+
+| Field in C++ | AuthZEN field | Meaning in Permit |
+| --- | --- | --- |
+| `AuthZenSubject::type` | `subject.type` | `user` for a user of Permit. |
+| `AuthZenSubject::id` | `subject.id` | The user key. |
+| `AuthZenSubject::properties` | `subject.properties` | `first_name`, `last_name`, and `email` of the user. Every other property is a user attribute. |
+| `AuthZenResource::type` | `resource.type` | The resource type key. |
+| `AuthZenResource::id` | `resource.id` | The key of the resource instance. Leave it unset to ask about the resource type. |
+| `AuthZenResource::tenant` | `resource.properties.tenant` | The tenant key. |
+| `AuthZenResource::properties` | `resource.properties` | The resource attributes. A property with the name `tenant` throws `std::invalid_argument`, because the tenant has its own field. |
+| `AuthZenEvaluation::action` | `action.name` | The action key, without the resource type. |
+| `AuthZenEvaluation::context` | `context` | Data about the request that only your own policy code can read. The SDK merges it with `ClientOptions::context`. |
+
+:::warning Set the tenant in every AuthZEN evaluation
+The SDK adds no tenant to an AuthZEN request, and `ClientOptions::default_tenant` doesn't apply to it. When `AuthZenResource::tenant` is not set, a container PDP ignores the roles that the user has in a tenant, and the Cloud PDP checks the resource in the tenant `default`. Take the tenant from the object that your application stored, not from the request of the user. The PDP doesn't compare it with the tenant of the object in Permit, so a wrong tenant can allow a user who has no access.
+:::
+
+## Evaluate one request with `evaluation` \{#evaluation}
+
+`evaluation` asks whether a subject can perform an action on a resource:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    // Reads the variables PERMIT_API_KEY and PERMIT_PDP_URL.
+    const permit::Client client;
+
+    permit::AuthZenResource report("document", "2026-report");
+    report.tenant = "acme-corp";
+
+    const permit::AuthZenDecision answer =
+        client.auth_zen().evaluation({{"user", "john@permit.io"}, "read", report});
+    std::cout << "John " << (answer.decision ? "can" : "can't") << " read the report\n";
+    return answer.decision ? 0 : 1;
+  } catch (const std::exception& error) {
+    // No decision came, so nobody gets access.
+    std::cerr << error.what() << '\n';
+    return 2;
+  }
+}
+```
+
+When the policy lets John read the report, the program prints this and ends with status 0:
+
+```text title="Output"
+John can read the report
+```
+
+When the policy denies it, the program prints `John can't read the report` and ends with status 1. When the PDP can't be reached, `evaluation` throws a `permit::ConnectionError`, and the program ends with status 2. A failure is never a decision.
+
+`permit::AuthZenDecision` has two fields:
+
+- `decision` is `true` when the PDP allows the action, and `false` when the PDP denies it.
+- `context` is a `permit::JsonObject` with what the PDP adds to the decision, such as a reason. It is empty when the PDP adds nothing. Its content can change with the version of the PDP, so don't decide by it.
+
+The other samples on this page use the `client` of this program.
+
+### Send attributes with an evaluation \{#properties}
+
+Properties are attributes for attribute-based access control (ABAC) rules. They count for this evaluation only. In a container PDP they win over the stored attributes of the same name. The Cloud PDP doesn't evaluate ABAC rules.
+
+```cpp
+permit::AuthZenSubject jane("user", "jane@permit.io");
+jane.properties = {{"department", "finance"}};
+
+permit::AuthZenResource invoice("invoice", "inv-42");
+invoice.tenant = "acme-corp";
+invoice.properties = {{"amount", 1200}};
+
+permit::AuthZenEvaluation approve(jane, "approve", invoice);
+approve.context = {{"ip", "192.0.2.7"}};
+
+const bool allowed = client.auth_zen().evaluation(approve).decision;
+std::cout << (allowed ? "approved" : "refused") << '\n';
+```
+
+```text title="Output"
+refused
+```
+
+## Evaluate a batch with `evaluations` \{#evaluations}
+
+`evaluations` sends several evaluations in one request, and returns one decision for each, in the same order. An empty batch sends no request and returns an empty vector. This sample asks whether each of two users can read the same report:
+
+```cpp
+permit::AuthZenResource report("document", "2026-report");
+report.tenant = "acme-corp";
+
+const std::vector<permit::AuthZenEvaluation> questions = {
+    {{"user", "john@permit.io"}, "read", report},
+    {{"user", "jane@permit.io"}, "read", report},
+};
+const std::vector<permit::AuthZenDecision> answers = client.auth_zen().evaluations(questions);
+for (std::size_t i = 0; i < questions.size(); ++i) {
+  std::cout << questions[i].subject.id << (answers[i].decision ? " can" : " can't")
+            << " read the report\n";
+}
+```
+
+When only John can read the report, the sample prints:
+
+```text title="Output"
+john@permit.io can read the report
+jane@permit.io can't read the report
+```
+
+If the reply doesn't have one decision for each evaluation, the SDK throws a `permit::UnexpectedResponseError` and returns no decision. So `answers[i]` always belongs to `questions[i]`.
+
+AuthZEN also defines defaults for a whole batch, and the option `evaluations_semantic`, which lets a PDP stop at the first allowed or denied evaluation. The C++ SDK sends neither: each `AuthZenEvaluation` is complete, and the PDP evaluates every one.
+
+## Find the users who can act on a resource with `search_subjects` \{#search-subjects}
+
+`search_subjects` returns the users who can perform an action on a resource. It takes the type of the subject, the action, the resource, and optionally a context:
+
+```cpp
+permit::AuthZenResource report("document", "2026-report");
+report.tenant = "acme-corp";
+
+const std::vector<permit::AuthZenSubject> readers =
+    client.auth_zen().search_subjects("user", "read", report);
+for (const permit::AuthZenSubject& reader : readers) {
+  std::cout << reader.id << '\n';
+}
+```
+
+The sample prints the key of each user who can read the report:
+
+```text title="Output"
+john@permit.io
+jane@permit.io
+```
+
+Without a tenant in the resource, the PDP finds nobody. The PDP answers with users, whatever the type of the subject is.
+
+A container PDP finds the users whom a role allows. To also find the users whom only an ABAC rule allows, set the context flag `enable_abac_authorized_users`:
+
+```cpp
+permit::AuthZenResource report("document", "2026-report");
+report.tenant = "acme-corp";
+
+const auto readers = client.auth_zen().search_subjects(
+    "user", "read", report, {{"enable_abac_authorized_users", true}});
+std::cout << readers.size() << " users can read the report\n";
+```
+
+```text title="Output"
+3 users can read the report
+```
+
+ABAC evaluation takes more PDP resources, so set the flag only on the searches that need it. The Cloud PDP doesn't evaluate ABAC rules, with or without the flag.
+
+## Find the resources of a user with `search_resources` \{#search-resources}
+
+`search_resources` returns the resource instances of one type on which a user has a role. The PDP doesn't read the action of this search, so a result is not a decision. Send the results to `evaluations`, and keep the ones that the PDP allows. A result doesn't name the tenant of the object, and an evaluation needs it, so this code takes the tenant from the data of the application:
+
+```cpp
+// Stands for your database, which knows the tenant of each document.
+const std::map<std::string, std::string> tenant_of = {
+    {"2026-report", "acme-corp"},
+    {"salaries", "example-corp"},
+};
+const permit::AuthZenSubject john("user", "john@permit.io");
+const permit::AuthZenService auth_zen = client.auth_zen();
+
+std::vector<permit::AuthZenEvaluation> questions;
+for (permit::AuthZenResource& found : auth_zen.search_resources(john, "read", "document")) {
+  const auto document = tenant_of.find(found.id.value_or(""));
+  if (document == tenant_of.end()) continue;  // Your application doesn't have it.
+  found.tenant = document->second;
+  found.properties.clear();  // Decide by the attributes that the PDP has.
+  questions.emplace_back(john, "read", found);
+}
+
+const std::vector<permit::AuthZenDecision> answers = auth_zen.evaluations(questions);
+for (std::size_t i = 0; i < questions.size(); ++i) {
+  if (answers[i].decision) std::cout << "John can read " << *questions[i].resource.id << '\n';
+}
+```
+
+John has a role on the documents `2026-report` and `salaries`, and only the first role grants `read`:
+
+```text title="Output"
+John can read 2026-report
+```
+
+- **Tenant.** Set the tenant that your application has stored for each object, and not the same tenant for all results: the search finds objects in every tenant of the user. Skip an object that your data doesn't have. When the PDP has to name the tenant, use [`client.get_user_permissions()`](/sdk/cpp/permission-checks#user-permissions), which returns the tenant of each object.
+- **Properties.** `properties` of a result are the stored attributes of the object. An evaluation sends them again, and they win over the attributes that the object has by then. Clear them, as in the sample, to decide without them. A stored attribute with the name `tenant` is left out of the result.
+- **Tenant roles.** The search doesn't find the documents that only a role in the tenant lets the user read. For those, pass your own records to [`client.filter_objects()`](/sdk/cpp/permission-checks#filter-objects).
+
+## Find the actions of a user with `search_actions` \{#search-actions}
+
+`search_actions` returns the actions that a user's roles on resource instances grant. The PDP names each one as a permission, `<resource type>:<action>`, and an evaluation takes only the part after the colon:
+
+```cpp
+const std::vector<std::string> permissions = client.auth_zen().search_actions(
+    {"user", "john@permit.io"}, permit::AuthZenResource("document"));
+for (const std::string& permission : permissions) {
+  std::cout << permission.substr(permission.find(':') + 1) << '\n';
+}
+```
+
+For a user whose only resource role, on one document, grants `document:read` and `document:update`, the sample prints:
+
+```text title="Output"
+read
+update
+```
+
+For a whole type, as in this sample, the result has each action that the user can perform on at least one object of the type. Ask `evaluation` about an object before you allow anything on it. The search doesn't find what a role in a tenant grants. To list those permissions too, call [`client.get_user_permissions()`](/sdk/cpp/permission-checks#user-permissions).
+
+## Read the AuthZEN metadata of a PDP with `metadata` \{#metadata}
+
+`metadata` returns the URL of the PDP and of each AuthZEN endpoint, as the PDP names them:
+
+```cpp
+const permit::AuthZenMetadata metadata = client.auth_zen().metadata();
+std::cout << metadata.policy_decision_point << '\n'
+          << metadata.access_evaluation_endpoint << '\n';
+```
+
+```text title="Output"
+http://localhost:7766
+http://localhost:7766/access/v1/evaluation
+```
+
+The other fields are `access_evaluations_endpoint`, `search_subject_endpoint`, `search_resource_endpoint`, and `search_action_endpoint`.
+
+The PDP builds the URLs from the request, so behind a proxy they can differ from the PDP URL of your client. The SDK doesn't use them: every call goes to the PDP URL that you configure. The Cloud PDP answers this call without checking the API key, so don't use it to test a key.
+
+## Limits of the AuthZEN searches \{#limits}
+
+| Call | Limit | What to do |
+| --- | --- | --- |
+| `search_subjects` | A container PDP leaves out the users whom only an ABAC rule allows. | Set the context flag `enable_abac_authorized_users`. |
+| `search_subjects` | The PDP finds nobody for a resource without a tenant. | Set `AuthZenResource::tenant`. |
+| `search_resources` | The action isn't read: the result has every object on which the user has a role. | Send the results to `evaluations`. |
+| `search_resources`, `search_actions` | What a role in a tenant grants isn't found. | Call `client.get_user_permissions()`, or filter your own records with `client.filter_objects()`. |
+| `search_actions` | With a tenant in the resource, a container PDP can find nothing. | Leave `AuthZenResource::tenant` unset in this search. |
+
+For the searches of Permit Nexus PDP, see [AuthZen search on Nexus PDP](/concepts/pdp/nexus-pdp-feature-parity#authzen-search). The Cloud PDP limits the request rate of the AuthZEN endpoints. See [Cloud PDP rate limits](/concepts/pdp/cloud-pdp-capabilities#rate-limits).
+
+## Errors \{#errors}
+
+Every method throws if it fails, and returns no part of a result:
+
+- **A value that can't be sent.** A blank subject type, subject ID, resource type, resource ID, action, or tenant throws `std::invalid_argument`, for example `authzen_evaluation: subject.id is blank`. So do a resource type with a colon and a property with the name `tenant`. The SDK sends no request.
+- **A wrong API key.** Status 401 throws `permit::UnauthorizedError`, and status 403 throws `permit::ForbiddenError`. A container PDP accepts only the API key that it runs with.
+- **Another error status.** The error is a `permit::ApiError` with the `status()`.
+- **A reply without a decision.** A reply with status 200 that doesn't hold the decisions or the results throws `permit::UnexpectedResponseError`.
+- **No reply.** `permit::ConnectionError`, or `permit::TimeoutError` when the time limit ended.
+
+The SDK sends an AuthZEN request again after a lost connection and after the statuses 429, 500, 502, 503, and 504. See [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries).
+
+## Related pages
+
+- [Permission checks with the C++ SDK](/sdk/cpp/permission-checks)
+- [Query a container PDP with the C++ SDK](/sdk/cpp/container-pdp-queries)
+- [AuthZen compatibility of the PDP](/concepts/pdp/overview#authzen-compatibility)
+- [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/)

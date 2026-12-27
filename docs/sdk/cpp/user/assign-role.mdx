@@ -1,0 +1,175 @@
+---
+sidebar_position: 7
+title: Assign a role to a user with the C++ SDK
+sidebar_label: assign_role
+description: "Reference for client.users().assign_role() in the C++ SDK, which assigns a role to a user within a tenant or on a resource instance."
+---
+
+`client.users().assign_role()` assigns a role to a user within one tenant of a Permit.io environment. The role applies only in that tenant. This reference is for C++ developers who grant permissions from backend code. The same method assigns a role on one resource instance, such as a single document: see [Assign a resource role](/sdk/cpp/user/assign-resource-role).
+
+## `users().assign_role()` signature
+
+```cpp
+permit::RoleAssignmentRead permit::UsersService::assign_role(
+    std::string_view user, const permit::UserRoleCreate& role) const;
+```
+
+## `users().assign_role()` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `user` | `std::string_view` | Yes | The key of the user who gets the role. The user ID also works. |
+| `role` | `const permit::UserRoleCreate&` | Yes | The role and the tenant in which it applies. |
+
+## `UserRoleCreate` members for a role in a tenant \{#payload}
+
+The constructor of `permit::UserRoleCreate` takes the role. Set the other members by name:
+
+| Member | Type | Required | Description |
+|---|---|---|---|
+| `role` | `std::string` | Yes | The key or the ID of the role to assign. |
+| `tenant` | `permit::Field<std::string>` | Yes | The key or the ID of the tenant in which the role applies. Use `default` for the default tenant. |
+| `resource_instance` | `permit::Field<std::string>` | No | Leave it out for a role in a tenant. |
+
+The compiler doesn't tell you when `tenant` is missing, because a role on a resource instance can go without it. The SDK sends such a request, and the Permit API refuses it.
+
+## Example: assign a role with `users().assign_role()` \{#implementation}
+
+The example gives the user `john@permit.io` the role `editor` in the `default` tenant. The user, the role, and the tenant must exist in the environment. Set the environment variable `PERMIT_API_KEY` to your environment API key before you run the program:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+
+    permit::UserRoleCreate editor("editor");
+    editor.tenant = "default";
+    const permit::RoleAssignmentRead assignment =
+        client.users().assign_role("john@permit.io", editor);
+    std::cout << assignment.user << " is " << assignment.role << " in "
+              << assignment.tenant.value_or("no tenant") << '\n';
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The program prints `john@permit.io is editor in default`. Assigning a role that the user already has also succeeds, and returns the assignment that exists. The user's first role in a tenant also makes the user a member of that tenant.
+
+## Check the role right after the assignment \{#wait-for-the-pdp}
+
+The policy decision point (PDP) gets a role a moment after Permit stores it. A check that runs before that is denied, although the user has the role. If you run the PDP container, create the client with `facts_via_pdp`, and assign the role on the service that `wait_for_sync()` returns. The call then returns after the PDP has the role, or throws after the time that you give:
+
+```cpp
+#include <chrono>
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    permit::ClientOptions options;
+    options.facts_via_pdp = true;
+    const permit::Client client(options);
+
+    permit::UserRoleCreate editor("editor");
+    editor.tenant = "default";
+    const permit::SyncWait wait(std::chrono::seconds(10), permit::SyncPolicy::fail);
+    client.users().wait_for_sync(wait).assign_role("john@permit.io", editor);
+
+    for (const char* user : {"john@permit.io", "sam@permit.io"}) {
+      const bool allowed = client.check(user, "update", "document");
+      std::cout << user << (allowed ? " may" : " may not") << " update documents\n";
+    }
+  } catch (const std::exception& error) {
+    std::cerr << "No decision: " << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+When the role `editor` grants `document:update` and Sam doesn't have the role, the program prints:
+
+```text
+john@permit.io may update documents
+sam@permit.io may not update documents
+```
+
+When the program can't reach the PDP, it prints `No decision:` with the cause and allows nothing. `wait_for_sync()` throws a `std::logic_error` when the client doesn't have `facts_via_pdp`. [Facts through the PDP](/sdk/cpp/configuration#facts-via-pdp) describes the options.
+
+## `users().assign_role()` return value and errors \{#errors}
+
+On success, `assign_role()` returns a `permit::RoleAssignmentRead`:
+
+| Member | Type | Description |
+|---|---|---|
+| `user`, `role` | `std::string` | The keys of the user and the role. |
+| `tenant` | `std::optional<std::string>` | The key of the tenant. |
+| `resource_instance`, `resource_instance_id` | `std::optional<std::string>` | The resource instance on which the role applies, such as `document:doc-1`, and its ID. `std::nullopt` for a role in a tenant. |
+| `id` | `std::string` | The ID of the role assignment, a UUID. |
+| `user_id`, `role_id`, `tenant_id` | `std::string` | The IDs of the objects that the role assignment connects. |
+| `organization_id`, `project_id`, `environment_id` | `std::string` | The IDs of the organization, the project, and the environment. |
+| `created_at` | `permit::Timestamp` | The time of the assignment, in UTC. |
+
+If the call fails, it throws one of these exceptions:
+
+| Exception | Cause |
+|---|---|
+| `permit::NotFoundError` | Status 404: the environment doesn't have the user, the role, or the tenant. |
+| `permit::ConflictError` | Status 409: another call for the same assignment ran at the same moment. |
+| `permit::ApiError` | Another error status, such as for a role without a tenant and without a resource instance. Status 424: the PDP didn't get the role in time. |
+| `permit::ValidationError` | Status 422: a value isn't valid. `details().errors` lists the fields. |
+| `permit::UnauthorizedError`, `permit::ForbiddenError` | Status 401 or 403: the API key is invalid, or has no access to the environment. |
+| `permit::ConnectionError`, `permit::TimeoutError` | No reply came, or not in time. Permit may have assigned the role. |
+| `std::invalid_argument` | `user` is blank or holds a character that a key can't hold, such as `/`, or `tenant` is blank. The SDK sends no request. |
+
+`assign_role()` is safe to repeat, so the SDK sends it again after status 429, 500, 502, 503, or 504 and after a failed connection. It also repeats after status 409, when an earlier attempt of the same call may have assigned the role. [Handle errors and retries](/sdk/cpp/errors-and-retries) describes the exceptions and the retry rules.
+
+A `permit::NotFoundError` doesn't say in its type which of the three objects is missing. Print `what()`, which quotes the text of the Permit API:
+
+```cpp
+permit::UserRoleCreate role("edittor");  // a mistyped key
+role.tenant = "default";
+try {
+  client.users().assign_role("john@permit.io", role);
+} catch (const permit::NotFoundError& error) {
+  std::cout << error.what() << '\n';
+}
+```
+
+The output has the name of the operation, the status, the error code, the text of the Permit API, and the ID of the request, such as:
+
+```text
+assign_role_to_user: status 404 NOT_FOUND: The requested data could not be found (request 8a0f3c62d1b94e07)
+```
+
+## `role_assignments().assign()`: the user in the struct \{#role-assignments-assign}
+
+`client.role_assignments().assign()` does the same with a `permit::RoleAssignmentCreate`, which holds the user as well:
+
+```cpp
+permit::RoleAssignmentCreate assignment("editor", "john@permit.io");
+assignment.tenant = "default";
+client.role_assignments().assign(assignment);
+```
+
+:::warning The constructor takes the role first, and then the user
+Both parameters are texts, so the compiler accepts them in the wrong order. The call then fails with a `permit::NotFoundError`, or assigns something else if your environment has such keys.
+:::
+
+To assign many roles in one request, pass a list of `permit::RoleAssignmentCreate` to `client.role_assignments().bulk_assign()`. See [Bulk operations](/sdk/cpp/bulk-operations).
+
+## Related role assignment methods
+
+- [Unassign a role from a user with the C++ SDK](/sdk/cpp/user/unassign-role)
+- [Get the roles assigned to a user with the C++ SDK](/sdk/cpp/user/get-assigned-roles)
+- [Assign a resource role to a user with the C++ SDK](/sdk/cpp/user/assign-resource-role)
+- [Give a role to a group of users with the C++ SDK](/sdk/cpp/groups)
+- [Assign or remove many roles in one request](/sdk/cpp/bulk-operations)

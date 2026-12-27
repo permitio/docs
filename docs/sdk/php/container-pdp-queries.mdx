@@ -1,0 +1,342 @@
+---
+sidebar_position: 1.09
+title: Query a container PDP with the PHP SDK
+sidebar_label: Container PDP queries
+description: "See which PHP SDK calls need a container PDP, and list a user's permissions, the users authorized on a resource, and local role assignments, or check access to a URL and in all tenants."
+---
+
+The Permit.io PHP SDK asks the policy decision point (PDP) more questions than `$permit->check()` does: who can act on a resource, in which tenants a user can act, which role assignments the PDP holds, or whether a user can call a URL. The Cloud PDP serves some of these calls, and the others need a container PDP. This reference is for backend developers who choose a PDP for a PHP application, or whose call failed with "Only the PDP container serves this call".
+
+## Calls that each PDP serves \{#pdp-support}
+
+Every call in the table goes to the PDP URL of the client, and needs an environment API key.
+
+| Call | PDP endpoint | Container PDP | Cloud PDP |
+|---|---|---|---|
+| [`$permit->check()`](/sdk/php/permission-checks#check) | `POST /allowed` | Yes | Yes |
+| [`$permit->bulkCheck()`](/sdk/php/permission-checks#bulk-check), [`$permit->filterObjects()`](/sdk/php/permission-checks#filter-objects) | `POST /allowed/bulk` | Yes | Yes |
+| [`$permit->getUserPermissions()`](#user-permissions) | `POST /user-permissions` | Yes | Yes |
+| [`$permit->getAuthorizedUsers()`](#authorized-users) | `POST /authorized_users` | Yes | Yes |
+| [`$permit->getUserTenants()`](#user-tenants) | `POST /user-tenants` | Yes | Yes |
+| [`$permit->authZen()`](/sdk/php/authzen) | `POST /access/v1/*`, `GET /.well-known/authzen-configuration` | Yes | Yes |
+| [`$permit->getLocalRoleAssignments()`, `$permit->getAllLocalRoleAssignments()`](#local-role-assignments) | `GET /local/role_assignments` | Yes | No |
+| [`$permit->checkUrl()`](#check-url) | `POST /allowed_url` | Yes | No |
+| [`$permit->checkInAllTenants()`](#all-tenants-check) | `POST /allowed/all-tenants` | Yes | No |
+
+Three more cases need a container PDP:
+
+- **Attribute-based access control (ABAC) policies.** The Cloud PDP doesn't evaluate ABAC policies, whatever the call, and the reply doesn't say so. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+- **Facts through the PDP.** With the option `factsViaPdp: true`, writes of users, tenants, role assignments, resource instances, and relationship tuples go to the PDP. See [Send facts through the PDP](/sdk/php/configuration#facts-via-pdp).
+- **A wait for the sync.** Only a container PDP waits until a change has reached it. See [Send facts through the PDP](/sdk/php/configuration#facts-via-pdp).
+
+For the calls that Permit Nexus PDP serves, see [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
+
+## Prerequisites
+
+- PHP 8.3 or later, and version 1 of the `permitio/permit-php` package. See [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+- Your environment API key ([Get your API key](/overview/get-api-key))
+- A container PDP ([Run the PDP](/overview/run-pdp)). `getAuthorizedUsers()` needs PDP version 0.4.0 or later, and `getLocalRoleAssignments()` needs version 0.3.0 or later. `checkUrl()` needs version 0.2.19 or later, and 0.8.0 or later for regex mapping rules.
+
+## Connect the client to a container PDP \{#client}
+
+Pass the address of the container as `pdpUrl`, or set the environment variable `PERMIT_PDP_URL`. Without either, the client uses `http://localhost:7766`. The complete program below asks one question of the container. Set the environment variable `PERMIT_API_KEY` to your environment API key before you run it.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
+
+use Permit\CheckResource;
+use Permit\Permit;
+
+$permit = new Permit(pdpUrl: 'http://localhost:7766');
+
+$documents = new CheckResource('document', tenant: 'acme-corp');
+$allowed = $permit->check('john@permit.io', 'write', $documents);
+
+echo $allowed ? 'John can write documents' : 'John cannot write documents', PHP_EOL;
+```
+
+When John has a role in the tenant `acme-corp` that grants `write` on `document`, the program prints:
+
+```text
+John can write documents
+```
+
+The other samples on this page use the `$permit` client of this program.
+
+:::note A client in a container
+Inside a container, `localhost` is that container, and not the host or the PDP. In Docker Compose, use the service name of the PDP, such as `http://pdp:7000`. The PDP listens on port 7000 inside its container.
+:::
+
+## List the tenants of a user with `getUserTenants()` \{#user-tenants}
+
+`$permit->getUserTenants($user, $context)` returns the tenants in which the user has a role, as a list of `Permit\Decision\TenantDetails`. Each item has the `$key` and the `$attributes` of the tenant. The container PDP and the Cloud PDP both serve the call. Your own policy code can't read the context in this call.
+
+```php
+foreach ($permit->getUserTenants('john@permit.io') as $tenant) {
+    echo $tenant->key, PHP_EOL;
+}
+```
+
+For a user with a role in the tenants `default` and `acme-corp`, the sample prints both keys:
+
+```text
+default
+acme-corp
+```
+
+The list is empty for a user who has no role in any tenant. It leaves out a tenant in which the user is a member without a role, and a tenant in which the user has roles on single resource instances only.
+
+## List the users authorized on a resource with `getAuthorizedUsers()` \{#authorized-users}
+
+`$permit->getAuthorizedUsers($action, $resource, $context)` returns the users who can perform the action on the resource, each with the role assignments that grant the access. Name a resource instance with the `key` of the `CheckResource`, or leave the `key` out to ask about the resource type. The container PDP and the Cloud PDP both serve the call.
+
+```php
+use Permit\CheckResource;
+
+$report = new CheckResource('document', 'report-7', tenant: 'acme-corp');
+$found = $permit->getAuthorizedUsers('write', $report);
+
+foreach ($found->users as $user) {
+    foreach ($user->assignments as $assignment) {
+        echo $user->key, ' as ', $assignment->role, ' on ', $assignment->resource, PHP_EOL;
+    }
+}
+```
+
+For one user with a tenant-level role and another with a role on the report, the sample prints:
+
+```text
+john@permit.io as editor on __tenant:acme-corp
+jane@permit.io as document#editor on document:report-7
+```
+
+| Property | Type | Description |
+|---|---|---|
+| `$found->resource` | `string` | The resource of the question, such as `document:report-7`, or `document:*` for a type. |
+| `$found->tenant` | `string` | The key of the tenant. |
+| `$found->users` | `list<AuthorizedUser>` | The users with access. The list is empty when nobody has access. |
+| `$user->key` | `string` | The user key. |
+| `$user->assignments` | `list<AuthorizedUserAssignment>` | The assignments that grant the access, with `$user`, `$tenant`, `$resource`, and `$role`. |
+
+A tenant-level role has the resource `__tenant:<tenant_key>`. A container PDP writes its role as `editor`, and the Cloud PDP writes `__tenant#editor`.
+
+A container PDP lists a user whom only an ABAC rule allows when you pass the context flag `enable_abac_authorized_users`. ABAC evaluation takes more PDP resources, so pass the flag only on the calls that need it:
+
+```php
+use Permit\CheckResource;
+
+$found = $permit->getAuthorizedUsers(
+    'write',
+    new CheckResource('document', 'report-7', tenant: 'acme-corp'),
+    context: ['enable_abac_authorized_users' => true],
+);
+```
+
+Your own policy code can't read the context in this call. If it makes an attribute from the context, a rule on that attribute can decide otherwise than in `$permit->check()`.
+
+See [List the users authorized on a resource](/how-to/enforce-permissions/authorized-users).
+
+## Get a user's permissions with `getUserPermissions()` \{#user-permissions}
+
+`$permit->getUserPermissions()` returns the roles and the permissions of a user in each tenant and on each resource instance. The container PDP and the Cloud PDP both serve the call. The result is an array of `Permit\Decision\ObjectPermissions`, with the object as the key:
+
+```php
+$permissions = $permit->getUserPermissions('john@permit.io', tenants: ['acme-corp']);
+
+foreach ($permissions as $object => $entry) {
+    echo $object, ' [', implode(', ', $entry->roles), '] ';
+    echo implode(', ', $entry->permissions), PHP_EOL;
+}
+```
+
+For a user with the role `editor` in the tenant `acme-corp`, and the role `reviewer` on one document, the sample prints:
+
+```text
+__tenant:acme-corp [editor] document:read, document:write
+document:report-8 [reviewer] document:read, document:comment
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `$user` | `CheckUser\|string` | Required | The user. |
+| `$tenants` | `list<string>` | All | Tenant keys. Only the entries of these tenants are returned. |
+| `$resources` | `list<string>` | All | Resource instances, such as `document:report-7`. |
+| `$resourceTypes` | `list<string>` | All | Resource type keys, such as `document`, and `__tenant` for the tenant entries. |
+| `$context` | `array` | `[]` | With the flag `enable_abac_user_permissions`, the result has [the permissions of ABAC rules](#user-permissions-abac) too. |
+
+| Property of an entry | Type | Description |
+|---|---|---|
+| `$permissions` | `list<string>` | The permissions, such as `document:read`. |
+| `$roles` | `list<string>` | The roles that grant them. |
+| `$tenant` | `?TenantDetails` | The tenant, with its `$key` and `$attributes`. |
+| `$resource` | `?ResourceDetails` | The resource instance, with its `$type`, `$key`, and `$attributes`. It is `null` for a tenant entry. |
+
+- **Leave a filter out to ask for everything.** An empty list throws an `\InvalidArgumentException`: "tenants is an empty list, which names nothing to look for. Leave it out to get all." When your list is empty because the user can see no tenant, don't call the method.
+- **A filter isn't a permission check.** Before you use an entry for one tenant, compare `$entry->tenant?->key` with the key of that tenant.
+- **The context doesn't reach your own policy code.** If that code makes an attribute from the context, a rule on the attribute can decide otherwise than in `$permit->check()`.
+
+### Include the permissions of ABAC rules \{#user-permissions-abac}
+
+A container PDP adds the permissions that ABAC rules grant when you pass the context flag `enable_abac_user_permissions` and a list of resource types. Name `__tenant` in the list too, to keep the permissions of tenant-level roles:
+
+```php
+$permissions = $permit->getUserPermissions(
+    'john@permit.io',
+    tenants: ['acme-corp'],
+    resourceTypes: ['document', '__tenant'],
+    context: ['enable_abac_user_permissions' => true],
+);
+```
+
+For what the filters leave out, see [Get all permissions of a user](/how-to/enforce-permissions/user-permissions#filtering-out-the-results).
+
+## List role assignments from the PDP with `getLocalRoleAssignments()` \{#local-role-assignments}
+
+`$permit->getAllLocalRoleAssignments($filter)` iterates over the role assignments that a container PDP holds, and requests the pages as the loop needs them. `$permit->getLocalRoleAssignments($filter, $page, $perPage)` returns one `Page`. Only a container PDP serves these calls.
+
+```php
+use Permit\Filter\LocalRoleAssignmentFilter;
+
+$ofJohn = new LocalRoleAssignmentFilter(user: 'john@permit.io', tenant: 'acme-corp');
+
+foreach ($permit->getAllLocalRoleAssignments($ofJohn) as $assignment) {
+    echo $assignment->role, ' on ';
+    echo $assignment->resourceInstance ?? 'the tenant ' . $assignment->tenant, PHP_EOL;
+}
+```
+
+For a user with a tenant-level role and a role on one document, the sample prints one line for each:
+
+```text
+editor on the tenant acme-corp
+reviewer on document:report-8
+```
+
+Every argument of `LocalRoleAssignmentFilter` is optional. Without a filter, the call returns every role assignment:
+
+| Argument | Returns role assignments |
+|---|---|
+| `user` | Of the user with this key. |
+| `role` | Of the role with this key. |
+| `tenant` | In the tenant with this key. Without `tenant`, the result covers all tenants. |
+| `resource` | On instances of the resource type with this key. |
+| `resourceInstance` | On this resource instance, in the form `type:key`, such as `document:report-7`. |
+
+`$page` starts at 1. `$perPage` is 30 unless you set it, and 100 at most. A page has no total count: `$totalCount` and `$pageCount` are `null`.
+
+The PDP answers from the data that it has loaded, so a role assignment that you created a moment ago can be missing. To read the role assignments that Permit stores, call `$permit->roleAssignments()->list()`. See [Get the role assignments of a user](/sdk/php/user/get-assigned-roles).
+
+:::warning A role assignment isn't a decision
+The list has what is assigned, not what the policy allows. To protect an action, call `$permit->check()`.
+:::
+
+## Check access to a URL with `checkUrl()` \{#check-url}
+
+`$permit->checkUrl($user, $httpMethod, $url, $tenant, $context)` asks whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule. Only a container PDP serves the call.
+
+```php
+$url = 'https://app.example.com/documents/report-7';
+
+foreach (['GET', 'DELETE'] as $method) {
+    $allowed = $permit->checkUrl('john@permit.io', $method, $url, tenant: 'acme-corp');
+    echo $method, ': ', $allowed ? 'allowed' : 'denied', PHP_EOL;
+}
+```
+
+When the rules map `GET` to `read` and `DELETE` to `delete` on `document`, and John is an editor who can't delete, the sample prints:
+
+```text
+GET: allowed
+DELETE: denied
+```
+
+:::warning `checkUrl()` checks the resource type and not the object
+The PDP checks the resource type of the rule. The parts of the URL, such as `report-7`, are attributes, and not the key of a resource instance. A role on `document:report-7` doesn't count, and a role in the tenant counts for every document. To decide about one object, call `$permit->check()` with its key and its tenant.
+:::
+
+- **The result is `false`** when the policy denies the action, and also when no rule matches the URL and the method.
+- **Pass the full URL**, with the scheme and the host. The SDK sends the method and the URL to the PDP as you give them, and doesn't fetch the URL.
+- **`$tenant` is required.** This call doesn't use the default tenant of the client.
+- **A repeated query parameter** that the rule reads makes the PDP deny the request.
+
+Create the rules in the Permit dashboard, or with `$permit->proxyConfigs()`. See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check), [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check), and [Create URL mapping rules from code](/sdk/php/environment-administration#proxy-configs).
+
+## Find the tenants where a user can act with `checkInAllTenants()` \{#all-tenants-check}
+
+`$permit->checkInAllTenants($user, $action, $resource, $context)` returns the tenants in which the user can perform one action, as a list of `TenantDetails`. Only a container PDP serves the call.
+
+```php
+foreach ($permit->checkInAllTenants('john@permit.io', 'write', 'document') as $tenant) {
+    echo $tenant->key, PHP_EOL;
+}
+```
+
+For a user who can write documents in `default` and `acme-corp`, and not in `globex`, the sample prints:
+
+```text
+default
+acme-corp
+```
+
+- **The tenant of the resource doesn't matter.** The PDP checks every tenant of the environment.
+- **A resource instance isn't matched to its tenant.** With a resource such as `document:report-7`, the result can have a tenant that the document isn't in, because the PDP counts the user's roles in each tenant.
+- **On the Cloud PDP**, call `$permit->getUserPermissions()` without `tenants`, and read the entries whose key starts with `__tenant:`.
+
+See [Check a permission in all tenants](/how-to/enforce-permissions/all-tenants-check).
+
+## Handle a container-only call on the Cloud PDP \{#container-pdp-only-error}
+
+The Cloud PDP answers a call that only a container PDP serves with the status `404` and an empty body. The SDK throws a `NotFoundException` after one request, without a retry, and its message names the cause:
+
+```php
+use Permit\Exception\NotFoundException;
+
+try {
+    $permit->checkUrl('john@permit.io', 'GET', 'https://app.example.com/', tenant: 'acme-corp');
+} catch (NotFoundException $e) {
+    echo $e->getMessage(), PHP_EOL;
+}
+```
+
+With `https://cloudpdp.api.permit.io` as the PDP URL, the sample prints:
+
+```text
+check_url: status 404. Only the PDP container serves this call. The cloud PDP does not
+```
+
+Point the client at a container PDP to fix the error. An empty list or `false` is never the result of a failed call: each of these methods throws when it gets no answer.
+
+## An empty answer from a container that started a moment ago \{#not-loaded}
+
+A container that hasn't loaded its policy yet answers some calls with status 200 and an empty result, and the SDK can't tell that from a real answer:
+
+| Call | Answer before the policy is loaded |
+|---|---|
+| `checkUrl()` | `false` |
+| `checkInAllTenants()`, `getUserTenants()` | An empty list |
+| `check()` | Throws a `ServerException`, because the container answers with status 500 |
+
+None of these answers gives access. Set up the readiness check of the container, so that your platform sends traffic only to a PDP that is ready. See [PDP health check endpoints](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints).
+
+## Errors of the PDP queries \{#errors}
+
+| Exception | Cause |
+|---|---|
+| `NotFoundException`: "Only the PDP container serves this call." | The PDP URL is the Cloud PDP. |
+| `\InvalidArgumentException` | A key, an action, a URL, or a tenant is blank, a filter is an empty list, or `$page` or `$perPage` is below 1. The SDK sends no request. |
+| `UnauthorizedException`, `ForbiddenException` | The PDP doesn't accept the API key. Start the container with the API key of the client. |
+| `UnexpectedResponseException` | The PDP answered with a success status, and the body isn't the result of the call. |
+| `ConnectionException`, `TimeoutException` | The PDP gave no reply, or no complete reply in time. |
+
+See [Errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+
+## Related pages
+
+- [Check permissions with the PHP SDK: every kind of check](/sdk/php/permission-checks)
+- [Use the AuthZEN API with the PHP SDK](/sdk/php/authzen)
+- [Configure the PHP SDK](/sdk/php/configuration)
+- [Filter data by permission](/how-to/enforce-permissions/data-filtering)

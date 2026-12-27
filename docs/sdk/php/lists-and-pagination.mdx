@@ -1,0 +1,243 @@
+---
+sidebar_position: 1.07
+title: Lists and pagination in the PHP SDK
+sidebar_label: Lists and pagination
+description: "Read one page or every page of a list with the PHP SDK, filter the list, read its counts, and delete what a list returns."
+---
+
+Every list in the PHP SDK has two methods: a `list` method returns one page, and an `all` method reads every page while your loop runs. This reference is for PHP developers who read users, tenants, role assignments, or other Permit.io objects from backend code. It describes version 1 of the `permitio/permit-php` package.
+
+Use `all` when you process every item, for example in a sync job. Use `list` when you show one page at a time, for example in an admin screen.
+
+| Service | One page | Every page |
+|---|---|---|
+| `$permit->users()`, `$permit->tenants()`, `$permit->roles()`, `$permit->resources()`, and most others | `list()` | `all()` |
+| `$permit->tenants()`, for the users of a tenant | `listTenantUsers()` | `allTenantUsers()` |
+| `$permit->resourceInstances()`, `$permit->relationshipTuples()`, `$permit->roleAssignments()`, with the details of related objects | `listDetailed()` | `allDetailed()` |
+| `$permit->groups()`, for what belongs to a group | `listUsers()`, `listRoles()`, `listChildren()`, `listParents()` | `allUsers()`, `allRoles()`, `allChildren()`, `allParents()` |
+| `$permit->policyGuards()` | `listScopes()`, `listRules()` | `allScopes()`, `allRules()` |
+| `$permit->elements()` | `listAccessRequests()`, `listOperationApprovals()` | `allAccessRequests()` |
+| `$permit`, for the role assignments that a container PDP holds | `getLocalRoleAssignments()` | `getAllLocalRoleAssignments()` |
+
+The examples assume an initialized `Permit` client in `$permit`, as set up in [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+
+## Read every item with an `all` method \{#read-every-item}
+
+An `all` method returns a `Permit\Paged` object for a `foreach` loop. This complete program prints every tenant of the environment. Set the environment variable `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
+
+use Permit\Permit;
+
+$permit = new Permit();
+
+foreach ($permit->tenants()->all() as $tenant) {
+    echo $tenant->key, ': ', $tenant->name, PHP_EOL;
+}
+```
+
+The program prints one line for each tenant:
+
+```text
+default: Default Tenant
+acme-corp: Acme Corp
+globex: Globex
+```
+
+A `Paged` object works like this:
+
+- **Requests.** `all()` itself sends nothing. The loop requests a page when it needs the next item, so a loop that stops early with `break` sends no more requests. The loop ends at the first page without items, so it sends one request more than there are pages with items.
+- **Errors.** When a page fails, the loop throws a `PermitException`. A failed page never looks like the end of the list. Put the `try` block around the loop, not around the call of `all()`.
+- **Timeouts and retries.** Each page is a request of its own, with its own timeout and retries.
+- **A second loop** over the same object reads the list again from its first page.
+- **Keys.** The keys of the loop count the items from 0, across all pages.
+- **Changes during the loop.** An item that someone creates or deletes moves other items to another page. The loop can then miss an item, or return one twice.
+
+To get an array, use `iterator_to_array($permit->tenants()->all())`. The array holds every item in memory.
+
+### Delete what a list returns \{#delete-in-a-loop}
+
+Read all items first, and delete them afterwards. A loop that deletes while it reads moves the later items to pages that the loop has already read, and some of them stay.
+
+```php
+use Permit\Filter\UserFilter;
+
+$withoutRoles = iterator_to_array($permit->users()->all(new UserFilter(role: '')));
+
+foreach ($withoutRoles as $user) {
+    $permit->users()->delete($user->key);
+}
+
+echo count($withoutRoles), ' users deleted', PHP_EOL;
+```
+
+For a set of more than a few users, collect the keys and send them with [`$permit->users()->bulkDelete()`](/sdk/php/bulk-operations#bulk-users).
+
+## Read one page with a `list` method \{#read-one-page}
+
+A `list` method takes the number of the page and the size of a page. This code reads the first page of 50 users:
+
+```php
+$page = $permit->users()->list(page: 1, perPage: 50);
+
+echo count($page), ' of ', $page->totalCount, ' users', PHP_EOL;
+
+foreach ($page as $user) {
+    echo $user->key, PHP_EOL;
+}
+```
+
+In an environment with two users, the sample prints:
+
+```text
+2 of 2 users
+john@permit.io
+jane@permit.io
+```
+
+### Parameters of a list \{#list-parameters}
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `$filter` | A class of `Permit\Filter`, or `null` | `null` | Which items to return. `null` returns all. Lists without filters, such as `$permit->projects()->list()`, don't have this parameter. |
+| `$page` | `int` | `1` | The number of the page, from 1. An `all` method starts at this page. |
+| `$perPage` | `?int` | `null` | The number of items on a page. With `null`, a `list` method returns 30 items, and an `all` method requests the largest page that the list allows. |
+| `$includeTotalCount` | `bool` | `false` | Only for some lists. See [Read the counts of a list](#counts). |
+
+Pass the parameters by name, as the sample does. The position of `$page` differs between lists with and without a filter.
+
+### Properties of a `Permit\Page` \{#page}
+
+| Property | Type | Description |
+|---|---|---|
+| `$items` | `list` | The items. The list is empty for a page after the last one. |
+| `$page` | `int` | The number of the page. |
+| `$totalCount` | `?int` | The number of items on all pages, or `null` when the reply has no count. |
+| `$pageCount` | `?int` | The number of pages, or `null` when the reply has no count. |
+
+`count($page)` is the number of items on this page, and not of the whole list. A `foreach` loop over the page returns its `$items`.
+
+## Read the counts of a list \{#counts}
+
+Not every list of the Permit API reports counts:
+
+| List | `$totalCount` and `$pageCount` |
+|---|---|
+| Users, users of a tenant, user invites, groups and their users, roles, children, and parents, resource relations, API keys, audit logs, access requests, operation approvals | Always set |
+| `listDetailed()` of role assignments, resource instances, and relationship tuples | Always set |
+| `list()` of tenants, roles, resources, role assignments, and condition sets | Set with `includeTotalCount: true`. The Permit API marks this parameter as deprecated. |
+| `list()` of resource instances and relationship tuples | `null`. Use `listDetailed()` to count. |
+| Projects, environments, policy decision point (PDP) configurations, URL mapping rules, Policy Guards, resource actions, action groups, resource attributes, resource roles, user attributes, and condition set rules | `null` |
+
+To count without reading the items, request one item:
+
+```php
+$assignments = $permit->roleAssignments()->listDetailed(perPage: 1);
+$tenants = $permit->tenants()->list(perPage: 1, includeTotalCount: true);
+
+echo $assignments->totalCount, ' role assignments', PHP_EOL;
+echo $tenants->totalCount, ' tenants', PHP_EOL;
+```
+
+In an environment with three role assignments and three tenants, the sample prints:
+
+```text
+3 role assignments
+3 tenants
+```
+
+## Page size limits \{#limits}
+
+| List | Largest `$perPage` |
+|---|---|
+| Role assignments: `list()`, `all()`, `listDetailed()`, and `allDetailed()` of `$permit->roleAssignments()` | 1,000 |
+| All other lists | 100 |
+
+- **`list` methods** send `$perPage` as you give it. Above the limit, the Permit API answers with status 422, and the call throws a `ValidationException`.
+- **`all` methods** lower a `$perPage` above the limit to the limit.
+- **Audit logs** have a second limit. The Permit API returns only the first 10,000 logs of a list, and answers a page after them with status 400. To read older logs, narrow the list with a time range, as [Read audit logs](/sdk/php/environment-administration#audit-logs) shows.
+
+## Filter a list \{#filters}
+
+Pass a filter of the namespace `Permit\Filter`. This code prints the users who have the role `editor` in a tenant:
+
+```php
+use Permit\Filter\UserFilter;
+
+foreach ($permit->users()->all(new UserFilter(role: 'editor')) as $user) {
+    echo $user->key, PHP_EOL;
+}
+```
+
+```text
+john@permit.io
+```
+
+An item has to match every argument that you set. These filters are the ones that most applications use:
+
+| Filter | Used by | Arguments |
+|---|---|---|
+| `UserFilter` | `$permit->users()` | `search` (part of a key, an email, a first name, or a last name), `searchOperator`, `role` (a tenant-level role, or an empty string for users without any role), `includeResourceInstanceRoles` |
+| `TenantFilter` | `$permit->tenants()` | `search` (part of a name or a key), `attributes` |
+| `TenantUserFilter` | `$permit->tenants()->listTenantUsers()` | `search`, `role` (a role in this tenant), `includeResourceInstanceRoles` |
+| `RoleAssignmentFilter` | `$permit->roleAssignments()` | `users`, `roles`, `tenants` (lists of up to 100 keys or IDs each), `resource`, `resourceInstance` (with at most one tenant in `tenants`) |
+| `RoleFilter` | `$permit->roles()` | `search` (part of a name or a key), `attributes` |
+| `ResourceFilter` | `$permit->resources()` | `search` (part of a name or a key), `includeBuiltIn`, `attributes` |
+| `ResourceInstanceFilter` | `$permit->resourceInstances()` | `tenant`, `resource`, `search` (up to 25 parts of keys, or up to 100 complete keys in a detailed list) |
+| `RelationshipTupleFilter` | `$permit->relationshipTuples()` | `tenant`, `subject`, `relation`, `objectKey`, `subjectType`, `objectType` |
+| `AuditLogFilter` | `$permit->auditLogs()` | `users`, `resources`, `decision`, `tenant`, `action`, `from`, `to`, `pdpId`, `queryType` |
+
+:::warning An empty filter value throws, and doesn't return everything
+A blank text or an empty list in a filter throws an `\InvalidArgumentException`, such as "users is an empty list, which names nothing to look for. Leave it out to get all." When your own list is empty because nothing matches, skip the call. The empty string for `role` in `UserFilter` and `TenantUserFilter` is the exception: it finds the users without a role.
+:::
+
+If you send facts through a PDP with [`factsViaPdp`](/sdk/php/configuration#facts-via-pdp), use container version 0.9.17 or later for filters with several values, such as `users` in `RoleAssignmentFilter`. Earlier containers forward only the last value of each filter, and don't report an error.
+
+### Filter by attribute \{#filter-by-attribute}
+
+`TenantFilter`, `RoleFilter`, and `ResourceFilter` take `attributes`, an array of attribute names and values. The list returns the items that have all of the values:
+
+```php
+use Permit\Filter\TenantFilter;
+
+$gold = new TenantFilter(attributes: ['tier' => 'gold', 'seats' => 10]);
+
+foreach ($permit->tenants()->all($gold) as $tenant) {
+    echo $tenant->key, PHP_EOL;
+}
+```
+
+A value is a string, a number, or a boolean. The Permit API compares the text of the values, with the same case. `true` also finds the text `"true"`, and `10` doesn't find a value that was saved as `10.0`.
+
+## Lists with rules of their own \{#special-lists}
+
+- **Detailed role assignments.** The Permit API leaves an assignment out of a detailed page when its user or its role no longer exists. A small page can then be empty before the end of the list, and `allDetailed()` stops there. Keep the default page size of 1,000, or use `all()`, which returns these assignments too.
+- **Roles from one bulk call.** Roles that one `bulkReplace()` call created have the same creation time, so the Permit API can return them in another order for each page. When they fill more than one page, a loop can miss one or return it twice. Before you act on a role that is missing, ask for it with `$permit->roles()->get()`.
+- **Operation approvals.** `$permit->elements()->listOperationApprovals()` has no `all` method, because a page can be empty before the last page. Set `$perPage`, and read the next page while the page number times `$perPage` is less than `$totalCount`.
+
+## Errors in lists \{#errors}
+
+| Exception | Cause |
+|---|---|
+| `\InvalidArgumentException`: "page is below 1.", "perPage is below 1." | The page number or the page size is not a positive number. The SDK sends no request. |
+| `\InvalidArgumentException`: "… is an empty list, which names nothing to look for. Leave it out to get all." | A filter has an empty list. The SDK sends no request. |
+| `ValidationException` | `$perPage` of a `list` method is above the limit of the list. |
+| `NotFoundException` | `RoleAssignmentFilter` names a resource or a resource instance that doesn't exist. Or the resource, the group, or another object that the list belongs to doesn't exist. |
+| `RateLimitedException` | The Permit API still answers with status 429 after the retries. A loop over many pages counts toward the [API rate limits](/api/api-with-cli#rate-limiting). |
+
+A wrong key in most other filters, such as `subject` in `RelationshipTupleFilter`, gives an empty list and no exception.
+
+For every exception and the retry rules, see [Errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+
+## Related pages
+
+- [List users with the PHP SDK](/sdk/php/user/list)
+- [List tenants with the PHP SDK](/sdk/php/tenant/list)
+- [Bulk operations with the PHP SDK](/sdk/php/bulk-operations)
+- [Use the AuthZEN API with the PHP SDK](/sdk/php/authzen): the searches read all their pages in one call.
+- [Query a container PDP with the PHP SDK](/sdk/php/container-pdp-queries)

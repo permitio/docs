@@ -1,0 +1,326 @@
+---
+sidebar_position: 1.09
+title: Query a container PDP with the Erlang SDK
+sidebar_label: Container PDP queries
+description: "See which Erlang SDK calls need a container PDP, and list a user's tenants and permissions, the users authorized on a resource, and local role assignments, or check access to a URL."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+The Permit.io Erlang SDK asks the policy decision point (PDP) more questions than `permitio:check/4` does: which tenants a user has a role in, who can act on a resource, which role assignments the PDP holds, or whether a user can call a URL. The Cloud PDP serves some of these calls, and the others need a container PDP. This reference is for Erlang and Elixir developers who choose a PDP for an application, or whose error says that only the PDP container serves a call. It describes version 1 of the `permitio` package.
+
+## Calls that each PDP serves \{#pdp-support}
+
+Every call in the table goes to the PDP URL of the client, and needs an environment API key.
+
+| Function | PDP endpoint | Container PDP | Cloud PDP |
+|---|---|---|---|
+| `permitio:check/4` | `POST /allowed` | Yes | Yes |
+| `permitio:bulk_check/2`, `permitio:filter_objects/5` | `POST /allowed/bulk` | Yes | Yes |
+| [`permitio:get_user_permissions/3`](#user-permissions) | `POST /user-permissions` | Yes | Yes |
+| [`permitio:get_authorized_users/3`](#authorized-users) | `POST /authorized_users` | Yes | Yes |
+| [`permitio:get_user_tenants/2`](#user-tenants) | `POST /user-tenants` | Yes | Yes |
+| [`permitio_authzen`](/sdk/erlang/authzen) | `POST /access/v1/*`, `GET /.well-known/authzen-configuration` | Yes | Yes |
+| [`permitio:get_local_role_assignments/2`, `permitio:get_all_local_role_assignments/2`](#local-role-assignments) | `GET /local/role_assignments` | Yes | No |
+| [`permitio:check_url/4`](#check-url) | `POST /allowed_url` | Yes | No |
+| [`permitio:check_in_all_tenants/4`](#all-tenants) | `POST /allowed/all-tenants` | Yes | No |
+
+Two more cases need a container PDP:
+
+- **Attribute-based access control (ABAC) policies.** The Cloud PDP doesn't evaluate ABAC policies, whatever the call. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+- **Facts through the PDP.** With the option `facts_via_pdp`, the calls for users, tenants, role assignments, resource instances, and relationship tuples go to the PDP too. See [Send facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
+
+For the calls that Permit Nexus PDP serves, see [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
+
+## Prerequisites
+
+- The `permitio` package in your project. See [Erlang quickstart](/sdk/erlang/quickstart-erlang).
+- Your environment API key ([Get your API key](/overview/get-api-key))
+- A container PDP ([Run the PDP](/overview/run-pdp)). `permitio:get_authorized_users/3` needs PDP version 0.4.0 or later, and `permitio:get_local_role_assignments/2` needs version 0.3.0 or later. `permitio:check_url/4` needs version 0.2.19 or later, and 0.8.0 or later for regex mapping rules.
+
+## Connect the client to a container PDP \{#client}
+
+Pass the address of the container in the option `pdp_url`, or set the environment variable `PERMIT_PDP_URL`. Without either, the client uses `http://localhost:7766`. Replace `<YOUR_API_KEY>` with your environment API key. This code starts a client and lists the tenants in which the PDP lets John read documents:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+{ok, _} = application:ensure_all_started(permitio),
+{ok, _} = permitio:start_link(#{
+    name => my_permit,
+    api_key => ~"<YOUR_API_KEY>",
+    pdp_url => ~"http://localhost:7766"
+}),
+case permitio:check_in_all_tenants(my_permit, ~"john@permit.io", ~"read", ~"document") of
+    {ok, Tenants} -> [io:format("~ts~n", [Key]) || #{key := Key} <- Tenants];
+    {error, #{message := Message}} -> io:format("no answer: ~ts~n", [Message])
+end.
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:ok, _} =
+  :permitio.start_link(%{
+    name: :my_permit,
+    api_key: "<YOUR_API_KEY>",
+    pdp_url: "http://localhost:7766"
+  })
+
+case :permitio.check_in_all_tenants(:my_permit, "john@permit.io", "read", "document") do
+  {:ok, tenants} -> Enum.each(tenants, &IO.puts(&1.key))
+  {:error, error} -> IO.puts("no answer: #{error.message}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+If John has a role that grants `read` on `document` in the tenants `acme-corp` and `default`, the code prints:
+
+```text
+acme-corp
+default
+```
+
+In an application, start the client under a supervisor, as in [Use the client in your application](/sdk/erlang/configuration#create-a-client). The other examples on this page use that client, `my_permit`.
+
+## List the tenants of a user \{#user-tenants}
+
+`permitio:get_user_tenants(Client, User)` returns the tenants in which the user has a role. The container PDP and the Cloud PDP both serve the call.
+
+```erlang
+[
+    begin
+        {ok, Tenants} = permitio:get_user_tenants(my_permit, User),
+        io:format("~ts: ~tp~n", [User, [Key || #{key := Key} <- Tenants]])
+    end
+ || User <- [~"john@permit.io", ~"jane@permit.io"]
+].
+```
+
+```text
+john@permit.io: [<<"acme-corp">>,<<"default">>]
+jane@permit.io: []
+```
+
+Each tenant is a map with its `key` and its `attributes`. The SDK hides the attributes in a function, so call `Attributes()` to read them. The list is empty for a user who has no role in any tenant. It leaves out a tenant in which the user is a member without a role, and doesn't count roles on resource instances. A container PDP that hasn't loaded its policy also returns an empty list, while `permitio:check/4` returns an error of the kind `server` then.
+
+## List the users authorized on a resource \{#authorized-users}
+
+`permitio:get_authorized_users(Client, Action, Resource)` returns the users who can perform the action on the resource, each with the role assignments that grant the access. Set `key` in the resource to ask about a resource instance, and leave it out to ask about the resource type. The container PDP and the Cloud PDP both serve the call.
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+Report = #{type => ~"document", key => ~"2026-report", tenant => ~"acme-corp"},
+{ok, #{users := Users}} = permitio:get_authorized_users(my_permit, ~"read", Report),
+[
+    io:format("~ts as ~ts on ~ts~n", [User, Role, Where])
+ || User := Reasons <- Users, #{role := Role, resource := Where} <- Reasons
+].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+report = %{type: "document", key: "2026-report", tenant: "acme-corp"}
+{:ok, %{users: users}} = :permitio.get_authorized_users(:my_permit, "read", report)
+
+for {user, reasons} <- users, reason <- reasons do
+  IO.puts("#{user} as #{reason.role} on #{reason.resource}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+john@permit.io as document#editor on document:2026-report
+maria@permit.io as viewer on __tenant:acme-corp
+```
+
+John has the resource role `editor` on the report, and Maria has the role `viewer` in the tenant. The names in the map `users` are the user keys, and a user without access isn't in the map. For a role in a tenant, a container PDP returns the role `viewer`, and the Cloud PDP returns `__tenant#viewer`.
+
+A container PDP lists a user whom only an ABAC rule allows when you pass a fourth argument, `#{context => #{enable_abac_authorized_users => true}}`. ABAC evaluation takes more PDP resources, so pass the flag only on the calls that need it. Your own policy code can't read the context in this call. If it makes an attribute from the context, a rule on that attribute can decide otherwise than in `permitio:check/5`. See [List the users authorized on a resource](/how-to/enforce-permissions/authorized-users).
+
+## Get a user's permissions \{#user-permissions}
+
+`permitio:get_user_permissions(Client, User, Options)` returns the roles and the permissions of a user in each tenant and on each resource instance. The container PDP and the Cloud PDP both serve the call. The context flag `enable_abac_user_permissions` adds the permissions that ABAC rules grant, which needs a container PDP and a list of resource types:
+
+```erlang
+{ok, Found} = permitio:get_user_permissions(my_permit, ~"john@permit.io", #{
+    tenants => [~"acme-corp"],
+    resource_types => [~"document", ~"__tenant"],
+    context => #{enable_abac_user_permissions => true}
+}),
+[
+    io:format("~ts ~ts: ~ts~n", [Object, lists:join(", ", Roles), lists:join(", ", Permissions)])
+ || Object := #{roles := Roles, permissions := Permissions} <- Found
+].
+```
+
+```text
+__tenant:acme-corp viewer: document:read, document:create
+document:2026-report editor: document:read, document:update
+```
+
+The name of an entry is `__tenant:<tenant_key>` for a tenant, and `<resource_type>:<resource_key>` for a resource instance. The map is empty when the query finds no permissions.
+
+| Option | Returns permissions |
+|---|---|
+| `tenants` | In these tenants, by key. This narrows the result, and isn't a permission check. |
+| `resources` | On these resource instances, such as `~"document:2026-report"`. |
+| `resource_types` | For these resource types. `~"__tenant"` stands for the permissions of roles in tenants. |
+| `context` | From ABAC rules too, with the flag `enable_abac_user_permissions`. |
+
+Each option can be left out. An empty list is an error of the kind `invalid_argument`, because it would ask for everything. For what the filters leave out, see [Get all permissions of a user](/how-to/enforce-permissions/user-permissions#filtering-out-the-results).
+
+- **Compare the tenant of an entry.** Before your code uses an entry for one tenant, compare the `key` in its field `tenant` with the key of that tenant. The field is `null` if the reply doesn't name the tenant.
+- **The context doesn't reach your own policy code.** If that code makes an attribute from the context, a rule on the attribute can decide otherwise than in `permitio:check/5`.
+
+## List the role assignments of the PDP \{#local-role-assignments}
+
+`permitio:get_all_local_role_assignments(Client, Options)` returns an iterator over the role assignments that a container PDP holds, and requests the pages when you read them. `permitio:get_local_role_assignments(Client, Options)` returns one page. Only a container PDP serves these calls.
+
+```erlang
+Options = #{user => ~"john@permit.io", tenant => ~"acme-corp"},
+Iterator = permitio:get_all_local_role_assignments(my_permit, Options),
+{ok, Assignments} = permitio_pages:to_list(Iterator),
+[
+    case Assignment of
+        #{role := Role, tenant := Tenant, resource_instance := null} ->
+            io:format("~ts in the tenant ~ts~n", [Role, Tenant]);
+        #{role := Role, resource_instance := Instance} ->
+            io:format("~ts on ~ts~n", [Role, Instance])
+    end
+ || Assignment <- Assignments
+].
+```
+
+```text
+viewer in the tenant acme-corp
+editor on document:2026-report
+```
+
+Every option can be left out. Without options, the functions list every role assignment:
+
+| Option | Returns role assignments |
+|---|---|
+| `user` | Of the user with this key. |
+| `role` | Of the role with this key. |
+| `tenant` | In the tenant with this key. Without it, the result covers all tenants. |
+| `resource` | On instances of the resource type with this key. |
+| `resource_instance` | On this resource instance, in the format `type:key`, for example `~"document:2026-report"`. |
+| `page`, `per_page` | On this page, from 1, with up to `per_page` items. The iterator reads pages of 100 items. |
+
+The PDP answers from the data that it has loaded, so a role assignment that you created a moment ago can be missing. To read the role assignments that Permit stores, call [`permitio_role_assignments:all/2`](/sdk/erlang/user/get-assigned-roles).
+
+A role assignment is data and not a decision. To allow an action, call `permitio:check/4`.
+
+## Check access to a URL \{#check-url}
+
+`permitio:check_url(Client, User, Request, Tenant)` asks whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule. Only a container PDP serves the call. Create the rules in the Permit dashboard or with [`permitio_proxy_configs`](/sdk/erlang/environment-administration#proxy-configs). See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+
+```erlang
+may_send(User, Tenant, Method, Url) ->
+    Request = #{method => Method, url => Url},
+    case permitio:check_url(my_permit, User, Request, Tenant) of
+        {ok, Allowed} ->
+            Allowed;
+        {error, #{message := Message}} ->
+            logger:error("no decision: ~ts", [Message]),
+            false
+    end.
+
+main() ->
+    Url = ~"https://app.example.com/documents/2026-report",
+    io:format("john: ~p~n", [may_send(~"john@permit.io", ~"acme-corp", ~"GET", Url)]),
+    io:format("jane: ~p~n", [may_send(~"jane@permit.io", ~"acme-corp", ~"GET", Url)]).
+```
+
+```text
+john: true
+jane: false
+```
+
+John gets in through a role in the tenant `acme-corp`. Take the tenant from your own data, and not from the URL.
+
+:::warning `check_url` checks the resource type and not the object
+The PDP checks the resource type of the mapping rule. The parts of the URL, such as `2026-report`, become attributes and not the key of a resource instance. A role on the instance `document:2026-report` therefore doesn't count, and a role in the tenant that you name counts for every document, also for one that belongs to another tenant. To decide about one object, call `permitio:check/4` with its key and its tenant.
+:::
+
+The result is `{ok, false}` in these cases:
+
+- The policy denies the action.
+- No rule matches the URL and the method.
+- The URL has two values for a query parameter that the rule reads.
+- The container PDP hasn't loaded its policy.
+
+Pass the full URL, with the scheme and the host. The SDK sends the method and the URL to the PDP as you give them, and doesn't fetch the URL. The tenant is a required argument, and the call doesn't use the default tenant of the client.
+
+## Find the tenants where a user can act \{#all-tenants}
+
+`permitio:check_in_all_tenants(Client, User, Action, Resource)` returns the tenants in which the user can perform one action, as in [the first example](#client). Only a container PDP serves the call.
+
+The PDP checks every tenant of the environment, so the `tenant` of the resource doesn't change the result. The list can also have a tenant that the resource instance isn't in, because the PDP doesn't compare it with the tenant of the stored instance. An empty list means that the PDP allows the action in no tenant, or that the PDP hasn't loaded its policy.
+
+On the Cloud PDP, call `permitio:get_user_permissions/2` instead, and read the entries whose name starts with `__tenant:`. This code finds the tenants in which John can read documents that way:
+
+```erlang
+{ok, Found} = permitio:get_user_permissions(my_permit, ~"john@permit.io"),
+[
+    io:format("~ts~n", [Tenant])
+ || <<"__tenant:", Tenant/binary>> := #{permissions := Permissions} <- Found,
+    lists:member(~"document:read", Permissions)
+].
+```
+
+```text
+acme-corp
+```
+
+See [Check a permission in all tenants](/how-to/enforce-permissions/all-tenants-check).
+
+## Handle a container-only call on the Cloud PDP \{#container-pdp-only-error}
+
+The Cloud PDP answers a call that only a container PDP serves with status `404` and an empty body. The SDK returns an error of the kind `not_found` after one request, without a retry, and its message names the cause:
+
+```erlang
+Request = #{method => ~"GET", url => ~"https://app.example.com/reports"},
+case permitio:check_url(my_permit, ~"john@permit.io", Request, ~"acme-corp") of
+    {ok, Allowed} -> io:format("allowed: ~p~n", [Allowed]);
+    {error, #{kind := Kind, message := Message}} -> io:format("~p: ~ts~n", [Kind, Message])
+end.
+```
+
+With `https://cloudpdp.api.permit.io` as the PDP URL, the code prints:
+
+```text
+not_found: check_url: status 404. Only the PDP container serves this call. The cloud PDP does not
+```
+
+These errors can come from every call on this page:
+
+| Kind | Cause |
+|---|---|
+| `not_found` | The PDP doesn't serve the endpoint. Point the client at a container PDP. |
+| `invalid_argument` | An argument is missing, blank, or has a field that the SDK doesn't know. The SDK sends no request. |
+| `unauthorized`, `forbidden` | The PDP doesn't accept the API key. Start the container with the API key of the client. |
+| `connection`, `timeout` | No complete reply came from the PDP. Check that it runs, and that the PDP URL is right. |
+| `unexpected_response` | The PDP answered with status `200`, and the body isn't the result of the call. |
+
+A failed call returns `{error, Error}` and no result, so an empty list in `{ok, []}` is the answer of the PDP. See [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Related pages
+
+- [Permission checks with the Erlang SDK](/sdk/erlang/permission-checks)
+- [Use the AuthZEN API with the Erlang SDK](/sdk/erlang/authzen)
+- [Configure the Erlang SDK](/sdk/erlang/configuration)
+- [Filter data by permission](/how-to/enforce-permissions/data-filtering)
+- [Erlang SDK API reference](https://permitio.hexdocs.pm/permitio.html): every function and its arguments.
