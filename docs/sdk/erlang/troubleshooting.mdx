@@ -1,0 +1,330 @@
+---
+sidebar_position: 16
+title: Troubleshoot the Erlang SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of an error message or a wrong decision in the Erlang SDK: a client that doesn't start, no reply from the PDP, status 401 to 500, and a check that returns false."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Find the message or the symptom that you see, with its cause and its fix. This reference is for Erlang and Elixir developers whose call to Permit.io returns an error, or whose permission check gives another result than expected. It describes version 1 of the `permitio` package.
+
+## Find the failing part \{#find-the-cause}
+
+An application talks to two servers: the Permit API, which stores your data, and the policy decision point (PDP), which answers the checks. This module asks both, and prints each request:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang title="src/permit_doctor.erl"
+-module(permit_doctor).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    Options = #{logger => fun log/2, max_retries => 0, timeout => 5_000},
+    {ok, Permit} = permitio:start_link(Options),
+    print("API", permitio:get_scope(Permit)),
+    print("PDP", permitio:check(Permit, ~"john@permit.io", ~"read", ~"document")),
+    permitio:stop(Permit).
+
+log(_, #{method := Method, route := Route, status := Status}) ->
+    io:format("~ts ~ts: ~tp~n", [Method, Route, Status]);
+log(Level, Report) ->
+    io:format("~ts: ~tp~n", [Level, Report]).
+
+print(Server, {ok, Answer}) ->
+    io:format("~ts: ~0ktp~n", [Server, Answer]);
+print(Server, {error, #{kind := Kind, message := Message}}) ->
+    io:format("~ts: ~ts, ~ts~n", [Server, Kind, Message]).
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir title="lib/permit_doctor.ex"
+defmodule PermitDoctor do
+  def run do
+    {:ok, _} = Application.ensure_all_started(:permitio)
+    options = %{logger: &log/2, max_retries: 0, timeout: 5_000}
+    {:ok, permit} = :permitio.start_link(options)
+    print("API", :permitio.get_scope(permit))
+    print("PDP", :permitio.check(permit, "john@permit.io", "read", "document"))
+    :permitio.stop(permit)
+  end
+
+  defp log(_level, %{method: method, route: route, status: status}) do
+    IO.puts("#{method} #{route}: #{status}")
+  end
+
+  defp log(level, report), do: IO.puts("#{level}: #{inspect(report)}")
+
+  defp print(server, {:ok, answer}), do: :io.format("~ts: ~0ktp~n", [server, answer])
+
+  defp print(server, {:error, error}) do
+    IO.puts("#{server}: #{error.kind}, #{error.message}")
+  end
+end
+```
+
+</TabItem>
+</Tabs>
+
+Run it where your application runs, with the same environment variables: `rebar3 shell --eval "permit_doctor:run()."`, or `mix run --no-start -e "PermitDoctor.run()"`. When both servers answer, it prints lines like these. The project and the environment are IDs:
+
+```text
+GET /v2/api-key/scope: 200
+API: #{environment => <<"4d5215ed38bb48ed879fdb504f1b83bf">>,project => <<"9e2c1b7a5a1f4d0e9c621b7a5a1f0c11">>}
+POST /allowed: 200
+PDP: true
+```
+
+- **An error in the line `API`** means that the API key or the way to the Permit API is wrong.
+- **An error in the line `PDP`** has its explanation in [No reply](#no-reply) or [Error statuses](#statuses).
+- **A line that ends with `connection` or `timeout`** in place of a status had no complete reply.
+- **`PDP: false`,** and you expected `true`. See [A check returns false](#denied).
+
+## The client doesn't start \{#client}
+
+`permitio:start_link/1` checks its options, and returns an error of the kind `invalid_config` for an option that can't work. In a supervision tree, the application then stops with a report such as this one from `rebar3 shell`. The cause is in `message`:
+
+```text title="Report"
+===> Failed to boot my_app for reason {bad_return,
+...
+  {failed_to_start_child,my_permit,
+    #{message => <<"start_link: there is no API key. Give the option api_key, or set PERMIT_API_KEY">>,
+      operation => <<"start_link">>,kind => invalid_config}}
+```
+
+Each message starts with `start_link:`.
+
+| Message | Cause and fix |
+|---|---|
+| `there is no API key. Give the option api_key, or set PERMIT_API_KEY` | The environment variable isn't set in this process, or it is empty. A variable in your shell doesn't reach a container or a service that starts on its own. |
+| `the option api_key has a space, a line break or another character that no key has` | A key that was read from a file often ends with a line break. Call `string:trim/1` on it. |
+| `the option api_key must be text` | You passed `api_key`, and its value is `undefined` or `nil`, for example from an application environment that has no such name. |
+| `the option pdp_url must be a URL such as https://permit.example.com, without a user, a query or a fragment` | Write `http://localhost:7766`, and not `localhost:7766`. |
+| `the application ssl is not running. Start the application permitio first` | Add `permitio` to `applications` in your `.app.src` file. In a script, call `application:ensure_all_started(permitio)` first. |
+| `the map of options has no field token` | The client has no such option. See [Client settings](/sdk/erlang/configuration#options). |
+| `the option timeout must be a positive number of milliseconds` | Use an integer, such as `2_000`, and not a text from an environment variable. |
+| `the option wait_for_sync needs the option facts_via_pdp, because only the PDP container waits` | Set `facts_via_pdp => true` too. See [Facts through the PDP](/sdk/erlang/configuration#facts-via-pdp). |
+| `the option scope needs the field project` | Name the project and the environment together. |
+| `the option ca_file cannot be read: no such file or directory` | Correct the path. In a release, use an absolute path. |
+
+If `permitio:start_link/1` returns `{error, {already_started, Pid}}`, a client with this name runs already. Use the name, and don't start a second client.
+
+## The client is not running \{#not-running}
+
+```text title="Message"
+check: the client is not running
+```
+
+An error of the kind `closed` with this message means that no process has the name or the process identifier that you passed:
+
+- **The name differs.** Compare the option `name` with the first argument of the call.
+- **The caller starts before the client.** Put the client above its callers in the list of children.
+- **The client was started in a shell or a script.** `permitio:start_link/1` links the client to the process that calls it, so the client ends with that process. An error in `rebar3 shell` ends the process of the shell, and the client with it. Start the client under a supervisor.
+- **You keep the process identifier.** It changes when a supervisor starts the client again. Use the name.
+
+## No reply \{#no-reply}
+
+An error of the kind `connection` or `timeout` means that no complete reply came. The message names the server, and has the reason in parentheses:
+
+```text title="Message"
+check: no reply from the PDP at http://localhost:7766 (connection refused). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+| Text in the message | Cause | Fix |
+|---|---|---|
+| `connection refused` | Nothing listens at this address and port. | Start the PDP, and compare the port with the one that `docker ps` shows. See [Run the PDP](/overview/run-pdp). |
+| `connection refused`, and your application runs in a container | `localhost` is the container of the application. | Use the name of the PDP container in the Docker network and its internal port, such as `http://permit-pdp:7000`. |
+| `host not found` | The host name doesn't exist, or DNS can't find it from this machine. | Correct the host name in the URL. |
+| `connection closed` | The server, or a load balancer before it, closed the connection without a complete reply. | Read the logs of the server at that time. |
+| `the certificate of the server is not from an authority that this system knows` | The server has a private certificate. | Set `ca_file` to a file with your certificate authority. See [Proxies and certificates](/sdk/erlang/configuration#proxies). |
+| `the TLS handshake failed. The certificate of the server may be for another host name` | The URL has another host name than the certificate. | Use the host name of the certificate. |
+| `unexpected message` | The URL starts with `https:`, and the server doesn't speak TLS at this port. | Write `http:` for a PDP without TLS, or use the port with TLS. |
+| `no complete reply from the PDP at ... within 2000 ms` | The server accepted the connection and didn't answer in time. The kind is `timeout`. | Read the logs of the PDP. If the PDP is only slow, raise [`pdp_timeout`](/sdk/erlang/configuration#timeouts). |
+
+:::warning No reply is not a denial, and never a permission
+A check without a reply returns `{error, Error}`. Code that takes everything but `{ok, false}` for a permission opens access. See [Deny access when a check fails](/sdk/erlang/errors-and-retries#deny-on-failure).
+:::
+
+## Error statuses \{#statuses}
+
+The message of an error with an HTTP status starts with the name of the operation and the status. After them come the error code and the text of the server, if it sends them:
+
+```text title="Message"
+get_user: status 404 NOT_FOUND: The requested data could not be found (request 0b1c)
+```
+
+| Message | Cause | Fix |
+|---|---|---|
+| `check: status 403. Check that the PDP runs with the same API key as this client`, or the same with 401 | The container runs with the API key of another environment, or with an old one. | Start the container with the API key that the client has. |
+| `get_api_key_scope: status 401` or `403` | The Permit API doesn't accept the API key. The client asks for the scope of the key before its first call to the API, so this operation is in the message in place of yours. | Copy the key again. See [Get your API key](/overview/get-api-key). |
+| `status 403` from another call | The API key isn't allowed to do this. | See [API key levels](/sdk/erlang/environment-administration#api-key-levels). |
+| `status 404. Only the PDP container serves this call. The cloud PDP does not` | The client uses the Cloud PDP. | Set `pdp_url` to a container PDP. See [Query a container PDP](/sdk/erlang/container-pdp-queries#pdp-support). |
+| `status 404: Not Found. If the object exists, check the API URL: the API answers an unknown path like this too` | `api_url` has a wrong path. | Remove `api_url` and `PERMIT_API_URL` to use the default. |
+| `status 404` with a code | No object has this key in the environment of the client. | Compare the key and the environment with the Permit dashboard. |
+| `status 409` with a code | An object with the same key exists. | Read or update that object. For users, call [`permitio_users:sync/2`](/sdk/erlang/user/sync), which creates or updates. |
+| `status 422` with the name of a field | A field has a value that the API doesn't accept. | Read `fields` of the error, which names each field. |
+| `status 424. Permit made the change, and it did not reach the PDP within the wait` | The PDP container is slow or lost its connection to Permit. The change is saved. | Wait longer, or read the logs of the container. See [Facts through the PDP](/sdk/erlang/configuration#facts-via-pdp). |
+| `status 429` | Too many requests, and the retries didn't help. | Wait for the milliseconds in `retry_after`. Use [bulk calls](/sdk/erlang/bulk-operations) in place of a loop. |
+| `check: status 500` | A container that has started hasn't loaded its policy yet, or the PDP failed. | Wait for the [health check](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints). If the error stays, read the logs of the container. |
+
+## A check returns false \{#denied}
+
+`{ok, false}` is a decision: the PDP got the check, and no rule allows it. This code shows which roles Permit stores for the user, and which permissions the PDP knows:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+User = ~"john@permit.io",
+{ok, Roles} = permitio_pages:to_list(permitio_users:get_assigned_roles(my_permit, User)),
+[
+    io:format("Permit: ~ts in ~ts, instance ~ts~n", [Role, Tenant, Instance])
+ || #{role := Role, tenant := Tenant, resource_instance := Instance} <- Roles
+],
+{ok, Found} = permitio:get_user_permissions(my_permit, User),
+[
+    io:format("PDP: ~ts allows ~ts~n", [Object, lists:join(", ", Permissions)])
+ || {Object, #{permissions := Permissions}} <- lists:sort(maps:to_list(Found))
+].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+user = "john@permit.io"
+{:ok, roles} = :permitio_pages.to_list(:permitio_users.get_assigned_roles(:my_permit, user))
+
+for role <- roles do
+  IO.puts("Permit: #{role.role} in #{role.tenant}, instance #{role.resource_instance}")
+end
+
+{:ok, found} = :permitio.get_user_permissions(:my_permit, user)
+
+for {object, entry} <- Enum.sort(found) do
+  IO.puts("PDP: #{object} allows #{Enum.join(entry.permissions, ", ")}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+Permit: viewer in acme-corp, instance null
+Permit: editor in acme-corp, instance document:2026-report
+PDP: __tenant:acme-corp allows document:read, document:create
+PDP: document:2026-report allows document:read, document:update
+```
+
+| What you see | Cause | Fix |
+|---|---|---|
+| No line with `Permit:` | The user has no role, or the role belongs to another user key, such as an email in place of an ID. | [Assign the role](/sdk/erlang/user/assign-role) to the key that your check sends. |
+| A role in another tenant than the check | A check without a tenant asks about the tenant `default`. | Name the tenant: `#{type => ~"document", tenant => ~"acme-corp"}`. |
+| `Permit:` has the role, and `PDP:` has nothing | The PDP serves another environment, or it doesn't have the change yet. | Compare the API key of the container with the one of the client. See [A change has no effect](#old-data). |
+| `PDP:` doesn't have the action | The role doesn't grant it, or the check has another spelling, such as `Read` in place of `read`. | Correct the role in the Policy Editor, or the action in the check. |
+| `PDP:` has the permission, and the check still returns `false` | The check names another resource type, instance, or tenant. | Compare the check with its entry in the audit log. |
+| The permission comes from an attribute rule | The Cloud PDP ignores attribute-based access control (ABAC) rules, and doesn't say so. | Use a container PDP. See [Container PDP and Cloud PDP](/sdk/erlang/configuration#pdp). |
+
+The **Audit Log** screen of the Permit dashboard shows each check with its user, action, resource, tenant, and decision. If your check isn't there, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+
+## A check always allows \{#always-allowed}
+
+The code takes the result for a truth value:
+
+- **Elixir.** `if :permitio.check(...)` always runs its first branch, because a tuple counts as true. Match `{:ok, true}` in a `case`.
+- **Erlang.** `{ok, _} = permitio:check(...)` also succeeds for `{ok, false}`. Match `{ok, true}`.
+- **AuthZEN.** `permitio_authzen:evaluation/2` returns `{ok, #{decision := Decision}}`. Match on the value of `decision`. See [Send AuthZEN evaluations](/sdk/erlang/authzen).
+
+## A change has no effect \{#old-data}
+
+You assign a role, and the next check still returns `{ok, false}`. The Permit API saves the change first, and the PDP gets it a moment later. If your program checks right after a write, send the write through a container PDP and wait for it. See [Facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
+
+If the PDP doesn't have the change after minutes, its connection to Permit is broken, or it serves another environment. Read the logs of the container.
+
+## Messages of the kind invalid_argument \{#arguments}
+
+An error of the kind `invalid_argument` is a mistake in the call. The SDK sent no request for the call. Each message starts with the name of the operation:
+
+| Message | Fix |
+|---|---|
+| `user must be text as a binary, such as ~"alice", or a map with a key` | Write `~"john@permit.io"`, and not `"john@permit.io"`, which is a list in Erlang. In Elixir, use double quotes. Convert a number with `integer_to_binary/1`. |
+| `action must be text as a binary, such as ~"alice"` | Write `~"read"`, and not the atom `read`. |
+| `resource.key must be text as a binary, such as ~"alice"` | Your variable is `undefined`, `nil`, or a number. Check where it comes from. |
+| `user is blank` | The key is an empty text. The request probably has no session. |
+| `resource has no field tennant` | Correct the name of the field. |
+| `resource needs the atom type as a key, not a text` | Write `#{type => ...}`, or `%{type: ...}` in Elixir. A map that comes from JSON has texts as names. |
+| `resource has no tenant, and the client has no default tenant` | The client has `default_tenant => none`. Add `tenant` to the resource. |
+| `user_id has a slash or a control character` | A key in the path of a request can't have a slash. Use the ID of the object, or another key. |
+| `the options have no perpage` | Correct the name of the option. The [reference of calls](/sdk/erlang/reference-of-calls) lists the pages with the options of each call. |
+| `this call needs a project, and neither the API key nor the scope of this client has one. Use permitio:with_scope/3` | The API key belongs to the organization. Set the option `scope`, or see [Select an environment](/sdk/erlang/environment-administration#select-an-environment). |
+| `the client cannot wait for sync, because its facts do not go through the PDP. Give start_link the option facts_via_pdp` | `permitio:wait_for_sync/2` needs a client with [`facts_via_pdp`](/sdk/erlang/configuration#facts-via-pdp). |
+| `the client must be a process of this node, its name or a view` | The first argument is the name as an atom, such as `my_permit`. The client can't run on another node. |
+
+## An unexpected reply \{#unexpected-reply}
+
+An error of the kind `unexpected_response` means that something answered, and its reply isn't one of Permit:
+
+| End of the message | Cause and fix |
+|---|---|
+| `the body is not valid JSON` | Another program listens at the address, or a proxy sent a web page. Open the address with `curl`. |
+| `the body is empty or cut` | The same, or the server stopped in the middle of the reply. |
+| `the reply is no decision: its field allow is not true or false` | The address belongs to another JSON service. Check the port of the PDP. |
+| `status 301, a redirect, which the client does not follow` | The server sends you to another address, often from `http` to `https`. Set the URL to the final address. |
+| `the reply has 0 decisions for 1 checks. If you run the PDP yourself, check its version and its logs. A container older than 0.9.0 gives none until its policy is loaded` | The answer of a bulk check is not complete. Update the container, or wait until it has loaded its policy. |
+
+## A field shows #Fun or #Function \{#hidden}
+
+The SDK hides personal data and secrets in functions, so that they don't get into a log. In the shell, such a field looks like `#Fun<permitio_hidden.0.45759467>`, and like `#Function<...>` in Elixir. Call the function, or open the whole reply with `permitio:reveal/1`:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+{ok, #{email := Email}} = permitio_users:get(my_permit, ~"john@permit.io"),
+io:format("~p ~ts~n", [is_function(Email), Email()]).
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:ok, user} = :permitio_users.get(:my_permit, "john@permit.io")
+IO.puts("#{is_function(user.email)} #{user.email.()}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+true john@permit.io
+```
+
+A hidden value works only on the node that made it, so open it before you store the reply or send it to another node. See [Values that the SDK hides](/sdk/erlang/users-and-roles#hidden-values).
+
+## The package doesn't compile \{#install}
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `OTP release 27 or later is required by permitio. Version in use: ...` | The project uses an older Erlang/OTP. | Install Erlang/OTP 27.3.4 or later. Elixir needs a version that supports that Erlang/OTP. |
+| The function that you call from these pages is undefined | The project uses a version of the package before 1.0. | See [Upgrade the Erlang SDK to version 1](/sdk/erlang/upgrade-to-v1). |
+| The application runs in the shell, and the release fails with `undef` for `permitio` | The package isn't in the release. | Add `permitio` to `applications` in your `.app.src` file. Mix does this for each package in `deps`. |
+
+## Get help \{#support}
+
+Send these to [Permit support](https://io.permit.io/slack), or add them to an [issue of the Erlang SDK](https://github.com/permitio/permit-erlang/issues):
+
+- `kind` and `message` of the error. No message has your API key. It can repeat a value that you sent, such as an email, so read it before you post it in public.
+- `request_id` of the error, if it has one. Permit finds the request by this ID.
+- The output of [`permit_doctor`](#find-the-cause), and the versions of `permitio`, Erlang/OTP, and the PDP container.
+
+## Related pages
+
+- [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries)
+- [Configure the Erlang SDK](/sdk/erlang/configuration)
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)
