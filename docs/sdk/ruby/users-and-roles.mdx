@@ -9,6 +9,18 @@ The Permit.io Ruby SDK has a service for each part of the Permit API, such as `p
 
 The examples assume an initialized `Permit::Client` named `permit`, as set up in [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby).
 
+| Service | Holds | Pages |
+|---|---|---|
+| `permit.users` | The users of your application | [Sync](/sdk/ruby/user/sync), [create](/sdk/ruby/user/create), [get](/sdk/ruby/user/get), [list](/sdk/ruby/user/list), [update](/sdk/ruby/user/update), [delete](/sdk/ruby/user/delete) |
+| `permit.tenants` | The customers or teams that users belong to | [Create](/sdk/ruby/tenant/create), [get](/sdk/ruby/tenant/get), [list](/sdk/ruby/tenant/list), [update](/sdk/ruby/tenant/update), [list users](/sdk/ruby/tenant/list-users), [add a user](/sdk/ruby/tenant/add-user), [remove a user](/sdk/ruby/tenant/remove-user), [delete](/sdk/ruby/tenant/delete) |
+| `permit.roles` | The roles that apply in a tenant | [Create](/sdk/ruby/role/create), [get](/sdk/ruby/role/get), [list](/sdk/ruby/role/list), [update](/sdk/ruby/role/update), [assign permissions](/sdk/ruby/role/assign-permissions), [delete](/sdk/ruby/role/delete) |
+| `permit.role_assignments` | Which user has which role, and where | [Assign](/sdk/ruby/user/assign-role), [unassign](/sdk/ruby/user/unassign-role), [read](/sdk/ruby/user/get-assigned-roles) |
+| `permit.resources` | The types of objects that you protect, with their actions | [Create](/sdk/ruby/resource/create), [get](/sdk/ruby/resource/get), [list](/sdk/ruby/resource/list), [update](/sdk/ruby/resource/update), [replace](/sdk/ruby/resource/replace), [delete](/sdk/ruby/resource/delete) |
+| `permit.resource_instances`, `permit.relationship_tuples` | Single objects, and how they belong together | [Resource instances](/sdk/ruby/resource-instance/resource-instances), [relationship tuples](/sdk/ruby/relationship-tuple/relationship-tuples) |
+| `permit.groups` | Groups of users that share roles | [Groups](/sdk/ruby/groups) |
+
+For every service and method, see the [reference of calls](/sdk/ruby/reference-of-calls).
+
 ## Assign roles in a tenant \{#roles-in-a-tenant}
 
 Create the tenant once, for example when a customer signs up. Sync the user, and assign a role in the tenant:
@@ -24,15 +36,81 @@ permit.users.get_assigned_roles('john@permit.io').each do |assignment|
 end
 ```
 
-`permit.tenants.create` raises a `Permit::ConflictError` if the tenant exists. `permit.users.sync` creates the user, or updates the user with this key. See [Sync a user with the Ruby SDK](/sdk/ruby/user/sync_user).
+In an environment with the role `viewer`, the code prints:
 
-Remove the role when the user leaves the tenant:
+```text
+viewer in acme-corp
+```
+
+- **`permit.tenants.create`** raises a `Permit::ConflictError` if the tenant exists.
+- **`permit.users.sync`** creates the user, or updates the user with this key. Call it at each sign-in. See [Sync a user with the Ruby SDK](/sdk/ruby/user/sync).
+- **`permit.users.assign_role`** succeeds also when the user has the role already. The role, the user, and the tenant must exist. Otherwise the call raises a `Permit::NotFoundError`.
+
+The policy decision point (PDP) gets the role from Permit a moment after `assign_role` returns. If your program checks at once, see [Facts through the PDP](/sdk/ruby/configuration#facts-via-pdp).
+
+### Create a tenant only if it doesn't exist \{#create-once}
+
+A sign-up can run twice, for example when a user sends a form again. Treat the error as a success:
+
+```ruby
+def ensure_tenant(permit, key, name)
+  permit.tenants.create(key: key, name: name)
+  'created'
+rescue Permit::ConflictError
+  'exists already'
+end
+
+puts ensure_tenant(permit, 'acme-corp', 'Acme Corp')
+```
+
+For a tenant that exists, the code prints:
+
+```text
+exists already
+```
+
+### Remove a user \{#remove-a-user}
+
+Choose the call by what the user loses:
+
+| Call | What the user loses |
+|---|---|
+| [`permit.users.unassign_role(user, role:, tenant:)`](/sdk/ruby/user/unassign-role) | One role in one tenant |
+| [`permit.tenants.remove_user(tenant, user)`](/sdk/ruby/tenant/remove-user) | The membership in one tenant, with all roles there |
+| [`permit.users.delete(user)`](/sdk/ruby/user/delete) | Everything. The user no longer exists in Permit. |
+
+This code removes one role, and then the user from the tenant:
 
 ```ruby
 permit.users.unassign_role('john@permit.io', role: 'viewer', tenant: 'acme-corp')
+permit.tenants.remove_user('acme-corp', 'john@permit.io')
 ```
 
-To assign or remove many roles in one request, use `permit.role_assignments.bulk_assign` and `permit.role_assignments.bulk_unassign`.
+To assign or remove many roles in one request, use `permit.role_assignments.bulk_assign` and `permit.role_assignments.bulk_unassign`. See [Bulk role assignments](/sdk/ruby/bulk-operations#bulk-role-assignments).
+
+## Assign a role on one object \{#roles-on-objects}
+
+A resource role applies to one resource instance, such as one document, and not to the whole tenant. The resource `document` and its role `editor` must exist:
+
+```ruby
+permit.resource_instances.create(key: 'report-7', resource: 'document', tenant: 'acme-corp')
+
+permit.users.assign_role(
+  'john@permit.io', role: 'editor', resource_instance: 'document:report-7'
+)
+
+permit.role_assignments.all(resource_instance: 'document:report-7').each do |assignment|
+  puts "#{assignment.user} is #{assignment.role} of #{assignment.resource_instance}"
+end
+```
+
+```text
+john@permit.io is editor of document:report-7
+```
+
+A check has to name the object and its tenant, so that the role counts: `{ type: 'document', key: 'report-7', tenant: 'acme-corp' }`. See [Assign a resource role to a user](/sdk/ruby/user/assign-resource-role).
+
+To give one role to many users, put them in a [group](/sdk/ruby/groups). To let a role on a folder reach the documents in it, connect them with [relationship tuples](/sdk/ruby/relationship-tuple/relationship-tuples).
 
 ## Create resources and roles \{#resources-and-roles}
 
@@ -42,18 +120,98 @@ You can create resources and roles in the Policy Editor of the Permit dashboard 
 permit.resources.create(key: 'invoice', name: 'Invoice', actions: { read: {}, pay: {} })
 
 permit.roles.create(key: 'accountant', name: 'Accountant', permissions: ['invoice:read'])
-permit.roles.assign_permissions('accountant', ['invoice:pay'])
+role = permit.roles.assign_permissions('accountant', ['invoice:pay'])
+
+puts role.permissions
 ```
 
-`assign_permissions` and `remove_permissions` change some permissions of a role. `permit.roles.update` with `permissions:` replaces all of them.
+```text
+invoice:read
+invoice:pay
+```
 
-For roles on resource instances, relationships, and condition sets, see the [example programs](https://github.com/permitio/permit-ruby/tree/main/examples) in the SDK repository. Each service has one.
+| Call | Effect on the permissions of the role |
+|---|---|
+| `permit.roles.assign_permissions` | Adds permissions, and keeps the others. |
+| `permit.roles.remove_permissions` | Removes permissions, and keeps the others. |
+| `permit.roles.update` with `permissions:` | Replaces all permissions. |
+
+The resource must exist before a role names it. A permission with an unknown resource or action raises an error.
+
+### Run the setup more than once \{#setup-as-code}
+
+`create` raises a `Permit::ConflictError` in the second run. For a script that sets up each environment, use the calls that create or replace:
+
+```ruby
+permit.resources.replace('invoice', name: 'Invoice', actions: { read: {}, pay: {} })
+
+result = permit.roles.bulk_replace(
+  [
+    { key: 'accountant', name: 'Accountant', permissions: %w[invoice:read invoice:pay] },
+    { key: 'auditor', name: 'Auditor', permissions: ['invoice:read'] }
+  ]
+)
+
+puts "Created: #{result.created.join(', ')}"
+puts "Updated: #{result.updated.join(', ')}"
+```
+
+In an environment that has only the role `accountant`, the code prints:
+
+```text
+Created: auditor
+Updated: accountant
+```
+
+:::warning replace removes what you leave out
+`permit.resources.replace` deletes every action that the definition doesn't name, together with the permissions that use it. `permit.roles.bulk_replace` removes the permissions that the entry of a role doesn't name. See [Replace a resource](/sdk/ruby/resource/replace) and [Create or replace roles in bulk](/sdk/ruby/bulk-operations#bulk-roles).
+:::
+
+For roles on resource instances, relationships, and condition sets, see [Create a resource](/sdk/ruby/resource/create#roles-and-relations) and [Policy objects as code](/sdk/ruby/environment-administration#policy-as-code). The SDK repository has an [example program](https://github.com/permitio/permit-ruby/tree/main/examples) for each service.
 
 ## Pass and read fields \{#fields}
 
-Pass the fields of an object as keywords, as in the examples, or as one hash in braces. A field name that doesn't exist raises an `ArgumentError` with the names that exist, before anything is sent.
+Pass the fields of an object as keywords, as in the examples, or as one hash in braces. A field name that doesn't exist raises an `ArgumentError` with the names that exist, before anything is sent:
 
-A result is an object with a method for each field. `to_h` returns all fields as a hash, and `to_json` as a JSON text. Times are `Time` objects in UTC.
+```ruby
+begin
+  permit.users.create(key: 'jane@permit.io', firstname: 'Jane')
+rescue ArgumentError => e
+  puts e.message
+end
+```
+
+```text
+user has no field "firstname". It has attributes, email, first_name, key, last_name, role_assignments.
+```
+
+A result is an object of `Permit::Models` with a method for each field. It can't change. Times are `Time` objects in UTC:
+
+```ruby
+user = permit.users.get('jane@permit.io')
+
+puts user.key
+puts user.created_at.strftime('%Y-%m-%d')
+puts user.last_name.inspect
+puts user.to_h.key?(:email)
+```
+
+For a user without a last name, the code prints:
+
+```text
+jane@permit.io
+2026-01-02
+nil
+true
+```
+
+| Method of a result | Returns |
+|---|---|
+| `to_h` | All fields as a hash with symbols as names |
+| `to_json`, `as_json` | The JSON text, or the hash for it, with the names of the API |
+| `key?(name)` | Whether the reply had the field |
+| `with(**changes)` | A copy with other values |
+| `==` | Whether two results have the same class and the same fields |
 
 ### Update, clear, or keep a value \{#clear-a-value}
 
@@ -61,10 +219,31 @@ In an update, a field that you leave out keeps its stored value, and `nil` clear
 
 ```ruby
 # changes the first name, clears the last name, and keeps the email
-permit.users.update('john@permit.io', first_name: 'Johnny', last_name: nil)
+user = permit.users.update('john@permit.io', first_name: 'Johnny', last_name: nil)
+
+puts [user.first_name, user.last_name, user.email].inspect
 ```
 
-In a create or a sync, `nil` for the email or a name of a user is the same as leaving the field out, and so is `nil` for the description of most new objects. In most other fields, `nil` raises an `ArgumentError`.
+```text
+["Johnny", nil, "john@permit.io"]
+```
+
+What `nil` does depends on the call:
+
+| `nil` in | Effect |
+|---|---|
+| A field of an update that can be empty | Clears the stored value. |
+| The email or a name in `permit.users.create` or `permit.users.sync`, and the description of most new objects | The same as leaving the field out. |
+| Most other fields, such as `role:` or `tenant:` | Raises an `ArgumentError`. |
+| A filter of a list | Raises an `ArgumentError`. |
+
+If your code builds an update from a form, remove each `nil` that means "no change" with `compact`:
+
+```ruby
+form = { first_name: 'Johnny', email: nil }
+
+permit.users.update('john@permit.io', **form.compact)
+```
 
 ### Attributes \{#attributes}
 
@@ -73,10 +252,34 @@ Attributes are a hash of strings, numbers, booleans, `nil`, arrays, and other ha
 ```ruby
 permit.users.sync(key: 'john@permit.io', attributes: { level: 3, teams: %w[finance audit] })
 
-level = permit.users.get('john@permit.io').attributes['level']
+attributes = permit.users.get('john@permit.io').attributes
+puts attributes['level']
+puts attributes['teams'].join(', ')
 ```
 
-New attributes in a `sync` or an `update` replace all stored attributes, so send every attribute that has to stay. For a `Time`, send `time.iso8601`.
+```text
+3
+finance, audit
+```
+
+- **All or nothing.** New attributes in a `sync` or an `update` replace all stored attributes, so send every attribute that has to stay.
+- **Times.** For a `Time`, send `time.iso8601`. Any object that isn't in the list raises an `ArgumentError`.
+- **Large numbers.** An integer has to fit into 64 bits. Send a longer one as a text.
+
+To change one attribute, read the user first, and send the merged hash:
+
+```ruby
+user = permit.users.get('john@permit.io')
+changed = user.attributes.merge('level' => 4)
+
+puts permit.users.update('john@permit.io', attributes: changed).attributes['level']
+```
+
+```text
+4
+```
+
+If two programs do this at the same moment, the second one can overwrite the change of the first. Attributes that attribute-based access control (ABAC) rules read need a definition. See [Manage user attributes and invites](/sdk/ruby/user/user-attributes-and-invites).
 
 ## Read lists \{#lists}
 
@@ -89,6 +292,14 @@ puts "#{page.items.size} of #{page.total_count}"
 permit.users.all.each { |user| puts "#{user.key}: #{user.email || 'no email'}" }
 ```
 
+In an environment with two users, of whom one is a viewer, the code prints:
+
+```text
+1 of 1
+john@permit.io: john@permit.io
+jane@permit.io: no email
+```
+
 A page has 30 items unless you set `per_page:`, up to 100. A page and the result of `all` are `Enumerable`, so `map`, `select`, and `first(5)` work.
 
 A filter that is `nil`, a blank text, or an empty array raises an `ArgumentError`, so a lookup that found nothing doesn't list everything. Only the filter `role:` of users can be an empty text: `permit.users.list(role: '')` lists the users who have no role. If a filter is optional, take the `nil` out with `compact`:
@@ -99,11 +310,31 @@ filters = { role: ENV.fetch('ROLE', nil), search: 'example.com' }
 users = permit.users.list(**filters.compact)
 ```
 
-`compact` keeps a blank text, so check a filter that can be blank before the call.
+`compact` keeps a blank text, so check a filter that can be blank before the call. For counts, page sizes, filters by attribute, and lists that change while you read them, see [Lists and pagination in the Ruby SDK](/sdk/ruby/lists-and-pagination).
 
 ## Personal data and secrets in logs \{#hidden-values}
 
-`to_s` and `inspect` of a result show `[REDACTED]` for names, emails, and attributes. The methods of the object, `to_h`, and `to_json` return the values, and `render json:` in Rails sends them. Log single fields, and not the whole object as a hash or as JSON.
+`to_s` and `inspect` of a result show `[REDACTED]` for names, emails, and attributes. The methods of the object, `to_h`, and `to_json` return the values, and `render json:` in Rails sends them:
+
+```ruby
+user = permit.users.get('john@permit.io')
+
+puts user.inspect.include?('john@example.com')
+puts user.to_json.include?('john@example.com')
+puts user.as_json.slice('key').to_json
+```
+
+For a user with the email `john@example.com`, the code prints:
+
+```text
+false
+true
+{"key":"john@permit.io"}
+```
+
+Log single fields, and not the whole object as a hash or as JSON. `inspect` still shows the key, so use keys that say nothing about a person if your logs must not have such data. In Rails, the options `only` and `except` of `render json:` don't work for a result. Use `as_json.slice`, as in the example.
+
+### Read a secret \{#secrets}
 
 A credential in a result, such as the secret of an API key or a login URL, is a `Permit::Secret`, and `to_h` and `to_json` don't show it. Read it with `reveal`:
 
@@ -114,14 +345,22 @@ if login.error
   puts "Permit refused the login: #{login.error}"
 else
   login_url = login.redirect_url.reveal
+  puts "The login URL has #{login_url.size} characters"
 end
+```
+
+For a user who may sign in, the code prints a line such as this one:
+
+```text
+The login URL has 25 characters
 ```
 
 Redirect only the user who signed in to this URL, because it signs them in to [Permit Elements](/embeddable-uis/overview).
 
 ## Next steps
 
-- [Sync a user with the Ruby SDK](/sdk/ruby/user/sync_user).
+- [Sync a user with the Ruby SDK](/sdk/ruby/user/sync).
+- [Bulk operations with the Ruby SDK](/sdk/ruby/bulk-operations).
 - [Permission checks with the Ruby SDK](/sdk/ruby/permission-checks).
 - [Facts through the PDP](/sdk/ruby/configuration#facts-via-pdp), to see a change in the next check.
 - [Ruby SDK API reference](https://permitio.github.io/permit-ruby/): every service and its methods.

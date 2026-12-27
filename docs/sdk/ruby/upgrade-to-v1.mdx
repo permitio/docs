@@ -20,10 +20,62 @@ Version 1 of the Permit.io Ruby SDK has a different public API from version 0.0.
 2. Read [Changes that Ruby doesn't report](#silent-changes).
 3. Change the line in your `Gemfile` to `gem 'permit-sdk', '~> 1.0'`, and run `bundle install`. If nothing else in your application uses the `typhoeus` gem, remove it.
 4. Change the client and the calls with [Earlier calls and their version 1 replacements](#calls), in the same step as the gem. An application can't have both versions, because both use the name `Permit`.
-5. Search your code for `Permit.new`, `OpenapiClient`, and `typhoeus`.
-6. Run your tests with a user who is allowed, a user who is denied, and a PDP that can't be reached. The last one must not give access.
+5. Search your code for names of the earlier version. See [Find the places to change](#find).
+6. Run your tests with a user who is allowed, a user who is denied, and a PDP that can't be reached. The last one must not give access. See [Check the result](#check-the-result).
 
 To let a coding agent do the upgrade, give it the [migration skill](https://github.com/permitio/permit-ruby/tree/main/.agents/skills/permit-ruby-migrate) from the SDK repository.
+
+### Install version 1 \{#install}
+
+```ruby
+source 'https://rubygems.org'
+
+gem 'permit-sdk', '~> 1.0'
+```
+
+- **The C compiler.** The SDK needs the gem `json` in version 2.21.2 or later, and Bundler compiles it. On Debian and Ubuntu images, install `build-essential`. On Alpine, install `build-base`.
+- **`logger`.** If your own code uses the class `Logger` on Ruby 4.0 or later, add `gem 'logger'`.
+- **A version line of your own.** A line with `~> 0.0.4` or with a Git reference stays on the earlier version until you change it.
+
+### Find the places to change \{#find}
+
+This command lists the lines that use a name of the earlier version. Run it in the folder of your application:
+
+```bash
+grep -rnE 'Permit\.new|OpenapiClient|PermitConfig|typhoeus|\.sync_user|permit\.api\b' --include='*.rb' --include=Gemfile .
+```
+
+After the upgrade, it finds nothing. Also look at each `rescue` around a call to Permit, because the command doesn't find a class such as `RuntimeError`.
+
+### Check the result \{#check-the-result}
+
+This program asks for an action that a user may do and for one that the user may not do. Then it asks a PDP that doesn't exist. Replace the user, the actions, and the resource with those of your policy:
+
+```ruby
+# upgrade_check.rb
+require 'permit-sdk'
+
+def access(permit, action)
+  permit.check('john@permit.io', action, 'document') ? 'allowed' : 'denied'
+rescue Permit::Error => e
+  "no access (#{e.class})"
+end
+
+permit = Permit::Client.new
+puts "read: #{access(permit, 'read')}"
+puts "delete: #{access(permit, 'delete')}"
+
+unreachable = Permit::Client.new(pdp_url: 'http://127.0.0.1:1', max_retries: 0)
+puts "read without a PDP: #{access(unreachable, 'read')}"
+```
+
+For a user who may read and not delete, the program prints:
+
+```text
+read: allowed
+delete: denied
+read without a PDP: no access (Permit::ConnectionError)
+```
 
 ## Changes that Ruby doesn't report \{#silent-changes}
 
@@ -47,6 +99,105 @@ Code can still run after the upgrade and behave differently. Check each of these
 | Attributes in a result | The names are strings, such as `user.attributes['department']`. | Replace symbols such as `[:department]`. |
 | Texts of a result | `to_s` and `inspect` show `[REDACTED]` for personal data, and a login URL is a `Permit::Secret`. | Read the fields of the object. Read a secret with `reveal`. |
 
+### Rescue the errors of version 1 \{#errors}
+
+A `rescue` with an earlier class never runs, and the error goes on to the code that called yours. These classes take their place:
+
+| Before version 1 | Version 1 |
+|---|---|
+| `RuntimeError` from `check` | `Permit::ApiError`, or its subclass for the status |
+| `Errno::ECONNREFUSED`, `SocketError`, and other network errors | `Permit::ConnectionError` |
+| `Net::OpenTimeout`, `Net::ReadTimeout` | `Permit::TimeoutError` |
+| `JSON::ParserError` | `Permit::UnexpectedResponseError` |
+| `OpenapiClient::ApiError` | `Permit::ApiError`, or `Permit::ConnectionError` for a call without a reply |
+| `e.code`, the status | `e.status` |
+| `e.response_body` | `e.code`, `e.detail`, `e.request_id`, and `e.additional_info` |
+
+Use the class in place of a comparison with a number:
+
+```ruby
+def user_email(permit, key)
+  permit.users.get(key).email
+rescue Permit::NotFoundError
+  nil
+end
+
+puts user_email(permit, 'nobody@permit.io').inspect
+```
+
+For a key that no user has, the code prints:
+
+```text
+nil
+```
+
+### Take out a nil that means no change \{#nil-in-an-update}
+
+`nil` clears a field. `compact` removes the fields without a value:
+
+```ruby
+changes = { email: 'john@permit.io', first_name: nil }
+
+permit.users.update('john@permit.io', **changes.compact)
+```
+
+The request has the email only, and the first name stays.
+
+### Read every item of a list \{#lists}
+
+`all` reads every page. To ask whether there is an item, ask for one:
+
+```ruby
+names = permit.roles.all.map(&:name)
+puts names.join(', ')
+
+puts permit.roles.list(per_page: 1).any?
+```
+
+In an environment with two roles, the code prints:
+
+```text
+Viewer, Editor
+true
+```
+
+`all` reads until a page is empty, so it sends one request more than there are pages. A stub server in your tests has to answer the page after the last one with an empty list. See [Lists and pagination in the Ruby SDK](/sdk/ruby/lists-and-pagination).
+
+### Keep roles on objects apart from roles in a tenant \{#role-assignments}
+
+`resource_instance` is `nil` for a role in the whole tenant:
+
+```ruby
+found = permit.role_assignments.all(user: 'john@permit.io', tenant: 'acme-corp')
+
+puts "In the tenant: #{found.reject(&:resource_instance).map(&:role).join(', ')}"
+```
+
+For a user who is a viewer in the tenant and an editor of one document, the code prints:
+
+```text
+In the tenant: viewer
+```
+
+### Send attributes that JSON knows \{#attribute-types}
+
+A value in attributes or in a context is a text, a number, `true`, `false`, `nil`, an array, or a hash. Any other object raises an `ArgumentError`, so convert the values of a database record:
+
+```ruby
+joined_at = Time.utc(2026, 1, 31, 9, 30)
+user = { key: 'john@permit.io', attributes: { joined_at: joined_at.iso8601 } }
+
+puts permit.check(user, 'read', 'document')
+```
+
+For a user who may read documents, the code prints:
+
+```text
+true
+```
+
+For a `BigDecimal`, send `to_f` or `to_s`, as your policy expects. An attribute that is `nil` for most users can hide this until the first user with a value comes.
+
 ## Earlier calls and their version 1 replacements \{#calls}
 
 ### Client and permission checks \{#calls-client}
@@ -54,6 +205,10 @@ Code can still run after the upgrade and behave differently. Check each of these
 | Before version 1 | Version 1 |
 |---|---|
 | `Permit.new(token, pdp_url)` | `Permit::Client.new(api_key: token, pdp_url: pdp_url)` |
+| `Permit.new(token, pdp_url, api_url, debug, logger)` | `Permit::Client.new(api_key: token, pdp_url: pdp_url, api_url: api_url, logger: logger)` |
+| `Permit::DEFAULT_TENANT` | The setting `default_tenant:` |
+| `permit.config.context.project_id` | `permit.get_scope.project` |
+| `permit.api.client.config.timeout = 10` | `Permit::Client.new(api_timeout: 10)` |
 | `permit.check(user, action, resource, context)` | `permit.check(user, action, resource, context: context)` |
 | `permit.sync_user(user)`, `permit.api.users.sync_user(user)` | `permit.users.sync(user)`. The result has `user` and `created?`. |
 | `permit.api.users.get(key)` | `permit.users.get(key)` |
@@ -117,5 +272,6 @@ end
 
 - [Configure the Ruby SDK](/sdk/ruby/configuration).
 - [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+- [Reference of calls in the Ruby SDK](/sdk/ruby/reference-of-calls).
 - [Migration guide in the SDK repository](https://github.com/permitio/permit-ruby/blob/main/MIGRATION.md).
 - [Ruby SDK API reference](https://permitio.github.io/permit-ruby/).

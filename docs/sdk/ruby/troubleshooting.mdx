@@ -1,0 +1,249 @@
+---
+sidebar_position: 16
+title: Troubleshoot the Ruby SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of an error message or a wrong decision in the Ruby SDK: no reply from the PDP, status 401 to 500, a check that returns false, and old data."
+---
+
+Find the message or the symptom that you see, with its cause and its fix. This reference is for Ruby developers whose call to Permit.io raises an error, or whose permission check gives another result than expected. It describes version 1 of the `permit-sdk` gem.
+
+## Find the failing part \{#find-the-cause}
+
+An application talks to two servers: the Permit API, which stores your data, and the policy decision point (PDP), which answers the checks. This program asks both, and logs each request:
+
+```ruby
+# permit_doctor.rb
+require 'logger'
+require 'permit-sdk'
+
+log = Logger.new($stdout, level: :debug, formatter: ->(_, _, _, text) { "#{text}\n" })
+permit = Permit::Client.new(logger: log, max_retries: 0, timeout: 5)
+puts permit.inspect
+
+begin
+  puts "API: the key is for the environment #{permit.get_scope.environment || '(none)'}"
+rescue Permit::Error => e
+  puts "API: #{e.class}: #{e.message}"
+end
+
+begin
+  puts "PDP: the decision is #{permit.check('john@permit.io', 'read', 'document')}"
+rescue Permit::Error => e
+  puts "PDP: #{e.class}: #{e.message}"
+end
+```
+
+Run it where your application runs, with the same environment variables. When both servers answer, it prints lines like these. The environment is an ID:
+
+```text
+#<Permit::Client api_url="https://api.permit.io" pdp_url="http://localhost:7766">
+get_api_key_scope GET /v2/api-key/scope: status 200, attempt 1, 48 ms
+API: the key is for the environment 4d5215ed38bb48ed879fdb504f1b83bf
+check POST /allowed: status 200, attempt 1, 3 ms
+PDP: the decision is true
+```
+
+- **The first line** shows the addresses that the client uses. If they are wrong, look at `PERMIT_PDP_URL` and `PERMIT_API_URL`.
+- **An error in the line `API`** means that the API key or the way to the Permit API is wrong.
+- **An error in the line `PDP`** has its explanation in [No reply](#no-reply) or [Error statuses](#statuses).
+- **The decision is `false`,** and you expected `true`. See [A check returns false](#denied).
+
+## The client can't be created \{#client}
+
+`Permit::Client.new` checks its settings, and raises an `ArgumentError` for a setting that can't work:
+
+| Message | Cause and fix |
+|---|---|
+| `There is no API key. Pass api_key, or set PERMIT_API_KEY.` | The environment variable isn't set in this process, or it is empty. A variable in your shell doesn't reach a container or a service that starts on its own. If a build step loads the application, set the variable to any value there. |
+| `api_key is nil. Use a String.` | You passed `api_key:`, and its value is `nil`, for example from `ENV['PERMIT_KEY']` with a misspelled name. |
+| `api_key holds a space, a line break or another character that an API key does not have.` | A key that was read from a file often ends with a line break. Call `strip` on it. |
+| `pdp_url must start with http:// or https://.` | Write `http://localhost:7766`, and not `localhost:7766`. |
+| `environment needs project.` | Set `project:` and `environment:` together. |
+| `unknown keyword: :token` | The client has no such setting. See [Client settings](/sdk/ruby/configuration#options). |
+
+## No reply \{#no-reply}
+
+A `Permit::ConnectionError` means that no complete reply came. The message names the server, and has the reason of the operating system in parentheses:
+
+```text
+check: no reply from the PDP at http://localhost:7766 (Errno::ECONNREFUSED: ...). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host.
+```
+
+| Text in the message | Cause | Fix |
+|---|---|---|
+| `Errno::ECONNREFUSED` | Nothing listens at this address and port. | Start the PDP, and compare the port with the one that `docker ps` shows. See [Run the PDP](/overview/run-pdp). |
+| `Errno::ECONNREFUSED`, and your application runs in a container | `localhost` is the container of the application. | Use the name of the PDP container in the Docker network and its internal port, such as `http://permit-pdp:7000`. |
+| `getaddrinfo` | The host name doesn't exist, or DNS can't find it from this machine. | Check the host name in the URL. |
+| `certificate verify failed` | The server has a certificate that this machine doesn't trust. | Set `ca_file:` to a file with your certificate authority. See [Proxies and certificates](/sdk/ruby/configuration#proxies). |
+| `because the proxy refused its user and password` | The proxy in `https_proxy` needs other credentials. | Correct the user and the password in the variable. |
+| `no complete reply from the PDP at ... within 30 s` | The server accepted the connection and didn't answer in time. The class is `Permit::TimeoutError`. | Read the logs of the PDP. To fail earlier, set [`pdp_timeout:`](/sdk/ruby/configuration#timeouts). |
+| `the client was closed during the call` | Another part of your program called `permit.close` while the call waited for its next attempt. | Close the client only when the program ends. |
+
+:::warning No reply is not a denial, and never a permission
+`permit.check` raises when the PDP can't be reached. Code that rescues the error and goes on opens access. See [Deny access when a check fails](/sdk/ruby/errors-and-retries#deny-on-failure).
+:::
+
+## Error statuses \{#statuses}
+
+The message of a `Permit::ApiError` starts with the name of the operation and the status. After them come the error code and the text of the server, if it sends them:
+
+```text
+get_user: status 404 NOT_FOUND: The requested data could not be found (request 0b1c).
+```
+
+| Message | Cause | Fix |
+|---|---|---|
+| `status 401. Check that the PDP runs with the same API key as this client.`, or the same with 403 | The container runs with the API key of another environment, or with an old one. | Start the container with the API key that the client has. |
+| `status 401` or `403` from another call | The Permit API doesn't accept the API key, or the key isn't allowed to do this. | Copy the key again. For the calls that need more than an environment API key, see [API key levels](/sdk/ruby/environment-administration#api-key-levels). |
+| `status 404. Only the PDP container serves this call. The cloud PDP does not.` | The client uses the Cloud PDP. | Set `pdp_url:` to a container PDP. See [Query a container PDP](/sdk/ruby/container-pdp-queries#pdp-support). |
+| `status 404: Not Found. If the object exists, check the API URL: the API answers an unknown path like this too.` | `api_url:` has a wrong path. | Remove `api_url:` and `PERMIT_API_URL` to use the default. |
+| `status 404` with a code | No object has this key in the environment of the client. | Compare the key and the environment with the Permit dashboard. |
+| `status 409` | An object with the same key exists. | Read or update that object. For users, call [`permit.users.sync`](/sdk/ruby/user/sync), which creates or updates. |
+| `status 422` | A field has a value that the API doesn't accept. | Read `errors` of the `Permit::ValidationError`, which names each field. |
+| `status 424. Permit made the change, and it did not reach the PDP within the wait.` | The PDP container is slow or lost its connection to Permit. The change is saved. | Wait longer, or read the logs of the container. See [Facts through the PDP](/sdk/ruby/configuration#facts-via-pdp). |
+| `status 429` | Too many requests, and the retries didn't help. | Wait for `retry_after` seconds. Use [bulk methods](/sdk/ruby/bulk-operations) in place of a loop. |
+| `status 500` from `check` | A container that has started hasn't loaded its policy yet, or the PDP failed. | Wait for the [health check](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints). If the error stays, read the logs of the container. |
+
+## A check returns false \{#denied}
+
+`false` is a decision: the PDP got the check, and no rule allows it. This program shows which roles Permit stores for the user, and which permissions the PDP knows:
+
+```ruby
+user = 'john@permit.io'
+
+permit.users.get_assigned_roles(user).each do |found|
+  puts "Permit: #{found.role} on #{found.resource_instance || found.tenant}"
+end
+
+permit.get_user_permissions(user).each do |object, entry|
+  puts "PDP: #{object} allows #{entry.permissions.join(', ')}"
+end
+```
+
+```text
+Permit: viewer on acme-corp
+PDP: __tenant:acme-corp allows document:read
+```
+
+| What you see | Cause | Fix |
+|---|---|---|
+| No line with `Permit:` | The user has no role, or the role belongs to another user key, such as an email in place of an ID. | [Assign the role](/sdk/ruby/user/assign-role) to the key that your check sends. |
+| A role in another tenant than the check | A check without a tenant asks about the tenant `default`. | Name the tenant: `{ type: 'document', tenant: 'acme-corp' }`. |
+| `Permit:` has the role, and `PDP:` has nothing | The PDP serves another environment, or it doesn't have the change yet. | Compare the API key of the container with the one of the client. See [A change has no effect](#old-data). |
+| `PDP:` doesn't have the action | The role doesn't grant it, or the check has another spelling, such as `Read` in place of `read`. | Correct the role in the Policy Editor, or the action in the check. |
+| `PDP:` has the permission, and the check still returns `false` | The check names another resource type, instance, or tenant. | Compare the check with the entry in the audit log. |
+| The permission comes from an attribute rule | The Cloud PDP ignores attribute-based access control (ABAC) rules, and doesn't say so. | Use a container PDP. See [Include ABAC rules in a query](/sdk/ruby/container-pdp-queries#abac). |
+
+The **Audit Log** screen of the Permit dashboard shows each check with its user, action, resource, tenant, and decision. With [Debug Mode](/how-to/use-audit-logs/debug-mode) on, the entry of a denied check also has a code. Each code has a page with its fix:
+
+| Code | Meaning |
+|---|---|
+| [`user_not_synced`](/how-to/use-audit-logs/errors/user_not_synced) | Permit has no user with this key. |
+| [`no_such_tenant`](/how-to/use-audit-logs/errors/no_such_tenant) | The environment has no tenant with this key. |
+| [`no_such_resource`](/how-to/use-audit-logs/errors/no_such_resource), [`no_such_action`](/how-to/use-audit-logs/errors/no_such_action) | The policy doesn't have this resource type, or the resource doesn't have this action. |
+| [`no_user_roles`](/how-to/use-audit-logs/errors/no_user_roles) | The user has no role. |
+| [`no_role_in_tenant`](/how-to/use-audit-logs/errors/no_role_in_tenant) | The user has a role in another tenant only. |
+| [`no_permission`](/how-to/use-audit-logs/errors/no_permission) | No role of the user grants the action. |
+| [`cloud_pdp_not_supporting_abac`](/how-to/use-audit-logs/errors/cloud_pdp_not_supporting_abac) | The policy has ABAC rules, and the check went to the Cloud PDP. |
+
+If your check isn't in the audit log, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+
+## A check always allows \{#always-allowed}
+
+A result that is an object is always true in Ruby. `permit.auth_zen.evaluation` returns such an object, so ask `decision.allowed?`. In the same way, `[].all?` is `true`, so handle an empty list before you call `all?` on the result of `permit.bulk_check`. See [Permission checks with the Ruby SDK](/sdk/ruby/permission-checks#bulk-check).
+
+## A change has no effect \{#old-data}
+
+You assign a role, and the next check still returns `false`. The Permit API saves the change first, and the PDP gets it a moment later. If your program checks right after a write, send the write through a container PDP and wait for it:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(facts_via_pdp: true, wait_for_sync: 10, sync_policy: :fail)
+
+permit.users.assign_role('john@permit.io', role: 'viewer', tenant: 'acme-corp')
+puts permit.check('john@permit.io', 'read', { type: 'document', tenant: 'acme-corp' })
+```
+
+```text
+true
+```
+
+If the PDP doesn't have the change after minutes, its connection to Permit is broken, or it serves another environment. Read the logs of the container.
+
+## Messages of an ArgumentError \{#arguments}
+
+An `ArgumentError` is a mistake in the call. The SDK sent no request:
+
+| Message | Fix |
+|---|---|
+| `user is an Integer. Use a String.` | Convert the ID: `user.id.to_s`. |
+| `wrong number of arguments (given 2, expected 3)` from `check` | Write braces around the resource: `permit.check(user, 'read', { type: 'document' })`. |
+| `resource has no field "tenants". It has type, key, tenant, attributes, context.` | Correct the name of the field. |
+| `The resource has no tenant, and the client has no default tenant. Name the tenant of the resource.` | The client has `default_tenant: nil`. Add `tenant:` to the resource. |
+| `user: missing keyword: :key` | Add the required field that the message names. |
+| `UserRoleCreate.role is nil. It needs a value.` | Your variable is `nil`. Check where it comes from. |
+| `user_id holds a slash.` | A key in the path of a request can't have a slash. Use the ID of the object, or another key. |
+| `objects is an Enumerator. Use an Array.`, or the same with another class | Call `to_a`, for example on an Active Record relation. |
+
+## Messages of a StateError \{#state}
+
+A `Permit::StateError` is a call that this client can't make:
+
+| Message | Fix |
+|---|---|
+| `The scope of this client has no environment.` | The API key belongs to a project or to the organization. Set `project:` and `environment:`, or call [`permit.with_scope`](/sdk/ruby/environment-administration#select-an-environment). |
+| `The client is closed.` | The program called `permit.close` before. Create the client once, and keep it. |
+| `Only the PDP container waits for the sync. Create the client with facts_via_pdp: true.` | `wait_for_sync` needs [facts through the PDP](/sdk/ruby/configuration#facts-via-pdp). |
+
+## An unexpected reply \{#unexpected-reply}
+
+A `Permit::UnexpectedResponseError` means that something answered, and its reply isn't one of Permit:
+
+| End of the message | Cause and fix |
+|---|---|
+| `the body is not JSON.` | Another program listens at the address, or a proxy sent a web page. Open the address with `curl`. |
+| `it is neither a success nor an error.` | The server answered with a redirect, often from `http` to `https`. Set the URL to the final address. |
+| `the reply.allow is missing.` | The address belongs to another JSON service. Check the port of the PDP. |
+
+## The output shows [REDACTED] \{#redacted}
+
+The SDK hides personal data and secrets when you print an object. The value is there, and its reader returns it:
+
+```ruby
+user = permit.users.get('john@permit.io')
+
+puts user.inspect.include?('email=[REDACTED]')
+puts user.email
+```
+
+```text
+true
+john@permit.io
+```
+
+For a secret, such as the one of an API key, call `reveal`. See [Values that the SDK hides](/sdk/ruby/users-and-roles#hidden-values).
+
+## The gem doesn't install or load \{#install}
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Bundler can't build the native extension of `json` | The SDK needs `json` 2.21.2 or later, which Bundler compiles. Small Docker images, such as `ruby:4.0-slim`, have no C compiler. | Install the package `build-essential`, or `build-base` on Alpine. |
+| `permit-sdk needs json 2.21.2 or later. The json that is loaded is ...` | The program runs without Bundler, and loaded the `json` of Ruby first. | Run it with `bundle exec`, or require `permit-sdk` before `json`. |
+| `cannot load such file -- logger` | From Ruby 4.0 on, `logger` is a separate gem. | Add `gem 'logger'` to your `Gemfile`. |
+| The class `Permit` in your code has none of the methods on these pages | The project uses a version of the gem before 1.0. | See [Upgrade the Ruby SDK to version 1](/sdk/ruby/upgrade-to-v1). |
+
+## Get help \{#support}
+
+Send these to [Permit support](https://io.permit.io/slack), or add them to an [issue of the Ruby SDK](https://github.com/permitio/permit-ruby/issues):
+
+- The class and the message of the error. No message has your API key. It can repeat a value that you sent, such as an email, so read it before you post it in public.
+- `request_id` of the error, if it isn't `nil`. Permit finds the request by this ID.
+- The output of [`permit_doctor.rb`](#find-the-cause), and the versions of `permit-sdk`, Ruby, and the PDP container.
+
+## Related pages
+
+- [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries)
+- [Configure the Ruby SDK](/sdk/ruby/configuration)
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

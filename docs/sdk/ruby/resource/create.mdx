@@ -1,0 +1,335 @@
+---
+title: Create a resource with the Ruby SDK
+sidebar_label: Create
+description: "Reference for permit.resources.create in the Ruby SDK, and for the methods that add an action, an attribute, a role, or a relation to a resource."
+---
+
+`permit.resources.create` creates a resource in a Permit.io environment. A resource is a type of object that you protect, such as `document`, with the actions that users can take on it. This reference is for Ruby developers who define their policy schema from code, for example in a setup script. It describes version 1 of the `permit-sdk` gem.
+
+To add one action, attribute, role, or relation to a resource that exists, see [Add a part to a resource](#add-a-part). The single objects of a resource, such as one document, are [resource instances](/sdk/ruby/resource-instance/resource-instances).
+
+## Signature
+
+`permit.resources.create(key:, name:, actions:, attributes:, description:, relations:, roles:, type_attributes:, urn:)`
+
+`key:`, `name:`, and `actions:` are required. Pass the fields as keywords, or as one hash in braces with symbol or string keys, but not both. The method returns a `Permit::Models::ResourceRead`.
+
+## Resource fields \{#parameters}
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | String | Yes | The name of the resource in your code and in permissions such as `document:read`. A key holds ASCII letters, digits, `-`, and `_`. You can't change the key later. |
+| `name` | String | Yes | The name that the Permit dashboard shows. |
+| `actions` | Hash | Yes | The actions of the resource, by action key. `{}` creates a resource without actions. See [Action fields](#action-fields). |
+| `attributes` | Hash | No | The attributes that instances of the resource have, by attribute key, for attribute-based access control (ABAC) policies. See [Attribute fields](#attribute-fields). |
+| `roles` | Hash | No | The roles that a user can have on one instance of the resource, by role key, for relationship-based access control (ReBAC) policies. See [Role fields](#role-fields). |
+| `relations` | Hash | No | The relations to other resources. Each key is a relation, such as `parent`, and each value is the key of the other resource, such as `folder`. |
+| `description` | String | No | A longer text about the resource. |
+| `type_attributes` | Hash | No | Your own data about the resource type, such as the team that owns it. [`permit.resources.list`](/sdk/ruby/resource/list#filters) can filter by it. |
+| `urn` | String | No | The Uniform Resource Name ([URN](https://en.wikipedia.org/wiki/Uniform_Resource_Name)) of the resource. |
+
+`nil` for `description` is the same as leaving the field out. `nil` for any other field raises an `ArgumentError`.
+
+### Action fields \{#action-fields}
+
+Each value in `actions` is a hash with these fields. `{}` is an action with a key alone:
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | String | The name of the action, such as `Read`. |
+| `description` | String | What the action does. |
+| `attributes` | Hash | Your own data about the action. |
+
+### Attribute fields \{#attribute-fields}
+
+Each value in `attributes` is a hash with these fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `type` | String | Yes | The type of the values: `string`, `number`, `bool`, `time` (a timestamp), `json`, `array`, `object`, or `object_array`. |
+| `description` | String | No | What the attribute holds. |
+
+Permit reserves the attribute key `type`. See [Define attributes](/how-to/build-policies/abac/defining-attributes).
+
+### Role fields \{#role-fields}
+
+Each value in `roles` is a hash with these fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `name` | String | Yes | The name of the role, such as `Editor`. |
+| `permissions` | Array of strings | No | The keys of actions or action groups of this resource, such as `read` and not `document:read`. |
+| `extended_roles` | Array of strings | No | The keys of other roles of this resource. The role also has all their permissions. |
+| `granted_to` | Hash | No | The role derivations: who gets the role through a related resource. See [Create a role derivation](#create-a-role-derivation). |
+| `description` | String | No | What the role is for. |
+| `attributes` | Hash | No | Your own data about the role. |
+
+## Example: create a resource \{#implementation}
+
+The example creates the resource `invoice` with two actions and one attribute. Set `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new
+
+resource = permit.resources.create(
+  key: 'invoice',
+  name: 'Invoice',
+  actions: {
+    read: { name: 'Read' },
+    pay: { name: 'Pay', description: 'Send the money to the supplier' }
+  },
+  attributes: {
+    amount: { type: 'number', description: 'The total, with tax' }
+  }
+)
+
+puts "#{resource.key}: #{resource.actions.keys.join(', ')}"
+puts "amount is a #{resource.attributes['amount'].type}"
+```
+
+The program prints the actions and the type of the attribute:
+
+```text
+invoice: read, pay
+amount is a number
+```
+
+The keys of `actions`, `attributes`, `roles`, and `relations` in the result are strings, also if you sent them as symbols.
+
+## Example: let a role use the new actions \{#grant-the-actions}
+
+No role has the actions of a new resource, so the policy decision point (PDP) denies every check of the resource until you give the actions to a role. This example gives both actions to the role `editor`, which John has in the tenant `acme-corp`. Sam has the role `viewer`:
+
+```ruby
+permit.resources.create(key: 'invoice', name: 'Invoice', actions: { read: {}, pay: {} })
+permit.roles.assign_permissions('editor', ['invoice:read', 'invoice:pay'])
+
+%w[john@permit.io sam@permit.io].each do |user|
+  allowed = permit.check(user, 'pay', { type: 'invoice', tenant: 'acme-corp' })
+  puts "#{user}: #{allowed ? 'allowed' : 'denied'}"
+rescue Permit::Error
+  puts "#{user}: no access, because the check failed"
+end
+```
+
+```text
+john@permit.io: allowed
+sam@permit.io: denied
+```
+
+The PDP gets a new resource and new permissions a moment after the calls return, so a check in the same script can still deny. Create your resources in a setup or deployment step, before your application checks them. The setting `facts_via_pdp:` doesn't wait for a change of the policy schema.
+
+## Example: create a resource with roles and a relation \{#roles-and-relations}
+
+A ReBAC policy needs roles on the resource and relations to other resources. This example creates the resource `report`, whose `parent` is a `folder`. The resource `folder` and its role `owner` must exist:
+
+```ruby
+report = permit.resources.create(
+  key: 'report',
+  name: 'Report',
+  actions: { read: {}, update: {} },
+  relations: { parent: 'folder' },
+  roles: {
+    editor: {
+      name: 'Editor',
+      permissions: %w[read update],
+      granted_to: {
+        users_with_role: [
+          { role: 'owner', on_resource: 'folder', linked_by_relation: 'parent' }
+        ]
+      }
+    }
+  }
+)
+
+puts "parent is a #{report.relations['parent'].resource}"
+rule = report.roles['editor'].granted_to.users_with_role.first
+puts "the #{rule.role} of the #{rule.on_resource} is an editor of the report"
+```
+
+```text
+parent is a folder
+the owner of the folder is an editor of the report
+```
+
+Then create the [resource instances](/sdk/ruby/resource-instance/resource-instances) of both resources, connect them with [relationship tuples](/sdk/ruby/relationship-tuple/relationship-tuples), and [assign the role `owner`](/sdk/ruby/user/assign-resource-role) on a folder.
+
+## Add a part to a resource that exists \{#add-a-part}
+
+`permit.resources.update` replaces whole collections, so a call with one action deletes the others. To add one part and keep the rest, use the method for the part. In each method, the first argument is the key or the ID of the resource:
+
+| To add | Method | Required fields | Optional fields |
+|---|---|---|---|
+| [An action](#create-an-action) | `permit.resource_actions.create` | `key`, `name` | `description`, `attributes` |
+| [An action group](#create-an-action-group) | `permit.resource_action_groups.create` | `key`, `name` | `actions`, `description`, `attributes` |
+| [An attribute](#create-an-attribute) | `permit.resource_attributes.create` | `key`, `type` | `description` |
+| [A resource role](#create-a-resource-role) | `permit.resource_roles.create` | `key`, `name` | `permissions`, `extended_roles`, `granted_to`, `description`, `attributes` |
+| [A relation](#create-a-relation) | `permit.resource_relations.create` | `key`, `name`, `subject_resource` | `description` |
+| [A role derivation](#create-a-role-derivation) | `permit.resource_roles.create_role_derivation` | `role`, `on_resource`, `linked_by_relation` | None that the API keeps |
+
+A key holds ASCII letters, digits, `-`, and `_`, as the key of a resource does. The methods return the part as Permit stores it. [Get a resource](/sdk/ruby/resource/get#fields-of-the-parts) lists the fields of each.
+
+### Create an action \{#create-an-action}
+
+`permit.resource_actions.create(resource, key:, name:, description:, attributes:)` adds one action. `permission_name` of the result is the text that you give to a role:
+
+```ruby
+action = permit.resource_actions.create('document', key: 'share', name: 'Share')
+puts action.permission_name
+
+role = permit.roles.assign_permissions('editor', [action.permission_name])
+puts role.permissions.include?('document:share')
+```
+
+```text
+document:share
+true
+```
+
+An action needs a `name` here, although `actions` of `permit.resources.create` doesn't ask for one. If the resource already has an action or an action group with the key, the method raises a `Permit::ConflictError`.
+
+### Create an action group \{#create-an-action-group}
+
+`permit.resource_action_groups.create(resource, key:, name:, actions:, description:, attributes:)` puts actions under one name. A role that has the group has all its actions:
+
+```ruby
+group = permit.resource_action_groups.create('document', key: 'manage', name: 'Manage',
+                                                         actions: %w[update delete])
+puts group.actions.join(', ')
+
+permit.roles.assign_permissions('viewer', ['document:manage'])
+```
+
+```text
+update, delete
+```
+
+The actions must exist, or the method raises a `Permit::NotFoundError`. When you [change the actions of the group](/sdk/ruby/resource/update#update-an-action-group) later, every role with the group changes too.
+
+### Create an attribute \{#create-an-attribute}
+
+`permit.resource_attributes.create(resource, key:, type:, description:)` defines one attribute. The types are in [Attribute fields](#attribute-fields):
+
+```ruby
+attribute = permit.resource_attributes.create('document', key: 'pages', type: 'number')
+puts "#{attribute.resource_key}.#{attribute.key}: #{attribute.type}"
+```
+
+```text
+document.pages: number
+```
+
+The definition holds no values. Each resource instance has its own values, which you set with [`permit.resource_instances.create`](/sdk/ruby/resource-instance/resource-instances#create-a-resource-instance) or pass in the check.
+
+### Create a resource role \{#create-a-resource-role}
+
+`permit.resource_roles.create(resource, key:, name:, permissions:, extended_roles:, granted_to:, description:, attributes:)` adds a role that a user has on one instance of the resource. For a role in a whole tenant, use [`permit.roles.create`](/sdk/ruby/role/create). This role has all permissions of the role `editor`, and `delete` too:
+
+```ruby
+role = permit.resource_roles.create('document', key: 'owner', name: 'Owner',
+                                                permissions: ['delete'],
+                                                extended_roles: ['editor'])
+puts "#{role.resource}##{role.key}: #{role.permissions.join(', ')}"
+puts "extends #{role.extended_roles.join(', ')}"
+```
+
+```text
+document#owner: delete
+extends editor
+```
+
+`permissions` of the result has only the role's own permissions, and not those of the roles it extends. To give the role to a user, see [Assign a resource role to a user](/sdk/ruby/user/assign-resource-role).
+
+### Create a relation \{#create-a-relation}
+
+`permit.resource_relations.create(resource, key:, name:, subject_resource:, description:)` connects two resources. The first argument is the object, and `subject_resource:` is the subject. In this example, a folder is the `archive` of a document:
+
+```ruby
+relation = permit.resource_relations.create('document', key: 'archive', name: 'Archive',
+                                                        subject_resource: 'folder')
+puts "#{relation.subject_resource} is the #{relation.key} of #{relation.object_resource}"
+```
+
+```text
+folder is the archive of document
+```
+
+If you swap the two resources, the call succeeds, but a [relationship tuple](/sdk/ruby/relationship-tuple/relationship-tuples) in the direction that you meant raises a `Permit::NotFoundError`. A relation can't be changed later. Delete it and create another one.
+
+### Create a role derivation \{#create-a-role-derivation}
+
+`permit.resource_roles.create_role_derivation(resource, role, role:, on_resource:, linked_by_relation:)` gives a role to users who have another role on a related resource. The two arguments name the role that users get, and the fields name the role that they must have:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `role` | String | Yes | The role that the user must have, such as `owner`. |
+| `on_resource` | String | Yes | The resource of that role, such as `folder`. |
+| `linked_by_relation` | String | Yes | The relation that connects the two instances, such as `parent`. |
+
+With this derivation, the owner of a folder is an editor of each document in it:
+
+```ruby
+rule = permit.resource_roles.create_role_derivation(
+  'document', 'editor',
+  role: 'owner', on_resource: 'folder', linked_by_relation: 'parent'
+)
+puts "#{rule.on_resource}##{rule.role} gives document#editor through #{rule.linked_by_relation}"
+```
+
+```text
+folder#owner gives document#editor through parent
+```
+
+The rule also has a field `settings`, but the Permit API doesn't keep the settings that you send with this method. For a rule with settings, use [`permit.resource_roles.update`](/sdk/ruby/resource/update#update-role-derivations) with `granted_to:`.
+
+A second call with the same rule raises a `Permit::ConflictError`. For a complete example with a permission check, see [Give access through a relationship](/sdk/ruby/relationship-tuple/relationship-tuples#give-access-through-a-relationship).
+
+## Return value and errors \{#errors}
+
+`create` returns the resource as Permit stores it, with the `id` that Permit gave it. [Get a resource](/sdk/ruby/resource/get#resource-fields) lists the fields of a `ResourceRead`.
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | A required field is missing, a field has the wrong type, or a field name doesn't exist. The client sends nothing. |
+| `Permit::ConflictError` | Status 409: a resource has this key already, or a role in tenants has it. The methods for the parts raise it when the resource already has the part. |
+| `Permit::NotFoundError` | Status 404: the definition names a resource, a role, or a permission that doesn't exist. The methods for the parts also raise it when there is no such resource. |
+| `Permit::ValidationError` | Status 422: a field failed the validation of the API, such as a key with a space. `errors` lists the fields. |
+| `Permit::UnauthorizedError`, `Permit::ForbiddenError` | Status 401 or 403: the API key is wrong, or it has no access to the environment. |
+
+The client sends `create` and the methods for the parts again only after status 429. After a server error or a lost connection, the resource can exist already: read it with [`permit.resources.get`](/sdk/ruby/resource/get). See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+
+### Create a resource in a script that runs more than once \{#run-twice}
+
+A setup script that runs at each deployment finds the resource of the last run. Rescue the `Permit::ConflictError` to leave that resource as it is:
+
+```ruby
+begin
+  permit.resources.create(key: 'document', name: 'Document', actions: { read: {} })
+  puts 'Created the resource'
+rescue Permit::ConflictError
+  puts 'The resource exists already'
+end
+```
+
+```text
+The resource exists already
+```
+
+`permit.resources.replace` also creates a missing resource, but it removes the actions that your definition leaves out. See [Replace a resource](/sdk/ruby/resource/replace).
+
+## What often goes wrong \{#common-mistakes}
+
+- **A list of actions.** `actions: %w[read pay]` raises an `ArgumentError`, because `actions` is a hash. Write `actions: { read: {}, pay: {} }`, or build it from a list with `list.to_h { |key| [key, {}] }`.
+- **A permission with its resource.** In `permissions` of a resource role, `document:read` raises a `Permit::NotFoundError`. Write `read` there, and `document:read` for a role in tenants.
+- **The field `extends`.** The Permit API calls this field of a role `extends`. In the Ruby SDK, the field is `extended_roles`, and `extends` raises an `ArgumentError`.
+- **An empty key.** The client doesn't refuse an empty `key` of an object to create. The API answers with a `Permit::ValidationError`.
+
+## Related resource methods
+
+- [Update a resource with the Ruby SDK](/sdk/ruby/resource/update)
+- [Replace a resource with the Ruby SDK](/sdk/ruby/resource/replace)
+- [Delete a resource with the Ruby SDK](/sdk/ruby/resource/delete)
+- [Assign permissions to a role with the Ruby SDK](/sdk/ruby/role/assign-permissions)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)
