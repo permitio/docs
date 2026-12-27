@@ -1,0 +1,288 @@
+---
+sidebar_position: 13
+title: Early access APIs in the Ruby SDK
+sidebar_label: Early access APIs
+description: "Use the early access APIs of Permit from Ruby: access requests, operation approvals, Permit Elements configurations, and Policy Guards."
+---
+
+The Ruby SDK has methods for the parts of the Permit.io API that are in early access: access requests, operation approvals, the configurations of Permit Elements, and Policy Guards. This reference is for Ruby developers who build approval flows, set up Permit Elements (embeddable UI components) from code, or lock permissions across projects.
+
+The examples assume an initialized `Permit::Client` named `permit`, as set up in [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby). No call on this page needs a policy decision point (PDP).
+
+## What early access means \{#what-early-access-means}
+
+Permit can change an early access API before it is generally available. The Ruby SDK follows such a change, also in a minor release. Pin the version of `permit-sdk` in your `Gemfile.lock`, and test these calls when you update the gem.
+
+| Part | What it does | API key and identity |
+|---|---|---|
+| [`permit.access_requests`](#access-requests) | Creates, lists, and reviews access requests. | An environment API key. Each call names the user that it acts as. |
+| [`permit.elements`](#elements-session), except `login_as` | Creates, lists, and reviews access requests and operation approvals as a logged-in user. | The token of the user's login replaces the API key. |
+| [`permit.elements_configs`](#elements-configs) | Manages the configurations of Permit Elements. | An environment API key. |
+| [`permit.policy_guards`](#policy-guards) | Manages Policy Guards. | An organization API key with admin access. |
+| [`permit.groups`](/sdk/ruby/groups), only the methods that list users, roles, children, or parents | Lists what belongs to a group. | An environment API key. |
+
+The calls for access requests, elements, and configurations act on one environment. With a project or organization API key, [select the environment](/sdk/ruby/environment-administration#select-an-environment) with `permit.with_scope`.
+
+## Access requests \{#access-requests}
+
+A user who lacks a role can request it. When a reviewer approves the request, Permit assigns the role to the user. The requests belong to an Elements configuration of the type `approval_flow`, which you create in the Permit dashboard or with [`permit.elements_configs`](#elements-configs). For the flow in an application, see [Access Request element](/embeddable-uis/element/access-request).
+
+Each method of `permit.access_requests` takes these keyword arguments:
+
+| Argument | Type | Description |
+|---|---|---|
+| `config:` | `String` | The key or ID of the Elements configuration. |
+| `user:` | `String` | The key or ID of the user that the call acts as: the requester in `create` and `cancel`, and the reviewer in `get`, `approve`, and `deny`. |
+| `tenant:` | `String` | The key or ID of the tenant. The user must be in the tenant. |
+
+In this code, `john@permit.io` requests the role `editor`, and `jane@permit.io` approves the request. Replace `document-access` with the key of your configuration:
+
+```ruby
+place = { config: 'document-access', tenant: 'acme-corp' }
+
+request = permit.access_requests.create(
+  **place, user: 'john@permit.io', reason: 'I write the next report',
+           details: { tenant: 'acme-corp', role: 'editor' }
+)
+puts "The request is #{request.status}"
+
+begin
+  reviewed = permit.access_requests.approve(
+    request.id, **place, user: 'jane@permit.io', reviewer_comment: 'Approved for the launch'
+  )
+  puts "The request is #{reviewed.status}"
+rescue Permit::ForbiddenError
+  puts 'jane@permit.io may not review the request, or it is not pending'
+end
+```
+
+```text
+The request is pending
+The request is approved
+```
+
+`details` names the `tenant` and the `role`. For a role on one resource instance, add `resource` and `resource_instance`.
+
+:::danger Take the user from your session
+`permit.access_requests` uses your API key and trusts the `user:` that you pass. Take the user from the authenticated session of your application, and never from the body or the query of a request. Otherwise a user can approve their own access as somebody else.
+:::
+
+### Who can review a request \{#reviewers}
+
+The [permission level](/embeddable-uis/permission-levels) that a role has in the configuration decides what its users can do:
+
+- **Level 1** reviews every request.
+- **Level 2** reviews a request if the requested role doesn't have Level 1 itself.
+- **Level 3** sees only their own requests.
+
+The Permit API refuses a reviewer who made the request, and a request that isn't pending. Both raise a `Permit::ForbiddenError`.
+
+### List, deny, and cancel requests \{#list-access-requests}
+
+This code prints the pending requests that `jane@permit.io` can see:
+
+```ruby
+pending = permit.access_requests.all(
+  config: 'document-access', user: 'jane@permit.io', tenant: 'acme-corp', status: 'pending'
+)
+
+pending.each { |request| puts "#{request.requesting_user_email}: #{request.reason}" }
+```
+
+```text
+john@permit.io: I write the next report
+```
+
+- **Filters.** `status:` is `'pending'`, `'approved'`, `'denied'`, or `'canceled'`. `role:`, `resource:`, and `resource_instance_id:` narrow the list further. A configuration for the instances of a resource needs `resource_instance_id:`, and the Permit API answers with status 400 without it.
+- **`user:` isn't a filter.** It is the user who reads the list, and not the user who made the requests.
+- **`deny`** takes the same arguments as `approve`.
+- **`cancel`** withdraws a request as the user who made it. The Permit API refuses it for a user who can't manage users in the configuration. For such a user, call `permit.elements.cancel_access_request` with their [session](#elements-session).
+- **Another role.** An approval always gives the role of the request. `approve` with `role:` raises an `ArgumentError`. To give another role, call `permit.elements.update_access_request_reviewer` before you approve.
+
+## Act as a logged-in user of Permit Elements \{#elements-session}
+
+`permit.elements.login_as` logs a user in to Permit Elements in one tenant. The other methods of `permit.elements` then act as this user with the `elements_token` of the login, so the Permit API enforces what the user can do:
+
+```ruby
+login = permit.elements.login_as(user: 'jane@permit.io', tenant: 'acme-corp')
+abort "The login failed: #{login.error}" if login.error
+
+pending = permit.elements.all_access_requests(
+  'document-access', elements_token: login.elements_token, tenant: 'acme-corp', status: 'pending'
+)
+
+pending.each { |request| puts "#{request.id}: #{request.requesting_user_email}" }
+```
+
+The code prints the ID and the email of each pending request that `jane@permit.io` can see.
+
+- **Check `login.error`.** A login that the Permit API refuses raises no error. The reply then has `error` and `error_code`, and no token.
+- **Use an environment API key with write or admin access.** The login uses the environment of the API key, and `permit.with_scope` doesn't change it.
+- **Pass the tenant to each list of access requests.** The token doesn't limit the list to the tenant of the login.
+- **Log in again when the token expires.** The call then raises a `Permit::UnauthorizedError`.
+- **Keep the tokens out of your logs.** `elements_token` and `redirect_url` are `Permit::Secret` values, which print as `[REDACTED]`. Call `reveal` only to send one to the browser of this user.
+
+`login_as` itself is generally available. For the login route of an application, see [Log users in to Permit Elements](/embeddable-uis/element-login).
+
+## Operation approvals \{#operation-approvals}
+
+An operation approval lets a user do one sensitive operation on a resource instance after a reviewer approves it. The approval assigns the role `_Approved_` on the instance to the user. For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+
+The methods take the key of a configuration of the type `operation_approval`, and the [token of a login](#elements-session). In this code, `john@permit.io` asks for an approval of the transfer `transfer-1`, and `jane@permit.io` approves it:
+
+```ruby
+def token_of(permit, user)
+  login = permit.elements.login_as(user: user, tenant: 'acme-corp')
+  login.elements_token or abort "The login of #{user} failed: #{login.error}"
+end
+
+approval = permit.elements.create_operation_approval(
+  'transfer-approvals', elements_token: token_of(permit, 'john@permit.io'),
+                        reason: 'Pay the supplier',
+                        details: { tenant: 'acme-corp', resource: 'transfer',
+                                   resource_instance: 'transfer-1' }
+)
+
+permit.role_assignments.assign(user: 'jane@permit.io', role: '_Reviewer_', tenant: 'acme-corp',
+                               resource_instance: 'transfer:transfer-1')
+
+reviewed = permit.elements.approve_operation_approval(
+  'transfer-approvals', approval.id, elements_token: token_of(permit, 'jane@permit.io'),
+                                     reviewer_comment: 'Checked the invoice'
+)
+puts "The transfer is #{reviewed.status}"
+```
+
+```text
+The transfer is approved
+```
+
+- **The resource instance.** If it doesn't exist, `create_operation_approval` creates it.
+- **The reviewer.** A reviewer needs the role `_Reviewer_` on the resource instance, and can't approve their own request. Otherwise the call raises a `Permit::ForbiddenError`.
+- **The user keeps the role.** Permit doesn't take the role `_Approved_` away after the operation. For an approval that counts once, unassign the role when the operation is done.
+- **Check before the operation.** Call `permit.check` with the action `operate` on the resource instance, and do the operation only when it returns `true`. See [Check access to one resource](/sdk/ruby/permission-checks#check).
+
+### List the operation approvals of a reviewer \{#list-operation-approvals}
+
+`list_operation_approvals` returns one page of the operation approvals that the user can review. There is no method that reads all pages, because a page can be empty before the last one. Read on until `total_count` is reached:
+
+```ruby
+login = permit.elements.login_as(user: 'jane@permit.io', tenant: 'acme-corp')
+abort "The login failed: #{login.error}" if login.error
+
+number = 1
+loop do
+  page = permit.elements.list_operation_approvals(
+    'transfer-approvals', elements_token: login.elements_token, page: number, per_page: 100
+  )
+  page.each { |approval| puts "#{approval.id}: #{approval.status}" }
+  break if number * 100 >= page.total_count
+
+  number += 1
+end
+```
+
+The code prints the ID and the status of each operation approval that `jane@permit.io` can review.
+
+## Elements configurations \{#elements-configs}
+
+An Elements configuration holds the settings of one element: its type, the level of each role, and its webhook. This code creates a User Management element in which the role `admin` has Level 1, and prints the levels:
+
+```ruby
+begin
+  permit.elements_configs.create(
+    key: 'team-members', name: 'Team members', elements_type: 'user_management', settings: {},
+    roles_to_levels: { 'LEVEL_1' => ['admin'], 'LEVEL_4' => ['viewer'] }
+  )
+rescue Permit::ConflictError
+  puts 'The environment has a configuration team-members already'
+end
+
+levels = permit.elements_configs.get('team-members').roles_to_levels
+%w[LEVEL_1 LEVEL_4].each do |level|
+  puts "#{level}: #{levels.fetch(level, []).map(&:key).join(', ')}"
+end
+```
+
+```text
+LEVEL_1: admin
+LEVEL_4: viewer
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key`, `name` | `String` | Yes | The key and the display name of the configuration. |
+| `elements_type` | `String` | Yes | `'user_management'`, `'audit_log'`, `'approval_flow'`, `'operation_approval'`, or `'approval_management'`. |
+| `settings` | `Hash` | Yes | The options of the element, such as its colors. `{}` sets none. |
+| `roles_to_levels` | `Hash` | Yes | The keys are `'LEVEL_1'` to `'LEVEL_4'` and `'HIDDEN'`. The values are arrays with the keys or IDs of roles. |
+| `email_notifications` | `true` or `false` | No | Whether Permit sends emails to users through your email provider. |
+| `webhook` | `Hash` | No | The `url` of your endpoint, and the `bearer_token` that Permit sends to it. See [Element webhooks](/embeddable-uis/webhooks). |
+
+- **Read the levels with `get`.** The results of `create` and `update` leave out the roles that didn't have a level before.
+- **An update keeps the other roles.** A role that `update` doesn't name keeps its level. To take the level away, list the role under `'HIDDEN'`.
+- **An update replaces the whole webhook.** A `webhook` without a `bearer_token` removes the token.
+
+## Policy Guards \{#policy-guards}
+
+A Policy Guard applies the same permission rules to every environment of several projects, and locks those permissions. A guard scope names the projects, and its rules name the permissions. An organization has at most one guard scope.
+
+:::warning A guard scope locks the projects
+While a project is in a guard scope, a change to a permission that a rule covers raises a `Permit::ForbiddenError`, and you can't delete the project or its environments. For the full list of what Permit locks, see [How Permit applies a Policy Guard](/how-to/policy-guard/policy_guard#how-permit-applies-a-policy-guard).
+:::
+
+This program creates a guard scope for the project `my-project`, and lets the role `viewer` read documents in every environment of the project:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(api_key: '<YOUR_API_KEY>')
+guards = permit.policy_guards
+
+begin
+  guards.create_scope(key: 'baseline', policy_guard_scope_details: [{ project_id: 'my-project' }])
+rescue Permit::ConflictError
+  abort 'The organization has a guard scope already'
+end
+
+task = guards.create_rule('baseline', resource_key: 'document', action_key: 'read',
+                                      role_key: 'viewer', is_allowed: true, wait: 10)
+abort "The rule failed: #{task.error&.message}" if task.status == 'failure'
+
+guards.all_rules('baseline').each do |rule|
+  verb = rule.is_allowed ? 'can' : "can't"
+  puts "#{rule.role_key} #{verb} #{rule.action_key} #{rule.resource_key}"
+end
+```
+
+Replace `<YOUR_API_KEY>` with an organization API key with admin access. The program prints:
+
+```text
+viewer can read document
+```
+
+- **Rules apply in the background.** `wait:` is the longest time in seconds that the call waits for the task, up to 60. A task that failed raises nothing, so check `status`. When `status` is `'processing'`, the task goes on, and the SDK has no method that reads its result later. Check the permission in the guarded environments, for example with `permit.roles.get`.
+- **User sets.** Name a role with `role_key:`, or a user set with `user_set: { key:, attribute:, operator:, value: }`. Give the attribute without a prefix: `team`, and not `user.team`.
+- **Deleting a rule doesn't undo it.** After `delete_rule`, `disassociate_project`, or `delete_scope`, the permissions that the rules gave stay in the projects. Remove them in each environment.
+- **An empty list isn't proof.** With a project or environment API key, `list_scopes` and `all_scopes` return no guard scopes and raise no error, also when the organization has one.
+- **More projects.** `associate_project` adds a project to a guard scope, and `disassociate_project` removes one.
+
+For the rule types, see [Policy Guard API guide](/how-to/policy-guard/policy_guard_api).
+
+## Errors of early access calls \{#errors}
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | A required field is missing, a field is unknown, or a value isn't valid. The SDK sends no request. |
+| `Permit::UnauthorizedError` | For `permit.access_requests`: the user or the tenant doesn't exist, or the user isn't in the tenant. For a method with `elements_token:`: the token expired. |
+| `Permit::ForbiddenError` | The level or the role of the user doesn't allow the action, the request isn't pending, or the API key has the wrong level. |
+| `Permit::NotFoundError` | The configuration, request, guard scope, or project doesn't exist. |
+| `Permit::ConflictError` | The key of the configuration or the rule exists, or the organization has a guard scope. |
+
+After a `Permit::ConnectionError` or a `Permit::ServerError`, the SDK doesn't repeat a review, because the first request may have worked. Read the status of the request before you review it again. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries#retries).
+
+## Related pages
+
+- [Permit Elements overview](/embeddable-uis/overview)
+- [Policy Guards](/how-to/policy-guard/policy_guard)
+- [Administer an environment with the Ruby SDK](/sdk/ruby/environment-administration)
+- [API reference of the Ruby SDK](https://permitio.github.io/permit-ruby/)
