@@ -1,0 +1,435 @@
+---
+sidebar_position: 4.5
+title: Manage user groups with the Erlang SDK
+sidebar_label: Groups
+description: "Create groups with the Erlang SDK, add users, give a group a role on a resource instance, nest groups, and list groups and their members."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+The module `permitio_groups` gives a set of users the same access in Permit.io: give a role to a group, and every member of the group gets that role, including users you add later. This page is for Erlang and Elixir developers who manage groups for relationship-based access control (ReBAC) from backend code. It describes version 1 of the `permitio` package.
+
+A group is a resource instance of a group resource type, in one tenant. Members get the roles of the group through role derivation. [How groups work](/api/rebac/groups#key-features) describes the objects that Permit creates for a group.
+
+## Prerequisites
+
+- A client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+- A tenant for the group. The examples use the tenant `acme-corp`.
+- The users to add to the group. See [Sync a user with the Erlang SDK](/sdk/erlang/user/sync).
+- A resource with a resource role. The examples use the resource `document` with the actions `read` and `update`, and its role `editor`, which grants both. See [Create a resource with the Erlang SDK](/sdk/erlang/resource/create).
+
+## Create a group, give it a role, and add a user \{#create-group}
+
+This code creates the group `engineering`, gives it the role `editor` on the document `2026-report`, and adds the user `john@permit.io`:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+create_engineering(Permit) ->
+    maybe
+        {ok, _} ?= permitio_groups:create(Permit, #{
+            group_instance_key => ~"engineering", group_tenant => ~"acme-corp"
+        }),
+        {ok, _} ?= permitio_groups:assign_role_to_group(Permit, ~"engineering", #{
+            role => ~"editor",
+            resource => ~"document",
+            resource_instance => ~"2026-report",
+            tenant => ~"acme-corp"
+        }),
+        permitio_groups:assign_user_to_group(Permit, ~"john@permit.io", ~"engineering", #{
+            tenant => ~"acme-corp"
+        })
+    end.
+
+main() ->
+    case create_engineering(my_permit) of
+        {ok, #{group_instance_key := Key, assigned_roles := Roles, users := Users}} ->
+            io:format("~ts: ~b user, roles ~ts~n", [Key, length(Users), lists:join(", ", Roles)]);
+        {error, #{kind := conflict}} ->
+            io:format("the group exists already~n");
+        {error, #{message := Message}} ->
+            io:format("~ts~n", [Message])
+    end.
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+def create_engineering(permit) do
+  group = %{group_instance_key: "engineering", group_tenant: "acme-corp"}
+
+  role = %{
+    role: "editor",
+    resource: "document",
+    resource_instance: "2026-report",
+    tenant: "acme-corp"
+  }
+
+  with {:ok, _} <- :permitio_groups.create(permit, group),
+       {:ok, _} <- :permitio_groups.assign_role_to_group(permit, "engineering", role) do
+    :permitio_groups.assign_user_to_group(permit, "john@permit.io", "engineering", %{
+      tenant: "acme-corp"
+    })
+  end
+end
+
+def main do
+  case create_engineering(:my_permit) do
+    {:ok, %{group_instance_key: key, assigned_roles: roles, users: users}} ->
+      IO.puts("#{key}: #{length(users)} user, roles #{Enum.join(roles, ", ")}")
+
+    {:error, %{kind: :conflict}} ->
+      IO.puts("the group exists already")
+
+    {:error, %{message: message}} ->
+      IO.puts(message)
+  end
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+engineering: 1 user, roles document:2026-report#editor
+```
+
+The first group of a resource type also creates the type, if the environment doesn't have it, and its role `member`. The role on the document creates the document in the tenant of the group, if it doesn't exist.
+
+### Check a permission that a group grants \{#check-group-permission}
+
+After the policy decision point (PDP) has the change, a check for `john@permit.io`, the action `update`, and the document `2026-report` returns `true`:
+
+```erlang
+Report = #{type => ~"document", key => ~"2026-report", tenant => ~"acme-corp"},
+{ok, Allowed} = permitio:check(my_permit, ~"john@permit.io", ~"update", Report),
+{ok, NotMember} = permitio:check(my_permit, ~"jane@permit.io", ~"update", Report),
+io:format("john: ~p, jane: ~p~n", [Allowed, NotMember]).
+```
+
+```text
+john: true, jane: false
+```
+
+Name the resource instance with `key` in the check, because the group has the role on that instance only. A check of the resource type alone doesn't use the role of the group.
+
+The calls of this module go to the Permit API, also when the client has the option `facts_via_pdp`, and they can't wait for the PDP. A check right after a change can still get the old answer.
+
+## Fields of a group to create \{#group-fields}
+
+`permitio_groups:create/2` takes a map with these fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `group_instance_key` | `binary()` | Yes | The key of the group, without the resource type. |
+| `group_tenant` | `binary()` | Yes | The key or the ID of the tenant that the group belongs to. A group belongs to one tenant. |
+| `group_resource_type_key` | `binary()` | No | The key of the resource type of the group, such as `~"team"`. Default: `~"group"`. |
+
+## Name a group in a call \{#group-identifiers}
+
+`create/2` takes the key of the group alone, and the resource type in `group_resource_type_key`. The other functions take a group in one of these forms:
+
+| Form | Example | Finds |
+|---|---|---|
+| Key | `~"engineering"` | A group of the resource type `group` |
+| Resource type and key | `~"team:support"` | A group of any resource type |
+| ID | The `id` that `get/2` and `list/2` return | A group of any resource type. The lists of the users, roles, children, and parents of a group don't take an ID. |
+
+This code creates the group `support` with the resource type `team`, and then gets it:
+
+```erlang
+{ok, _} = permitio_groups:create(my_permit, #{
+    group_instance_key => ~"support",
+    group_resource_type_key => ~"team",
+    group_tenant => ~"acme-corp"
+}),
+{ok, #{group_resource_type_key := Type, group_instance_key := Key}} =
+    permitio_groups:get(my_permit, ~"team:support"),
+io:format("~ts:~ts~n", [Type, Key]).
+```
+
+```text
+team:support
+```
+
+Put `group:` in front of the key in two cases:
+
+- **A key in the form of a UUID.** The Permit API reads such a text as an ID and doesn't find the group.
+- **The key `direct`** in the lists of the users, roles, children, and parents of a group.
+
+## Add and remove users \{#group-users}
+
+`assign_user_to_group/4` adds a user to a group and returns the group. `remove_user_from_group/4` removes the user and returns `ok`. Both take the key or the ID of the user. A user who leaves a group loses the roles that come from the group:
+
+```erlang
+ok = permitio_groups:remove_user_from_group(
+    my_permit, ~"john@permit.io", ~"engineering", #{tenant => ~"acme-corp"}
+).
+```
+
+Removing a user who isn't a member also returns `ok`. A user or a group that doesn't exist is an error of the kind `not_found`.
+
+Set `tenant` to the tenant of the group. The Permit API requires the field but doesn't use it: the membership always applies in the tenant of the group.
+
+:::danger Check the tenant of the group and the tenant of the user in your application
+Permit doesn't check which tenants the user already belongs to. If your application lets the admins of a tenant add users to groups, an admin can add a user from another tenant, or add a user to a group of another tenant. The user then gets every role that the group has. Before you call `assign_user_to_group/4`, check in your application that the group and the user both belong to the tenant of the admin.
+:::
+
+This function adds a user only if the group and the user belong to the tenant of the admin. `permitio_tenants:all_tenant_users/3` lists the users of a tenant:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+add_member(Permit, AdminTenant, User, Group) ->
+    maybe
+        {ok, #{group_tenant := AdminTenant}} ?= permitio_groups:get(Permit, Group),
+        Found = permitio_tenants:all_tenant_users(Permit, AdminTenant, #{search => User}),
+        {ok, Users} ?= permitio_pages:to_list(Found),
+        true ?= lists:any(fun(#{key := Key}) -> Key =:= User end, Users),
+        permitio_groups:assign_user_to_group(Permit, User, Group, #{tenant => AdminTenant})
+    else
+        {error, Error} -> {error, Error};
+        _ -> {error, not_in_tenant}
+    end.
+
+main() ->
+    {ok, _} = add_member(my_permit, ~"acme-corp", ~"john@permit.io", ~"engineering"),
+    {error, not_in_tenant} = add_member(my_permit, ~"acme-corp", ~"jane@permit.io", ~"engineering"),
+    {error, not_in_tenant} = add_member(my_permit, ~"example-corp", ~"john@permit.io", ~"engineering"),
+    io:format("john is a member, jane is not~n").
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+def add_member(permit, admin_tenant, user, group) do
+  with {:ok, %{group_tenant: ^admin_tenant}} <- :permitio_groups.get(permit, group),
+       found = :permitio_tenants.all_tenant_users(permit, admin_tenant, %{search: user}),
+       {:ok, users} <- :permitio_pages.to_list(found),
+       true <- Enum.any?(users, &(&1.key == user)) do
+    :permitio_groups.assign_user_to_group(permit, user, group, %{tenant: admin_tenant})
+  else
+    {:error, error} -> {:error, error}
+    _ -> {:error, :not_in_tenant}
+  end
+end
+
+def main do
+  {:ok, _} = add_member(:my_permit, "acme-corp", "john@permit.io", "engineering")
+  {:error, :not_in_tenant} = add_member(:my_permit, "acme-corp", "jane@permit.io", "engineering")
+  {:error, :not_in_tenant} = add_member(:my_permit, "example-corp", "john@permit.io", "engineering")
+  IO.puts("john is a member, jane is not")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+john is a member, jane is not
+```
+
+`AdminTenant` is the key of the tenant, because the group and the list return keys.
+
+## Give a group a role and remove it \{#group-roles}
+
+`assign_role_to_group/3` gives a group a role on one resource instance and returns the group. `remove_role_from_group/3` takes the role away and returns `ok`. Both take a map in which every field is required:
+
+| Field | Type | Description |
+|---|---|---|
+| `role` | `binary()` | The key of the role. It has to be a role of the resource type in `resource`. |
+| `resource` | `binary()` | The key of the resource type, such as `~"document"`. |
+| `resource_instance` | `binary()` | The key of the resource instance alone, such as `~"2026-report"`. An ID doesn't work: the Permit API reads it as the key of another object. |
+| `tenant` | `binary()` | The key of the tenant of the group. |
+
+```erlang
+ok = permitio_groups:remove_role_from_group(my_permit, ~"engineering", #{
+    role => ~"editor",
+    resource => ~"document",
+    resource_instance => ~"2026-report",
+    tenant => ~"acme-corp"
+}).
+```
+
+The role of a group is always a role on one resource instance. To give users a role in a whole tenant, see [Assign a role to a user with the Erlang SDK](/sdk/erlang/user/assign-role).
+
+## Nest groups \{#nest-groups}
+
+`join_group/3` lets a group join another group. The first group is the one whose members get more roles, and the map names the group that it joins. In this example, the members of `backend` also get the roles of `engineering`:
+
+```erlang
+{ok, _} = permitio_groups:create(my_permit, #{
+    group_instance_key => ~"backend", group_tenant => ~"acme-corp"
+}),
+{ok, #{group_instance_key := Member}} =
+    permitio_groups:join_group(my_permit, ~"backend", #{group_instance_key => ~"engineering"}),
+io:format("~ts joined engineering~n", [Member]).
+```
+
+```text
+backend joined engineering
+```
+
+- **Direction.** The members of `engineering` get nothing from `backend`. If you swap the two groups, the members of `engineering` get the roles of `backend` instead.
+- **Resource type.** Both groups must have the same resource type.
+- **Names.** The map takes the key alone or the ID of the group. `~"group:engineering"` is an error of the kind `not_found`.
+- **Twice.** A group that has joined already is an error of the kind `conflict`.
+- **Children and parents.** The Permit API lists `engineering` as a child of `backend`, and `backend` as a parent of `engineering`.
+
+`leave_group/3` takes the same arguments and undoes the change. The members of `backend` lose the roles that they had through `engineering`:
+
+```erlang
+ok = permitio_groups:leave_group(my_permit, ~"backend", #{group_instance_key => ~"engineering"}).
+```
+
+## List groups, members, and roles \{#list-groups}
+
+Each list has a function that returns one page and a function that returns an iterator over every page:
+
+| Returns | One page | Every page | Type of each item |
+|---|---|---|---|
+| The groups of the environment | `list/1`, `list/2` | `all/1`, `all/2` | `group_read` |
+| The users of a group | `list_users/2`, `list_users/3` | `all_users/2`, `all_users/3` | `group_user_read` |
+| The roles of a group | `list_roles/2`, `list_roles/3` | `all_roles/2`, `all_roles/3` | `group_role_read` |
+| The children of a group | `list_children/2`, `list_children/3` | `all_children/2`, `all_children/3` | `group_read` |
+| The parents of a group | `list_parents/2`, `list_parents/3` | `all_parents/2`, `all_parents/3` | `group_read` |
+
+The [Groups API](/api/rebac/groups#groups-api-endpoints) marks the endpoints for the users, roles, children, and parents of a group as early access, so these endpoints and their functions can change in a minor release.
+
+This code prints the groups of the tenant `acme-corp`, and then the users and the roles of the group `engineering`:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+{ok, Groups} = permitio_pages:to_list(
+    permitio_groups:all(my_permit, #{tenant => ~"acme-corp"})
+),
+[
+    io:format("group ~ts:~ts~n", [Type, Key])
+ || #{group_resource_type_key := Type, group_instance_key := Key} <- Groups
+],
+{ok, Users} = permitio_pages:to_list(permitio_groups:all_users(my_permit, ~"engineering")),
+[io:format("user ~ts~n", [Key]) || #{key := Key} <- Users],
+{ok, Roles} = permitio_pages:to_list(permitio_groups:all_roles(my_permit, ~"engineering")),
+[
+    io:format("role ~ts on ~ts:~ts~n", [Role, Type, Key])
+ || #{key := Role, resource := #{key := Type}, resource_instance := #{key := Key}} <- Roles
+].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:ok, groups} =
+  :permitio_pages.to_list(:permitio_groups.all(:my_permit, %{tenant: "acme-corp"}))
+
+for group <- groups do
+  IO.puts("group #{group.group_resource_type_key}:#{group.group_instance_key}")
+end
+
+{:ok, users} = :permitio_pages.to_list(:permitio_groups.all_users(:my_permit, "engineering"))
+Enum.each(users, &IO.puts("user #{&1.key}"))
+
+{:ok, roles} = :permitio_pages.to_list(:permitio_groups.all_roles(:my_permit, "engineering"))
+
+for role <- roles do
+  IO.puts("role #{role.key} on #{role.resource.key}:#{role.resource_instance.key}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+group group:engineering
+group group:backend
+group team:support
+user john@permit.io
+user maria@permit.io
+role editor on document:2026-report
+```
+
+`list/2` and `all/2` take these options, next to [`page` and `per_page`](/sdk/erlang/lists-and-pagination#list-options):
+
+| Option | Type | Finds |
+|---|---|---|
+| `tenant` | `binary()` | The groups of one tenant, by its key or ID |
+| `resource` | `binary()` | The groups of one resource type, by its key or ID. The Permit API answers with status 400 if the type has no role `member`, for example after its last group was deleted. |
+| `search` | `binary()` | The groups whose key has this text |
+
+The other lists take only `page` and `per_page`.
+
+### Review all the access of a group \{#review-access}
+
+`all_roles/2` returns the roles that the group itself has. Members of `backend` also get the roles of `engineering`, and `all_roles/2` for `backend` doesn't have them. The relationship tuples of a group have both: each tuple names a resource instance on which the group has a role, or a group that it joined:
+
+```erlang
+Tuples = permitio_relationship_tuples:all(my_permit, #{subject => ~"group:backend"}),
+{ok, Links} = permitio_pages:to_list(Tuples),
+[io:format("~ts~n", [Object]) || #{object_key := Object} <- Links].
+```
+
+```text
+group:engineering
+```
+
+To follow a chain of groups, read the tuples of each `group:` in the result too.
+
+## Delete a group \{#delete-group}
+
+`delete/2` deletes a group. Its members lose the roles that they had through it:
+
+```erlang
+case permitio_groups:delete(my_permit, ~"backend") of
+    ok -> io:format("deleted~n");
+    {error, #{kind := not_found}} -> io:format("there is no such group~n");
+    {error, #{message := Message}} -> io:format("~ts~n", [Message])
+end.
+```
+
+```text
+deleted
+```
+
+:::warning The last group of a resource type
+When you delete the last instance of the resource type, the Permit API also deletes the role `member` of the type, with the permissions that you gave to that role. The next `create/2` makes the role again, without permissions.
+:::
+
+## Return values \{#return-values}
+
+| Function | Returns when it succeeds |
+|---|---|
+| `create/2`, `assign_user_to_group/4`, `assign_role_to_group/3`, `join_group/3` | `{ok, Group}` with `group_instance_key`, `group_resource_type_key`, `group_tenant`, `assigned_roles`, and `users`. `users` has the IDs of the users, not their keys. The map has no ID of the group. |
+| `get/2` | `{ok, Group}` with the `id` of the group, `group_instance_key`, `group_resource_type_key`, and `group_tenant`, and without users and roles |
+| `remove_user_from_group/4`, `remove_role_from_group/3`, `leave_group/3`, `delete/2` | `ok` |
+
+`group_instance_key` is the key without the resource type. In the lists of children and parents, `id` is the ID of the relationship between the two groups and not the ID of a group. Name a group from these lists by its type and its key.
+
+## Errors \{#errors}
+
+Every function returns `{error, Error}` when it fails, and `Error` is a map with the `kind` of the error:
+
+| Kind | Cause |
+|---|---|
+| `not_found` | The environment doesn't have an object that the call names: the group, the user, the tenant, the role, or the resource type. `list_users/3` returns an empty page instead. |
+| `conflict` | A group with this key exists already, the group has joined the other one already, or the resource instance of a role is in another tenant than the group. |
+| `validation` | The Permit API refuses a field. `fields` names it. |
+| `invalid_argument` | A field is missing or blank, or a name has a character that a URL path can't hold, such as `/`. The SDK sends no request. |
+| `unauthorized`, `forbidden` | The API key is invalid or has no access to the environment. |
+
+After a lost connection the SDK repeats these calls, except `create/2` and `join_group/3`, because a repeated request would fail with `conflict` if the first one succeeded. For the rules, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries#retries).
+
+## Related pages
+
+- [Groups API](/api/rebac/groups)
+- [Assign a resource role to a user with the Erlang SDK](/sdk/erlang/user/assign-resource-role)
+- [Manage resource instances with the Erlang SDK](/sdk/erlang/resource-instance/resource-instances)
+- [Role derivation in ReBAC](/how-to/build-policies/rebac/overview#role-derivation)
+- [`permitio_groups` in the API reference](https://permitio.hexdocs.pm/permitio_groups.html)
