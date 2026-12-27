@@ -1,0 +1,560 @@
+---
+sidebar_position: 12
+title: Administer an environment with the Erlang SDK
+sidebar_label: Environment administration
+description: "Manage projects, environments, and API keys, read audit logs, refresh PDPs, and write roles and condition sets with the Erlang SDK."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Besides users and tenants, the Erlang SDK manages the Permit.io account itself: projects, environments, API keys, audit logs, data refreshes of policy decision points (PDPs), and the policy of an environment. This reference is for Erlang and Elixir developers who automate the administration of Permit from scripts or CI/CD pipelines. It describes version 1 of the `permitio` package.
+
+## Prerequisites and API key levels \{#api-key-levels}
+
+The examples assume a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client). Start the client with an API key of the level that the call needs:
+
+| Calls | API key level |
+|---|---|
+| `permitio_projects:list` and `all` | An organization key lists all projects. A project or environment key returns only its own project. |
+| `permitio_projects:create` | Organization. |
+| `permitio_projects:get`, `update`, and `delete` | Project or organization. `get` also accepts an environment API key of the project. `update` and `delete` need write or admin access. |
+| `permitio_environments` | Project or organization. `get`, `list`, and `all` also accept an environment key for its own environment. `stats` requires more than read access. |
+| `permitio_api_keys:get_environment_key` | Environment, project, or organization, with write or admin access to the environment. |
+| `permitio_api_keys:list` and `all` | Organization with admin access. |
+| `permitio_api_keys:get`, `create`, `rotate_secret`, and `delete` | Admin access to the organization, project, or environment of the target key. |
+| `permitio_audit_logs`, `permitio_pdps`, `permitio_roles`, `permitio_condition_sets`, `permitio_condition_set_rules`, and the [other policy modules](#other-policy-modules) | Environment. For a project or organization API key, [select the environment](#select-an-environment). |
+
+When the API key doesn't allow a change, the function returns an error of the kind `forbidden`. Some reads limit the result instead. For example, `permitio_environments:list/2` leaves out the environments that the API key can't read. For what each level can do, see [API key levels](/manage-your-account/workspace-settings#organization-vs-project-vs-environment-keys).
+
+No call on this page needs a PDP. The requests go to the Permit API.
+
+## Select an environment for a project or organization API key \{#select-an-environment}
+
+A client with an environment API key acts on the environment of the key. With a project or organization API key, name the project and the environment with `permitio:with_scope/3`. This code lists the roles of two environments with one project API key:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+print_roles(Permit, Environment) ->
+    Scoped = permitio:with_scope(Permit, ~"my-project", Environment),
+    {ok, Roles} = permitio_pages:to_list(permitio_roles:all(Scoped)),
+    [io:format("~ts ~ts~n", [Environment, Key]) || #{key := Key} <- Roles].
+
+main() ->
+    [print_roles(my_permit, Environment) || Environment <- [~"staging", ~"production"]].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+def main do
+  for environment <- ["staging", "production"] do
+    scoped = :permitio.with_scope(:my_permit, "my-project", environment)
+    {:ok, roles} = :permitio_pages.to_list(:permitio_roles.all(scoped))
+    Enum.each(roles, &IO.puts("#{environment} #{&1.key}"))
+  end
+end
+```
+
+</TabItem>
+</Tabs>
+
+In a project whose environments both have the roles `viewer` and `editor`, the code prints:
+
+```text
+staging viewer
+staging editor
+production viewer
+production editor
+```
+
+`with_scope/3` returns a view of the same client and leaves the original client as it is. Without a scope, the client looks up the scope of its API key. If the key has no environment, the function returns an error of the kind `invalid_argument`, and the message names `permitio:with_scope/3`.
+
+The scope applies to calls to the Permit API and not to permission checks, which a PDP answers for the environment of its own API key. The functions of `permitio_projects`, `permitio_environments`, and `permitio_api_keys` don't use the scope. They take the project and the environment as arguments.
+
+## Projects \{#projects}
+
+`permitio_projects` creates, reads, updates, and deletes the projects of your Permit workspace. This code creates a project with one environment:
+
+```erlang
+Created = permitio_projects:create(my_permit, #{
+    key => ~"billing",
+    name => ~"Billing",
+    initial_environments => [#{key => ~"dev", name => ~"Development"}]
+}),
+case Created of
+    {ok, #{key := Key}} -> io:format("created ~ts~n", [Key]);
+    {error, #{kind := conflict}} -> io:format("the project exists already~n");
+    {error, #{message := Message}} -> io:format("~ts~n", [Message])
+end.
+```
+
+```text
+created billing
+```
+
+`permitio_projects:create/2` takes these fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `binary()` | Yes | The key of the project. |
+| `name` | `binary()` | Yes | The name of the project. |
+| `description` | `binary()` | No | What the project is for. |
+| `initial_environments` | List of maps with `key` and `name` | No | The environments to create with the project. Without this field, Permit creates a development and a production environment. An empty list creates none. |
+| `settings` | `map()` | No | The settings of the project. The SDK hides them in replies. |
+| `active_policy_repo_id` | `binary()` | No | The ID of the policy repository of the project. |
+| `urn_namespace` | `binary()` | No | The namespace of the URNs of the project. Without it, Permit uses the key of the project. |
+
+`permitio_projects:update/3` takes the key or the ID of the project and a map with the fields to change. A field that you leave out keeps its value.
+
+:::danger
+`permitio_projects:delete/2` deletes the project with all its environments and their data, and `permitio_environments:delete/3` deletes one environment with all its data. The SDK has no function that restores them. Both return an error of the kind `not_found` for a key that names nothing.
+:::
+
+## Environments \{#environments}
+
+Each function of `permitio_environments` takes the key or the ID of the project after the client. This code creates an environment:
+
+```erlang
+{ok, #{key := Key, name := Name}} = permitio_environments:create(my_permit, ~"my-project", #{
+    key => ~"qa", name => ~"QA", description => ~"Manual tests"
+}),
+io:format("created ~ts (~ts)~n", [Key, Name]).
+```
+
+```text
+created qa (QA)
+```
+
+This code prints every environment of the project:
+
+```erlang
+{ok, Environments} = permitio_pages:to_list(permitio_environments:all(my_permit, ~"my-project")),
+[io:format("~ts - ~ts~n", [Key, Name]) || #{key := Key, name := Name} <- Environments].
+```
+
+```text
+dev - Development
+staging - Staging
+production - Production
+```
+
+The list is empty, and not an error, if the project doesn't exist.
+
+### Read the statistics of an environment \{#environment-statistics}
+
+`permitio_environments:stats/3` returns the environment with the number of its objects and the configurations of its PDPs:
+
+```erlang
+{ok, #{stats := Stats, pdp_configs := Pdps}} =
+    permitio_environments:stats(my_permit, ~"my-project", ~"staging"),
+#{users := Users, tenants := Tenants, roles := Roles, resources := Resources, mau := Active} = Stats,
+io:format("users: ~b~ntenants: ~b~nroles: ~b~nresources: ~b~n", [Users, Tenants, Roles, Resources]),
+io:format("monthly active users: ~b~nPDP configurations: ~b~n", [Active, length(Pdps)]).
+```
+
+```text
+users: 57
+tenants: 2
+roles: 4
+resources: 3
+monthly active users: 41
+PDP configurations: 1
+```
+
+`stats` also has `policies`, a number, and `has_decision_logs`, a boolean. The PDP configurations have no API keys.
+
+### Copy an environment \{#copy-an-environment}
+
+A copy writes the policy of one environment into a new or an existing environment of the same project: the resources, roles, condition sets with their rules, relations, and role derivations. It doesn't copy users, tenants, or role assignments.
+
+This code copies the policy of `staging` into the existing environment `production`, without the roles whose key starts with `test-`:
+
+```erlang
+Patient = permitio:with_timeout(my_permit, 300_000),
+Copied = permitio_environments:copy(Patient, ~"my-project", ~"staging", #{
+    target_environment => #{existing => ~"production"},
+    conflict_strategy => ~"overwrite",
+    scope => #{roles => #{exclude => [~"test-*"]}}
+}),
+case Copied of
+    {ok, #{key := Key}} -> io:format("copied staging into ~ts~n", [Key]);
+    {error, #{kind := conflict, message := Message}} -> io:format("conflict: ~ts~n", [Message]);
+    {error, #{message := Message}} -> io:format("~ts~n", [Message])
+end.
+```
+
+```text
+copied staging into production
+```
+
+`copy/4` waits for the end of the copy, so the example gives it 5 minutes with `permitio:with_timeout/2`. After an error of the kind `timeout`, the copy can still end. For a large environment, `start_copy/4` starts the copy as a background task and returns at once. See [Wait for a background task](/sdk/erlang/bulk-operations#background-tasks) for the complete code.
+
+:::warning An overwrite can't be undone
+With the strategy `~"overwrite"`, objects with the same key get the values of the source. In the resources that it copies, the copy also deletes the attributes, actions, and relations that only the target has, with the permissions and relationship tuples that depend on them.
+:::
+
+The map of `copy/4` and `start_copy/4` has these fields:
+
+| Field | Required | Description |
+|---|---|---|
+| `target_environment` | Yes | `#{new_environment => #{key => Key, name => Name}}` creates an environment, and `#{existing => KeyOrId}` names one. |
+| `conflict_strategy` | No | What to do when an object of the copy is in an existing target already. `~"fail"` (default) returns an error of the kind `conflict` and changes nothing. `~"overwrite"` replaces the object in the target. |
+| `scope` | No | The objects to copy. The keys are `resources`, `roles`, `user_sets`, `resource_sets`, and `custom_policies`, and each value is a map with the lists `include` and `exclude`. `*` in a pattern matches any text. Without a scope, everything is copied. |
+| `delete_target_only_condition_sets` | No | `true` deletes the condition sets that only the target has, with their rules. You can't restore them. Default: `false`. |
+
+For the copy rules, see [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments).
+
+## API keys \{#api-keys}
+
+`permitio_api_keys` reads, creates, rotates, and deletes the API keys of your Permit workspace. `list` and `all` leave out the secrets: the field `secret` is `null`. `get/2` takes the ID of a key and returns its secret.
+
+The SDK hides a secret in a function without arguments, so that no log shows it. Call the function to read the secret, only where you need it. This code reads the API key of an environment and starts a second client for that environment:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+{ok, #{secret := Secret}} =
+    permitio_api_keys:get_environment_key(my_permit, ~"my-project", ~"production"),
+{ok, _} = permitio:start_link(#{name => production_permit, api_key => Secret}),
+{ok, Allowed} = permitio:check(production_permit, ~"john@permit.io", ~"read", ~"document"),
+io:format("allowed: ~p~n", [Allowed]).
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:ok, %{secret: secret}} =
+  :permitio_api_keys.get_environment_key(:my_permit, "my-project", "production")
+
+{:ok, _} = :permitio.start_link(%{name: :production_permit, api_key: secret})
+{:ok, allowed} = :permitio.check(:production_permit, "john@permit.io", "read", "document")
+IO.puts("allowed: #{allowed}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+allowed: true
+```
+
+The option `api_key` takes the hidden value as it is. The check needs a PDP that runs with the same API key. In an application, start the second client under a supervisor, as in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+### Create an API key \{#create-an-api-key}
+
+`permitio_api_keys:create/2` takes the IDs of the organization, the project, and the environment, and not their keys. This code reads the IDs from the environment and creates a read-only key for it:
+
+```erlang
+{ok, #{id := EnvironmentId, project_id := ProjectId, organization_id := OrganizationId}} =
+    permitio_environments:get(my_permit, ~"my-project", ~"production"),
+{ok, #{name := Name, access_level := Level, secret := Secret}} =
+    permitio_api_keys:create(my_permit, #{
+        organization_id => OrganizationId,
+        project_id => ProjectId,
+        environment_id => EnvironmentId,
+        object_type => ~"env",
+        access_level => ~"read",
+        name => ~"Reporting job"
+    }),
+true = is_function(Secret, 0),
+io:format("created ~ts with the access level ~ts~n", [Name, Level]).
+```
+
+```text
+created Reporting job with the access level read
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `organization_id` | `binary()` | Yes | The ID of the organization. |
+| `project_id` | `binary()` | For a project or environment key | The ID of the project. |
+| `environment_id` | `binary()` | For an environment key | The ID of the environment. |
+| `object_type` | `binary()` | No | The level of the key: `~"env"` (default), `~"project"`, or `~"org"`. |
+| `access_level` | `binary()` | No | `~"admin"` (default), `~"write"`, `~"read"`, or `~"no_access"`. |
+| `name` | `binary()` | No | A name that says what the key is for. |
+
+### Rotate an API key \{#rotate-an-api-key}
+
+`permitio_api_keys:rotate_secret/2` gives a key a new secret and returns the key with it. The old secret stops working.
+
+:::warning
+After a rotation, every application and PDP that uses the old secret fails to call Permit until you configure the new one. A client keeps the secret that it was started with, so restart the client after you rotate its API key.
+:::
+
+```erlang
+{ok, #{id := Id}} =
+    permitio_api_keys:get_environment_key(my_permit, ~"my-project", ~"production"),
+case permitio_api_keys:rotate_secret(my_permit, Id) of
+    {ok, #{secret := Secret}} ->
+        {new_secret, Secret()};
+    {error, #{kind := Kind}} when Kind =:= forbidden; Kind =:= rate_limited ->
+        not_rotated;
+    {error, _} ->
+        %% The key can have a new secret now, although the reply is lost.
+        {ok, #{secret := Secret}} = permitio_api_keys:get(my_permit, Id),
+        {current_secret, Secret()}
+end.
+```
+
+Store the new secret in your secret manager before you update the applications that use the API key. The SDK sends a rotation once and never repeats it. After an error of the kind `connection`, `timeout`, `server`, or `unexpected_response`, the key can have a secret that you didn't receive, so the example reads the key again. If the client uses the rotated key itself, read the new secret with another API key.
+
+`permitio_api_keys:delete/2` deletes a key by its ID. The Permit API doesn't delete the key that belongs to an environment, and returns an error of the kind `forbidden`.
+
+## Audit logs \{#audit-logs}
+
+`permitio_audit_logs` reads the decisions that PDPs sent to Permit. This code prints the denied permission checks of the tenant `acme-corp` in the last 24 hours, newest first:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+Denied = permitio_audit_logs:all(my_permit, #{
+    tenant => ~"acme-corp",
+    decision => false,
+    timestamp_from => erlang:system_time(second) - 24 * 60 * 60
+}),
+{ok, Logs} = permitio_pages:to_list(Denied),
+[
+    io:format("~ts ~ts ~ts ~ts~n", [Time, User, Action, Type])
+ || #{timestamp := Time, user_key := User, action := Action, resource_type := Type} <- Logs
+].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+denied =
+  :permitio_audit_logs.all(:my_permit, %{
+    tenant: "acme-corp",
+    decision: false,
+    timestamp_from: System.system_time(:second) - 24 * 60 * 60
+  })
+
+{:ok, logs} = :permitio_pages.to_list(denied)
+
+for log <- logs do
+  IO.puts("#{log.timestamp} #{log.user_key} #{log.action} #{log.resource_type}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+2026-12-01T09:15:02Z jane@permit.io read document
+```
+
+The options select the logs, next to [`page` and `per_page`](/sdk/erlang/lists-and-pagination#list-options):
+
+| Option | Type | Keeps the logs of |
+|---|---|---|
+| `users` | `binary()` or a list | These users, by the whole key, email, or name. The Permit API searches for the text, so `~"ann@permit.io"` also finds `joann@permit.io`. Compare `user_key` if you need exactly one user. |
+| `resources` | `binary()` or a list | These resource types, by key, such as `~"document"`. There is no filter for one resource instance. |
+| `tenant` | `binary()` | This tenant, by key. |
+| `action` | `binary()` | This action. Use it only for a key without capital letters and hyphens. For others, such as `read-all`, list the logs without this option and compare the field `action`. |
+| `decision` | `boolean()` | Allowed (`true`) or denied (`false`) requests. |
+| `timestamp_from`, `timestamp_to` | `binary()` or `integer()` | This time range, as a text such as `~"2026-01-02T03:04:05Z"` or in seconds since 1970. One of the two is enough. |
+| `query` | `binary()` | This kind of query: `~"check"` (default), `~"get_user_permissions"`, `~"get_authorized_users"`, or `~"none"` for every kind. |
+| `pdp_id` | `binary()` | The PDP configuration with this ID. |
+
+The Permit API serves only the first 10,000 logs of a list. A page that would end after them is an error of the kind `api` with the status 400. To read more, split the time range.
+
+`permitio_audit_logs:get/2` returns one log by its ID, with the objects that the decision names and with the decision log of the policy engine in `raw_data`. A log can appear in a list shortly before `get/2` finds it, and `get/2` then returns an error of the kind `not_found`. The SDK hides the email and the name of the user, and the input and the result of the decision. For what the fields mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
+
+## Refresh the data of PDPs \{#refresh-pdps}
+
+`permitio_pdps:refresh/2` tells every PDP of the environment to read its data again. Use it when data that your policy depends on changed outside Permit, such as in an [external data source](/how-to/manage-data/use-external-data-source). It needs an API key with write or admin access to the environment:
+
+```erlang
+case permitio_pdps:refresh(my_permit, #{reason => ~"the billing data changed"}) of
+    {ok, #{pdp_ids := Ids}} -> io:format("asked ~b PDPs~n", [length(Ids)]);
+    {error, #{kind := not_found}} -> io:format("the environment has no PDP~n");
+    {error, #{message := Message}} -> io:format("~ts~n", [Message])
+end.
+```
+
+```text
+asked 2 PDPs
+```
+
+The function returns when Permit accepts the refresh, not when the PDPs have the data. A permission check right after it can still use the old data. Without a reason, pass an empty map.
+
+To refresh one PDP configuration, pass its `id` to `permitio_pdps:refresh_pdp/3`. `permitio_pdps:list/1` returns the configurations of the environment.
+
+## Policy objects as code \{#policy-as-code}
+
+You can keep the resources, roles, and condition sets of an environment in code, and apply them from a CI/CD pipeline. To write resources, use [`permitio_resources:replace/3`](/sdk/erlang/resource/replace). To write many roles in one call, use [`permitio_roles:bulk_replace/2`](/sdk/erlang/bulk-operations#bulk-roles).
+
+### Create condition sets and their rules \{#condition-sets}
+
+Attribute-based access control (ABAC) policies grant permissions with condition sets: a user set matches users by attributes, and a resource set matches resources. A condition set rule grants a permission to a user set on a resource set.
+
+This code creates a user set for users in the finance department and a resource set for internal documents, and lets the user set read the resource set:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+{ok, _} = permitio_condition_sets:create(my_permit, #{
+    key => ~"finance_team",
+    name => ~"Finance team",
+    type => ~"userset",
+    conditions => #{allOf => [#{~"user.department" => #{equals => ~"finance"}}]}
+}),
+{ok, _} = permitio_condition_sets:create(my_permit, #{
+    key => ~"internal_documents",
+    name => ~"Internal documents",
+    type => ~"resourceset",
+    resource_id => ~"document",
+    conditions => #{allOf => [#{~"resource.classification" => #{equals => ~"internal"}}]}
+}),
+{ok, [Rule]} = permitio_condition_set_rules:create(my_permit, #{
+    user_set => ~"finance_team",
+    permission => ~"document:read",
+    resource_set => ~"internal_documents"
+}),
+#{user_set := Users, permission := Permission, resource_set := Resources} = Rule,
+io:format("~ts gets ~ts on ~ts~n", [Users, Permission, Resources]).
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:ok, _} =
+  :permitio_condition_sets.create(:my_permit, %{
+    key: "finance_team",
+    name: "Finance team",
+    type: "userset",
+    conditions: %{allOf: [%{"user.department" => %{equals: "finance"}}]}
+  })
+
+{:ok, _} =
+  :permitio_condition_sets.create(:my_permit, %{
+    key: "internal_documents",
+    name: "Internal documents",
+    type: "resourceset",
+    resource_id: "document",
+    conditions: %{allOf: [%{"resource.classification" => %{equals: "internal"}}]}
+  })
+
+{:ok, [rule]} =
+  :permitio_condition_set_rules.create(:my_permit, %{
+    user_set: "finance_team",
+    permission: "document:read",
+    resource_set: "internal_documents"
+  })
+
+IO.puts("#{rule.user_set} gets #{rule.permission} on #{rule.resource_set}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+finance_team gets document:read on internal_documents
+```
+
+The attributes `department` and `classification` must exist on the user and on the resource `document`. A condition set takes these fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `binary()` | Yes | The key of the set. |
+| `name` | `binary()` | Yes | The name of the set. |
+| `type` | `binary()` | For a resource set | `~"userset"` (default) or `~"resourceset"`. |
+| `resource_id` | `binary()` | For a resource set | The key or the ID of the resource. A user set has none. |
+| `conditions` | `map()` | Yes | What a member of the set matches. The Permit API answers with status 400 if a new set has no conditions. An empty `allOf` or `anyOf` excludes nothing, so check a list that your code builds. |
+| `parent_id` | `binary()` | No | The ID, not the key, of a set of the same type and resource. The set then holds only what matches both. |
+| `description` | `binary()` | No | What the set is for. |
+
+`permitio_condition_set_rules:delete/2` takes the same three keys as `create/2` and removes the permission:
+
+```erlang
+ok = permitio_condition_set_rules:delete(my_permit, #{
+    user_set => ~"finance_team",
+    permission => ~"document:read",
+    resource_set => ~"internal_documents"
+}).
+```
+
+:::warning Delete the rules to take access away
+Don't empty the conditions of a set to take access away. When Permit can't generate the policy of a condition set, PDPs keep the last policy that they received for the set, and the users keep their access. The field `render_issue` of `permitio_condition_sets:get/2` says when a set has that problem, and is `null` otherwise.
+:::
+
+`permitio_condition_sets:delete/2` deletes a set with its rules, and also all the sets below it. `descendants/2` returns those sets. For how ABAC policies work, see [Build an ABAC policy](/how-to/build-policies/abac/building-abac-policy).
+
+### Map URLs to permissions \{#proxy-configs}
+
+A proxy config maps URLs and HTTP methods to resources and actions. [URL checks](/sdk/erlang/container-pdp-queries#check-url) use these mapping rules. This code maps one URL, without a credential for the service behind it:
+
+```erlang
+{ok, #{key := Key, mapping_rules := Rules}} = permitio_proxy_configs:create(my_permit, #{
+    key => ~"reports",
+    name => ~"Reports",
+    secret => null,
+    auth_mechanism => null,
+    mapping_rules => [
+        #{
+            http_method => ~"get",
+            url => ~"https://reports.example.com/documents",
+            resource => ~"document",
+            action => ~"read"
+        }
+    ]
+}),
+io:format("~ts has ~b mapping rule~n", [Key, length(Rules)]).
+```
+
+```text
+reports has 1 mapping rule
+```
+
+| Field of a mapping rule | Required | Description |
+|---|---|---|
+| `url` | Yes | The URL that the rule matches. |
+| `http_method` | Yes | `~"get"`, `~"post"`, `~"put"`, `~"patch"`, `~"delete"`, `~"head"`, or `~"options"`. |
+| `resource` | Yes | The key of the resource to check. |
+| `action` | No | The key of the action to check. |
+| `priority` | No | An integer. When several rules match, the one with the higher priority applies. |
+| `url_type` | No | `~"regex"` if `url` is a regular expression. |
+| `headers` | No | The headers that a request must have. |
+
+`secret` is the credential that the Permit proxy adds to the requests that it sends to the service: `{bearer, Token}`, `{basic, User, Password}`, or `{headers, Map}`. Leave out `auth_mechanism` with a credential, because the SDK sets it. The Permit API also creates the resources and actions that the rules of a new proxy config name, if the environment doesn't have them.
+
+### Other policy modules \{#other-policy-modules}
+
+| Module | Objects |
+|---|---|
+| [`permitio_resources`](/sdk/erlang/resource/create) | Resources with their actions, attributes, roles, and relations. |
+| [`permitio_resource_actions`](https://permitio.hexdocs.pm/permitio_resource_actions.html), [`permitio_resource_action_groups`](https://permitio.hexdocs.pm/permitio_resource_action_groups.html) | The actions of a resource, and groups of them. |
+| [`permitio_resource_roles`](https://permitio.hexdocs.pm/permitio_resource_roles.html) | The roles of a resource and their role derivations, which give users a role through a role on a related resource. |
+| [`permitio_resource_relations`](https://permitio.hexdocs.pm/permitio_resource_relations.html) | The relations between resources. |
+| [`permitio_resource_attributes`](https://permitio.hexdocs.pm/permitio_resource_attributes.html) and [`permitio_user_attributes`](/sdk/erlang/user/user-attributes-and-invites) | The attributes that conditions use. |
+
+## Errors of administration calls \{#errors}
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `forbidden` | 403 | The level or the access of the API key is too low, or a [Policy Guard](/sdk/erlang/early-access#policy-guards) protects the object. |
+| `unauthorized` | 401 | The Permit API doesn't accept the API key, for example after a rotation. |
+| `conflict` | 409 | An object with the same key exists, or a copy has a conflict. |
+| `not_found` | 404 | The project, the environment, or the object doesn't exist, or the API key can't read the environment. |
+| `validation` | 422 | The Permit API refuses a field. `fields` in the error names it. |
+| `invalid_argument` | No request | The call needs an environment, and neither the API key nor the scope has one. Or a field is unknown, missing, or of the wrong type. |
+
+For every kind of error and the retry rules, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Related pages
+
+- [Bulk operations with the Erlang SDK](/sdk/erlang/bulk-operations)
+- [Early access APIs in the Erlang SDK](/sdk/erlang/early-access)
+- [Create, copy, and merge environments](/manage-your-account/creating-environments)
+- [Policy life cycle with Permit](/how-to/SDLC/CI-CD)
+- [Erlang SDK API reference](https://permitio.hexdocs.pm/): every module and its functions.
