@@ -1,0 +1,561 @@
+---
+sidebar_position: 1.01
+title: Configure the Python SDK
+sidebar_label: Configuration
+description: "Create, share, and close a Permit client in Python: server URLs, timeouts, the default tenant, private certificate authorities, logs, facts through the PDP, and the API context."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+A `Permit` client holds the API key, the addresses of the servers, and the open connections of the Permit.io Python SDK. This page is for Python developers who have installed the `permit` package and want to set up the client for their application. It lists every setting with its type and default, and describes version 4 of the package.
+
+To install the package and run a first check, see [Check permissions with the Python SDK (asyncio)](/sdk/python/quickstart-python) or [Check permissions with the Python SDK (sync)](/sdk/python/quickstart_python_sync).
+
+## Prerequisites
+
+- Python 3.11 or later and the `permit` package: `pip install "permit>=4.0.1,<5"`.
+- An API key for the environment. See [Get your API key](/overview/get-api-key).
+- The address of a policy decision point (PDP), for permission checks. See [Run the PDP](/overview/run-pdp).
+
+## Create a client \{#create-a-client}
+
+The package has two clients with the same methods, the same settings, and the same errors:
+
+| | asyncio client | Sync client |
+|---|---|---|
+| Import | `from permit import Permit` | `from permit.sync import Permit` |
+| Call | `await permit.check(...)` | `permit.check(...)` |
+| Use in a block | `async with Permit(...) as permit:` | `with Permit(...) as permit:` |
+| Use it in | FastAPI, async Django views, and other code that runs in an event loop | Flask, sync Django views, Celery tasks, and scripts |
+
+Read the API key from the environment, and pass it as `token`. The SDK itself reads no environment variable:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+import asyncio
+import os
+
+from permit import Permit
+
+
+async def main():
+    async with Permit(
+        token=os.environ["PERMIT_API_KEY"],
+        pdp=os.environ.get("PERMIT_PDP_URL", "http://localhost:7766"),
+    ) as permit:
+        allowed = await permit.check("john@permit.io", "read", "document")
+        print("allowed" if allowed else "denied")
+
+
+asyncio.run(main())
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+import os
+
+from permit.sync import Permit
+
+
+def main():
+    with Permit(
+        token=os.environ["PERMIT_API_KEY"],
+        pdp=os.environ.get("PERMIT_PDP_URL", "http://localhost:7766"),
+    ) as permit:
+        allowed = permit.check("john@permit.io", "read", "document")
+        print("allowed" if allowed else "denied")
+
+
+main()
+```
+
+</TabItem>
+</Tabs>
+
+```text
+allowed
+```
+
+- `os.environ["PERMIT_API_KEY"]` raises `KeyError` when the variable isn't set, so the application stops at the start and not at the first check.
+- Creating a client sends no request. A wrong API key or a wrong address shows at the first call.
+- Create one client when the application starts, and use it for every request. Each client has its own connections, so a client per request opens a new connection for each check.
+
+:::danger Await every check of the asyncio client
+`permit.check()` of the asyncio client returns a coroutine, and Python treats a coroutine as true. `if permit.check(...):` without `await` lets every user in, and only a `RuntimeWarning` in the logs tells you. See [Test that access is refused](/sdk/python/testing#unawaited).
+:::
+
+## Settings \{#settings}
+
+Pass the settings as keyword arguments of `Permit()`:
+
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `token` | `str` | Required | The API key. An environment-level key fits permission checks and data calls. |
+| `pdp` | `str` | `"http://localhost:7766"` | The [address of the PDP](#server-urls) that answers permission checks. |
+| `api_url` | `str` | `"https://api.permit.io"` | The address of the Permit API, which `permit.api` calls. |
+| `pdp_timeout` | `int` or `None` | `None` | The [longest time](#timeouts) in seconds for a request to the PDP. |
+| `api_timeout` | `int` or `None` | `None` | The longest time in seconds for a request of `permit.api` or `permit.elements`. |
+| `multi_tenancy` | A dictionary | See [Default tenant](#default-tenant) | The tenant of a check that names none. |
+| `log` | A dictionary | Logs are off | The [log settings](#logs). |
+| `ssl_context` | `ssl.SSLContext` or `None` | `None` | The certificates that the client trusts. See [Trust a private certificate authority](#tls). |
+| `proxy_facts_via_pdp` | `bool` | `False` | Whether `permit.api` sends users, tenants, and role assignments [through the PDP](#facts-via-pdp). |
+| `facts_sync_timeout` | `float` or `None` | `None` | How many seconds the PDP waits until it has such a change. |
+| `facts_sync_timeout_policy` | `"ignore"`, `"fail"`, or `None` | `None` | What the PDP does when this time is up. |
+
+The client checks the settings when you create it, and raises `pydantic.ValidationError` for a missing `token` or a value of the wrong type:
+
+```python
+from permit import Permit
+from pydantic import ValidationError
+
+try:
+    Permit(token="<YOUR_API_KEY>", pdp_timeout=0.5)
+except ValidationError as error:
+    print(error.errors()[0]["loc"], error.errors()[0]["msg"])
+```
+
+```text
+('pdp_timeout',) Input should be a valid integer, got a number with a fractional part
+```
+
+:::warning An unknown setting raises no error
+The client ignores a setting that it doesn't know. With `Permit(token=key, pdp_url="https://pdp.example.com")`, checks go to `http://localhost:7766`, because the setting has the name `pdp`.
+:::
+
+### Settings as an object \{#permit-config}
+
+`PermitConfig` holds the same settings. Use it when one part of your application makes the settings and another part creates the client. `permit.config` returns the settings of a client:
+
+```python
+from permit import Permit, PermitConfig
+
+config = PermitConfig(token="<YOUR_API_KEY>", pdp="http://localhost:7766", pdp_timeout=2)
+permit = Permit(config)
+print(permit.config.pdp, permit.config.pdp_timeout)
+```
+
+```text
+http://localhost:7766 2
+```
+
+Pass either an object or keyword arguments. When you pass both, the client uses the object and ignores the keyword arguments. The settings of a client don't change after you create it, except the [API context](#scope).
+
+## Server URLs \{#server-urls}
+
+| Setting | Used by | Usual values |
+|---|---|---|
+| `pdp` | `permit.check()` and the other [permission queries](/sdk/python/permission-checks), and `permit.pdp_api` | `http://localhost:7766` for a container PDP on the same machine, `https://cloudpdp.api.permit.io` for the Cloud PDP |
+| `api_url` | `permit.api` and `permit.elements` | `https://api.permit.io` |
+
+- Start the URL with `http://` or `https://`. Without it, each check raises `PermitConnectionError`.
+- Inside a Docker network, use the name of the PDP service and the port inside the container, such as `http://pdp:7000`. Port `7766` is the port that `docker run -p 7766:7000` publishes on the host.
+- The Cloud PDP supports role-based access control (RBAC) and relationship-based access control (ReBAC). Attribute-based access control (ABAC) needs a container PDP. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+- The SDK sends no user name or password from a URL. With an `@` in `pdp` or `api_url`, each request to this server raises `ValueError` before it leaves your application.
+- The SDK doesn't use the proxy variables `HTTP_PROXY` and `HTTPS_PROXY`.
+
+## Timeouts \{#timeouts}
+
+Without a timeout, a request can take up to 300 seconds, which is the default of the HTTP library `aiohttp`. Set both timeouts in an application that serves requests:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import Permit, PermitConnectionError
+
+permit = Permit(
+    token="<YOUR_API_KEY>",
+    pdp="http://localhost:7766",
+    pdp_timeout=1,
+    api_timeout=10,
+)
+
+try:
+    allowed = await permit.check("john@permit.io", "read", "document")
+except PermitConnectionError as error:
+    allowed = False
+    print(str(error).splitlines()[0])
+
+print("allowed" if allowed else "denied")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit import PermitConnectionError
+from permit.sync import Permit
+
+permit = Permit(
+    token="<YOUR_API_KEY>",
+    pdp="http://localhost:7766",
+    pdp_timeout=1,
+    api_timeout=10,
+)
+
+try:
+    allowed = permit.check("john@permit.io", "read", "document")
+except PermitConnectionError as error:
+    allowed = False
+    print(str(error).splitlines()[0])
+
+print("allowed" if allowed else "denied")
+```
+
+</TabItem>
+</Tabs>
+
+This is the output when the PDP needs more than one second:
+
+```text
+permit.check() timed out after 1 s waiting for the PDP to answer POST http://localhost:7766/allowed.
+denied
+```
+
+- A timeout is a whole number of seconds, and counts from the start of the call to the end of the answer.
+- `0` means no limit. Don't use it for checks.
+- A call that takes too long raises `PermitConnectionError`. This error is also an `asyncio.TimeoutError`, which is the `TimeoutError` of Python.
+- When a write to the Permit API times out, the Permit API may still have made the change. See [What the SDK sends again](/sdk/python/errors-and-retries#retries).
+
+## Default tenant \{#default-tenant}
+
+Every check runs in one tenant. When the resource of a check has no `tenant`, the SDK adds the default tenant:
+
+| Setting in `multi_tenancy` | Default | Description |
+|---|---|---|
+| `default_tenant` | `"default"` | The key of the tenant that the SDK adds. |
+| `use_default_tenant_if_empty` | `True` | Whether the SDK adds it. With `False`, a check without a tenant goes to the PDP as it is. |
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import Permit
+
+permit = Permit(token="<YOUR_API_KEY>", multi_tenancy={"default_tenant": "acme-corp"})
+
+print("acme-corp:", await permit.check("jane@permit.io", "read", "document"))
+print("default:", await permit.check("jane@permit.io", "read", {"type": "document", "tenant": "default"}))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit.sync import Permit
+
+permit = Permit(token="<YOUR_API_KEY>", multi_tenancy={"default_tenant": "acme-corp"})
+
+print("acme-corp:", permit.check("jane@permit.io", "read", "document"))
+print("default:", permit.check("jane@permit.io", "read", {"type": "document", "tenant": "default"}))
+```
+
+</TabItem>
+</Tabs>
+
+```text
+acme-corp: True
+default: False
+```
+
+:::warning Name the tenant in every check of a multi-tenant application
+Write the key of the tenant in the field `tenant` of each resource, and take it from the record of the object. See [Name the tenant](/sdk/python/permission-checks#tenant).
+:::
+
+## Connections, event loops, and threads \{#connections}
+
+A client keeps its connections open and uses them again for later requests. It has one pool of connections for the PDP and one for the Permit API, and closes a connection that wasn't used for 4 seconds.
+
+| | asyncio client | Sync client |
+|---|---|---|
+| Concurrent calls | One client serves any number of tasks. | One client serves any number of threads. |
+| Event loops | Each event loop has its own connections. | The client runs its own event loop in a background thread. |
+| Processes | After a `fork()`, the child process opens its own connections. | The same. |
+| `close()` | `await permit.close()`. A request that is still running fails. | `permit.close()` waits for the calls of other threads, and then stops the background thread. |
+
+The number of open connections has no limit. For many checks at the same time, send one request with [`permit.bulk_check()`](/sdk/python/permission-checks#bulk-check).
+
+:::warning Don't use the sync client in async code
+The sync client works in an `async def` function, but it blocks the event loop until the answer is there. No other request of the process runs in that time. `async with` on the sync client raises `TypeError`.
+:::
+
+### Close the client \{#close}
+
+A script closes its client at the end, with a block or with `close()`. An application that runs until its process ends doesn't have to:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+import asyncio
+
+from permit import Permit
+
+
+async def main():
+    permit = Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766")
+    try:
+        print(await permit.check("john@permit.io", "read", "document"))
+    finally:
+        await permit.close()
+
+
+asyncio.run(main())
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit.sync import Permit
+
+
+def main():
+    permit = Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766")
+    try:
+        print(permit.check("john@permit.io", "read", "document"))
+    finally:
+        permit.close()
+
+
+main()
+```
+
+</TabItem>
+</Tabs>
+
+```text
+True
+```
+
+`asyncio.run()` closes the connections that are left on its event loop. If your code creates an event loop itself, run `await permit.close()` on this loop before you close it. A closed client still works: the next call opens new connections.
+
+## Trust a private certificate authority \{#tls}
+
+If your PDP has a certificate from a private certificate authority (CA), pass an `ssl.SSLContext` that trusts this CA:
+
+```python
+import ssl
+
+from permit import Permit
+
+context = ssl.create_default_context()
+context.load_verify_locations(cafile="/path/to/private-ca.pem")
+
+permit = Permit(
+    token="<YOUR_API_KEY>",
+    pdp="https://pdp.example.com",
+    ssl_context=context,
+)
+```
+
+- The client uses the context for the PDP and for the Permit API. Start with `ssl.create_default_context()`, which trusts the public CAs, and add your own CA.
+- The client refuses a context that doesn't verify the certificate or the host name of the server, and raises `pydantic.ValidationError` when you create it.
+- Without `ssl_context`, the client trusts the certificates that Python trusts on this machine.
+
+## Logs \{#logs}
+
+The SDK logs with [loguru](https://github.com/Delgan/loguru), and logs nothing until you turn logs on:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import Permit
+
+permit = Permit(
+    token="<YOUR_API_KEY>",
+    pdp="http://localhost:7766",
+    log={"enable": True, "level": "debug", "label": "Permit"},
+)
+
+await permit.check("john@permit.io", "read", "document")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit.sync import Permit
+
+permit = Permit(
+    token="<YOUR_API_KEY>",
+    pdp="http://localhost:7766",
+    log={"enable": True, "level": "debug", "label": "Permit"},
+)
+
+permit.check("john@permit.io", "read", "document")
+```
+
+</TabItem>
+</Tabs>
+
+loguru writes the records to stderr:
+
+```text
+2026-01-15 09:30:00.000 +00:00 | DEBUG    | permit.permit:__init__:82 - [Permit] Permit SDK initialized: api_url=https://api.permit.io, pdp=http://localhost:7766
+2026-01-15 09:30:00.000 +00:00 | DEBUG    | permit.enforcement.enforcer:check:752 - [Permit] permit.check() response:
+body: { 'action': 'read',
+  'context': {},
+  'resource': { 'context': {'tenant': 'default'},
+                'key': None,
+                'tenant': 'default',
+                'type': 'document'},
+  'user': {'key': 'john@permit.io'}}
+response status: 200
+response data: {'allow': True, 'debug': {}, 'query': {}, 'result': True}
+```
+
+| Setting in `log` | Default | Description |
+|---|---|---|
+| `enable` | `False` | Whether the SDK logs. |
+| `level` | `"info"` | The lowest level that the SDK logs, such as `"debug"`, `"info"`, `"warning"`, or `"error"`. Requests and the answers of the PDP have the level `"debug"`. |
+| `label` | `"Permit"` | The text in square brackets before each message. |
+
+- The settings are for the whole process, not for one client. The client that you created last decides whether the SDK logs.
+- To write the records as JSON, or to a file, change the sinks of loguru. See [Turn on SDK logs](/sdk/python/usage-example#logs).
+- The SDK writes `[REDACTED]` in place of the API key in its messages. At the level `"debug"`, the records hold user keys and attributes, so turn it on for a short time only.
+- The option `diagnose` of a loguru sink, and error trackers that record local variables, show the values in each frame of a traceback, and the API key can be one of them. In production, add your sinks with `diagnose=False`.
+
+## Send facts through the PDP \{#facts-via-pdp}
+
+Users, tenants, role assignments, resource instances, and relationship tuples are facts. By default, `permit.api` sends a change of facts to the Permit API, and the PDP receives the change a moment later. A check that follows the change at once can still use the old data.
+
+With `proxy_facts_via_pdp=True`, the SDK sends these calls to a container PDP. The PDP forwards the change to the Permit API, and answers when it has the change itself. `permit.wait_for_sync()` sets how long it waits:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import Permit
+
+permit = Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766", proxy_facts_via_pdp=True)
+
+with permit.wait_for_sync(timeout=5, policy="fail") as synced:
+    await synced.api.users.assign_role(
+        {"user": "jane@permit.io", "role": "editor", "tenant": "acme-corp"}
+    )
+
+print(await permit.check("jane@permit.io", "write", {"type": "document", "tenant": "acme-corp"}))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit.sync import Permit
+
+permit = Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766", proxy_facts_via_pdp=True)
+
+with permit.wait_for_sync(timeout=5, policy="fail") as synced:
+    synced.api.users.assign_role(
+        {"user": "jane@permit.io", "role": "editor", "tenant": "acme-corp"}
+    )
+
+print(permit.check("jane@permit.io", "write", {"type": "document", "tenant": "acme-corp"}))
+```
+
+</TabItem>
+</Tabs>
+
+```text
+True
+```
+
+`wait_for_sync()` is a normal `with` block on both clients. It gives you a client with the same connections and with its own waiting time:
+
+| Argument | Default | Description |
+|---|---|---|
+| `timeout` | `10.0` | How many seconds the PDP waits. `0` doesn't wait. `None` uses the time that is set in the PDP, which is 10 seconds by default. |
+| `policy` | `None` | `"ignore"`: when the time is up, the PDP answers as usual. `"fail"`: it answers with status 424, and the SDK raises `PermitApiError`. The change is made in both cases. |
+
+To use the same values for each call, set `facts_sync_timeout` and `facts_sync_timeout_policy` on the client.
+
+The PDP waits only for these calls:
+
+- `users.create()`, `users.update()`, `users.sync()`, `users.assign_role()`, and `users.unassign_role()`
+- `tenants.create()`
+- `role_assignments.assign()` and `role_assignments.unassign()`
+- `resource_instances.create()` and `resource_instances.update()`
+- `relationship_tuples.create()`
+
+Deletes, bulk calls, and `tenants.update()` go through the PDP too, but it doesn't wait for them. `tenants.create_user()` always goes to the Permit API. A PDP older than 0.9.1 doesn't wait after you unassign a role.
+
+:::note The Cloud PDP doesn't forward facts
+Without a container PDP, these calls end with status 404. The client issues a `UserWarning` when you create it with `proxy_facts_via_pdp=True` and the address of the Cloud PDP.
+:::
+
+If `proxy_facts_via_pdp` is off, `wait_for_sync()` logs a warning and nothing waits. For more about facts and the PDP, see [Local facts uploader](/how-to/manage-data/local-facts-uploader).
+
+## Work with more than one environment \{#scope}
+
+`permit.api` works in one environment. An environment-level API key belongs to one environment, and the SDK finds it with its first API call. With a project-level or an organization-level key, set the environment yourself:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+environments = await permit.api.environments.list("my-project")
+staging = next(e for e in environments if e.key == "staging")
+
+permit.config.api_context.set_environment_level_context(
+    str(staging.organization_id), str(staging.project_id), str(staging.id)
+)
+users = await permit.api.users.list()
+print(users.total_count, "users in", staging.key)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+environments = permit.api.environments.list("my-project")
+staging = next(e for e in environments if e.key == "staging")
+
+permit.config.api_context.set_environment_level_context(
+    str(staging.organization_id), str(staging.project_id), str(staging.id)
+)
+users = permit.api.users.list()
+print(users.total_count, "users in", staging.key)
+```
+
+</TabItem>
+</Tabs>
+
+```text
+2 users in staging
+```
+
+| Method of `permit.config.api_context` | Gives access to |
+|---|---|
+| `set_organization_level_context(org)` | Projects |
+| `set_project_level_context(org, project)` | Projects and environments |
+| `set_environment_level_context(org, project, environment)` | Everything in the environment, such as users and roles |
+
+- Make one API call before you set the context, as the example does. Until then, the client doesn't know what the API key can access, and raises `PermitContextChangeError`.
+- The context is part of the client. Another task or thread that uses the client gets the new environment too. Create one client for each environment.
+- The context doesn't change permission checks. A PDP serves one environment, which is the environment of the API key that the PDP was started with.
+- Don't use a project-level or organization-level key in an application that only checks permissions. See [Manage projects and environments with the Python SDK](/sdk/python/environment-administration).
+
+## Common mistakes \{#mistakes}
+
+| What you see | Reason | What to do |
+|---|---|---|
+| `ValidationError` for `token` when the application starts | The variable with the API key isn't set, and the code passes `None`. | Read it with `os.environ["PERMIT_API_KEY"]`. |
+| Checks go to `localhost`, although you set another PDP | The setting has another name than `pdp`. | Compare the names with [Settings](#settings). |
+| `PermitConnectionError` in a container, but not on your machine | In a container, `localhost` is the container itself. | Use the name of the PDP service. See [Server URLs](#server-urls). |
+| `Unclosed client session` or `ResourceWarning` at the end of a script | Your own event loop closed before the client. | Close the client on its loop. See [Close the client](#close). |
+| `RuntimeWarning: coroutine 'Permit.check' was never awaited` | A check has no `await`, so it lets everybody in. | Add `await`. |
+| Slow answers of the whole server under load | The sync client is used in an `async def` function. | Use `from permit import Permit` and `await`. |
+
+## Next steps
+
+- [Check permissions with the Python SDK](/sdk/python/permission-checks)
+- [Use the Python SDK with FastAPI, Django, and Flask](/sdk/python/web-frameworks)
+- [Handle errors and retries in the Python SDK](/sdk/python/errors-and-retries)
+- [Test your permission checks in Python](/sdk/python/testing)

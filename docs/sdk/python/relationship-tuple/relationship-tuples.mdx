@@ -1,0 +1,433 @@
+---
+title: Manage relationship tuples with the Python SDK
+sidebar_label: Relationship tuples
+description: "Create, list, count, and delete the relationships between resource instances with permit.api.relationship_tuples in the Python SDK, and give access through them."
+---
+
+A relationship tuple connects two resource instances with a relation, such as `folder:finance` `parent` `document:budget`: the folder `finance` is the parent of the document `budget`. This reference is for Python developers who keep the relationships of a relationship-based access control (ReBAC) policy in Permit.io in step with their application data. It describes version 4 of the `permit` package.
+
+A tuple alone gives nobody access. A role derivation uses the tuple: whoever has a role on the folder gets a role on the documents in it. See [Give access through a relationship](#give-access-through-a-relationship).
+
+`permit.api.relationship_tuples` has these methods:
+
+| Method | Effect |
+|---|---|
+| [`create`](#create-a-relationship-tuple) | Creates one tuple, and the instances that don't exist. |
+| [`list`](#list-relationship-tuples) | Reads one page of tuples. |
+| [`list_detailed`](#list-with-details) | Reads one page of tuples with the details of the subject, relation, object, and tenant, and counts the tuples. |
+| [`delete`](#delete-a-relationship-tuple) | Deletes one tuple. |
+| [`bulk_create`, `bulk_delete`](#many-tuples) | Create or delete many tuples in one request. |
+
+A tuple has no key and no method that changes it. To change a relationship, [create the new tuple and delete the old one](#move-an-object).
+
+## Parts of a relationship tuple \{#parts-of-a-tuple}
+
+| Part | Description |
+|---|---|
+| Subject | The resource instance that has the relation to the object, as `<resource key>:<instance key>`, such as `folder:finance`, or its ID. |
+| Relation | The key of a relation that the object's resource defines, such as `parent`. |
+| Object | The other resource instance, such as `document:budget`, or its ID. |
+
+Read a tuple as a sentence: the subject is the relation of the object. `folder:finance` is the `parent` of `document:budget`. The relation must exist on the resource of the object first. See [Create a relation](/sdk/python/resource/create#create-a-relation).
+
+## Create a relationship tuple \{#create-a-relationship-tuple}
+
+`await permit.api.relationship_tuples.create(tuple_data)`
+
+`tuple_data` is a dict with these fields, or a `RelationshipTupleCreate` from the `permit` package. The method returns a `RelationshipTupleRead`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `subject` | `str` | Yes | The subject, such as `folder:finance`, or its ID. |
+| `relation` | `str` | Yes | The key of the relation, such as `parent`. |
+| `object` | `str` | Yes | The object, such as `document:roadmap`, or its ID. |
+| `tenant` | `str` | When neither instance exists | The key of the tenant that both instances belong to. |
+
+The example puts the document `roadmap` into the folder `finance`. Set `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it:
+
+```py
+import asyncio
+import os
+
+from permit import Permit
+
+
+async def main() -> None:
+    async with Permit(token=os.environ["PERMIT_API_KEY"]) as permit:
+        created = await permit.api.relationship_tuples.create(
+            {"subject": "folder:finance", "relation": "parent", "object": "document:roadmap"}
+        )
+        print(created.subject, created.relation, created.object)
+        print("in", created.tenant)
+
+
+asyncio.run(main())
+```
+
+```text
+folder:finance parent document:roadmap
+in acme-corp
+```
+
+If the tuple exists already, `create` returns that tuple and raises no error, so your code can run it twice.
+
+The other examples on this page go inside the `async with` block of this program, unless they are complete programs. With the [blocking client](/sdk/python/quickstart_python_sync), import `Permit` from `permit.sync`, open it with `with`, and call the same methods without `await`.
+
+### Which instances `create` creates \{#missing-instances}
+
+An instance that you name by its resource and key, and that doesn't exist, is created without attributes. What `tenant` does depends on the instances:
+
+| Instances that exist | Effect of `tenant` |
+|---|---|
+| None | Required. Permit creates both instances in the tenant. |
+| One | Optional. Permit creates the other instance in the tenant of the first, so leave `tenant` out, or pass that tenant. |
+| Both | Not used. |
+
+In this example, neither the folder `legal` nor the document `contract` exists:
+
+```py
+await permit.api.relationship_tuples.create(
+    {
+        "subject": "folder:legal",
+        "relation": "parent",
+        "object": "document:contract",
+        "tenant": "globex",
+    }
+)
+for one in await permit.api.resource_instances.list(tenant_key="globex"):
+    print(f"{one.resource}:{one.key}")
+```
+
+```text
+folder:legal
+document:contract
+```
+
+:::warning A mistyped key creates a new instance
+`create` doesn't tell you that an instance was missing. A tuple with `document:budgett` creates that document, and the real document `budget` gets no relationship, so users who should have access are denied.
+:::
+
+### Connect instances of one tenant only \{#one-tenant}
+
+Two instances in different tenants can't be connected. The call raises a `PermitApiError` with status 400:
+
+```py
+from permit import PermitApiError
+
+await permit.api.resource_instances.create(
+    {"key": "contract", "resource": "document", "tenant": "globex"}
+)
+try:
+    await permit.api.relationship_tuples.create(
+        {"subject": "folder:finance", "relation": "parent", "object": "document:contract"}
+    )
+except PermitApiError as error:
+    print("Not connected, status", error.status_code)
+```
+
+```text
+Not connected, status 400
+```
+
+## Give access through a relationship \{#give-access-through-a-relationship}
+
+This example lets Sam update the documents of one folder. The policy schema needs two parts, which you create once:
+
+- **A relation:** the resource `document` has the relation `parent` to `folder`.
+- **A role derivation:** the `owner` of a folder is an `editor` of each document in it. See [Create a role derivation](/sdk/python/resource/create#create-a-role-derivation).
+
+The program gives Sam the role `owner` on the folder, puts the document `roadmap` into it, and checks two documents. It waits until a container policy decision point (PDP) has both changes, so `pdp` must be the address of your container:
+
+```py
+import asyncio
+import os
+
+from permit import Permit
+
+SAM = "sam@permit.io"
+OWNER = {"user": SAM, "role": "owner", "resource_instance": "folder:finance"}
+PARENT = {"subject": "folder:finance", "relation": "parent", "object": "document:roadmap"}
+
+
+async def main() -> None:
+    token, pdp = os.environ["PERMIT_API_KEY"], "http://localhost:7766"
+    async with Permit(token=token, pdp=pdp, proxy_facts_via_pdp=True) as permit:
+        with permit.wait_for_sync(timeout=5, policy="fail") as waiting:
+            await waiting.api.users.assign_role(OWNER)
+            await waiting.api.relationship_tuples.create(PARENT)
+
+        for key in ("roadmap", "payroll"):
+            document = {"type": "document", "key": key, "tenant": "acme-corp"}
+            allowed = await permit.check(SAM, "update", document)
+            print(f"update {key}: {'allowed' if allowed else 'denied'}")
+
+
+asyncio.run(main())
+```
+
+The document `payroll` isn't in the folder, so Sam can't update it:
+
+```text
+update roadmap: allowed
+update payroll: denied
+```
+
+If the PDP can't be reached, the program ends with a `PermitConnectionError` before the first check.
+
+Sam's role on the document is derived, so it isn't in the list of `permit.api.users.get_assigned_roles`. When you [delete the tuple](#delete-a-relationship-tuple), Sam loses the access to `roadmap` and keeps the role on the folder.
+
+If a check denies a user who should have access, look at these causes:
+
+- The check has no `key`. A role on an instance counts only for a check of that instance.
+- The subject and the object are swapped in the relation or in the tuple.
+- The role derivation names another role, another resource, or another relation.
+- The user has a role directly on the document, and the derivation has the condition [`no_direct_roles_on_object`](/sdk/python/resource/update#update-role-derivations). Any direct role switches the derived role off.
+
+## List relationship tuples \{#list-relationship-tuples}
+
+`await permit.api.relationship_tuples.list(page=1, per_page=100, subject_key=None, relation_key=None, object_key=None, tenant_key=None)` returns one page as a list of `RelationshipTupleRead` objects:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `page` | `int` | `1` | The page to read, from 1. |
+| `per_page` | `int` | `100` | The number of tuples on a page, at most 100. |
+| `subject_key` | `str` | No filter | Only tuples with this subject, such as `folder:finance`, or its ID. |
+| `relation_key` | `str` | No filter | Only tuples with this relation, by its key or ID. |
+| `object_key` | `str` | No filter | Only tuples with this object, such as `document:budget`, or its ID. |
+| `tenant_key` | `str` | No filter | Only tuples in this tenant, by its key or ID. |
+
+A tuple has to match all the filters that you pass. This code prints the documents in a folder, and then the folder of a document:
+
+```py
+tuples = permit.api.relationship_tuples
+
+for one in await tuples.list(subject_key="folder:finance", relation_key="parent"):
+    print(f"{one.object} in {one.tenant}")
+
+parents = await tuples.list(object_key="document:budget", relation_key="parent")
+print("The parent is", parents[0].subject if parents else "missing")
+```
+
+```text
+document:budget in acme-corp
+The parent is folder:finance
+```
+
+- **More pages.** A list that is shorter than `per_page` is the last page. See [Lists and pagination in the Python SDK](/sdk/python/lists-and-pagination).
+- **One tuple.** The SDK has no method that reads one tuple by its parts. Pass `subject_key`, `relation_key`, and `object_key` together, and test whether the list is empty.
+- **One level.** A list has the direct relationships only. If a folder is in another folder, call the list again for each folder.
+- **Unknown names.** A filter that names something that doesn't exist gives an empty list and no exception. Check the spelling when a list is empty.
+- **No filter.** `None` means no filter. If the subject comes from a variable, make sure that it isn't `None`, because the call lists the tuples of all subjects then.
+
+### Fields of a relationship tuple \{#tuple-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `subject`, `subject_id` | `str`, `UUID` | The subject, such as `folder:finance`, and its ID. |
+| `relation`, `relation_id` | `str`, `UUID` | The key and the ID of the relation. |
+| `object`, `object_id` | `str`, `UUID` | The object, such as `document:budget`, and its ID. |
+| `tenant`, `tenant_id` | `str`, `UUID` | The key and the ID of the tenant of both instances. |
+| `id` | `UUID` | The ID of the tuple. No method takes this ID. |
+| `created_at`, `updated_at` | `datetime` | When the tuple was created and last changed. |
+| `organization_id`, `project_id`, `environment_id` | `UUID` | The IDs of the organization, the project, and the environment. |
+
+### List relationship tuples with details \{#list-with-details}
+
+`await permit.api.relationship_tuples.list_detailed(*, page=1, per_page=100, subject_key=None, relation_key=None, object_key=None, tenant_key=None)` takes the same filters, all by name. The result is an object with one page in `data`. Each item also has these fields, and each of them can be `None`:
+
+| Field | Has |
+|---|---|
+| `subject_details`, `object_details` | `key`, `resource`, `tenant`, and `attributes` of the instance |
+| `relation_details` | `key`, `name`, and `description` of the relation |
+| `tenant_details` | `key`, `name`, `description`, and `attributes` of the tenant |
+
+This code reads an attribute of each document without another request:
+
+```py
+page = await permit.api.relationship_tuples.list_detailed(subject_key="folder:finance")
+for one in page.data:
+    attributes = (one.object_details and one.object_details.attributes) or {}
+    print(f"{one.object}: {attributes.get('classification')}")
+```
+
+```text
+document:budget: internal
+```
+
+### Count relationship tuples \{#count}
+
+The result of `list` has no total count. The result of `list_detailed` has `total_count`, so ask for a page with one item:
+
+```py
+page = await permit.api.relationship_tuples.list_detailed(tenant_key="acme-corp", per_page=1)
+print(page.total_count)
+```
+
+```text
+1
+```
+
+## Delete a relationship tuple \{#delete-a-relationship-tuple}
+
+`await permit.api.relationship_tuples.delete(tuple_data)` deletes one tuple and returns `None`. `tuple_data` is a dict with `subject`, `relation`, and `object`. All three are required, and `relation` is the key of the relation and not its ID. The two instances stay.
+
+Users lose the access that a role derivation gave them through the tuple:
+
+```py
+await permit.api.relationship_tuples.delete(
+    {"subject": "folder:finance", "relation": "parent", "object": "document:budget"}
+)
+print(await permit.api.relationship_tuples.list(subject_key="folder:finance"))
+print((await permit.api.resource_instances.get("document:budget")).key)
+```
+
+```text
+[]
+budget
+```
+
+`delete` treats a missing tuple and a missing instance differently:
+
+- **The tuple doesn't exist, but both instances and the relation do.** `delete` does nothing and raises no error.
+- **An instance or the relation doesn't exist.** `delete` raises a `PermitNotFoundError`.
+
+```py
+from permit import PermitNotFoundError
+
+budget = {"subject": "folder:finance", "relation": "parent", "object": "document:budget"}
+await permit.api.relationship_tuples.delete(budget)
+await permit.api.relationship_tuples.delete(budget)
+print("The second call did nothing")
+
+try:
+    await permit.api.relationship_tuples.delete({**budget, "object": "document:payroll"})
+except PermitNotFoundError:
+    print("There is no such instance or relation")
+```
+
+```text
+The second call did nothing
+There is no such instance or relation
+```
+
+A call that names the wrong folder of a document also does nothing, and the access stays. If you take access away for security reasons, list the tuples of the object afterwards.
+
+When you delete a resource instance, Permit deletes its tuples too, so don't delete them first.
+
+### Move an object to another subject \{#move-an-object}
+
+When a user moves a document to another folder in your application, create the new tuple and delete the old one. Two calls run one after the other, so the order decides what happens in between:
+
+- **Create first:** the users of both folders have access for a moment.
+- **Delete first:** neither has access for a moment. Use this order when the new folder has fewer users.
+
+```py
+old = {"subject": "folder:finance", "relation": "parent", "object": "document:budget"}
+new = {**old, "subject": "folder:archive"}
+
+await permit.api.relationship_tuples.delete(old)
+await permit.api.relationship_tuples.create(new)
+
+for one in await permit.api.relationship_tuples.list(object_key="document:budget"):
+    print(one.subject)
+```
+
+```text
+folder:archive
+```
+
+If the second call fails, the document is in no folder. Both calls are safe to repeat, so run them again.
+
+## Create or delete many relationship tuples \{#many-tuples}
+
+`await permit.api.relationship_tuples.bulk_create(tuples)` and `await permit.api.relationship_tuples.bulk_delete(tuples)` take a list of dicts with the fields of `create` and `delete`. `bulk_create` leaves tuples that exist as they are, and creates missing instances as `create` does:
+
+```py
+tuples = [
+    {"subject": "folder:finance", "relation": "parent", "object": f"document:{key}"}
+    for key in ("roadmap", "payroll")
+]
+
+
+async def documents() -> list[str]:
+    found = await permit.api.relationship_tuples.list(subject_key="folder:finance")
+    return [one.object for one in found]
+
+
+await permit.api.relationship_tuples.bulk_create(tuples)
+print(await documents())
+
+await permit.api.relationship_tuples.bulk_delete(tuples)
+print(await documents())
+```
+
+```text
+['document:budget', 'document:roadmap', 'document:payroll']
+['document:budget']
+```
+
+- **Errors.** If the Permit API answers with an error, `bulk_create` creates nothing and `bulk_delete` deletes nothing.
+- **Missing objects.** `bulk_delete` skips a tuple that doesn't exist. If an instance or the relation of a tuple doesn't exist, it raises a `PermitNotFoundError`.
+- **Tenants.** In `bulk_create`, `tenant` must be the key of the tenant, and not its ID, when neither instance exists.
+
+For the largest number of tuples in one call, see [Bulk limits](/how-to/bulk-operations#bulk-limits). For large imports, see [Bulk operations with the Python SDK](/sdk/python/bulk-operations).
+
+## Wait until the PDP has the relationship \{#wait-for-the-pdp}
+
+A PDP gets each change from Permit after the write returns, so a check right after `create` can miss the relationship. A container PDP can hold its answer until it has the tuple, as in [Give access through a relationship](#give-access-through-a-relationship). The client needs `proxy_facts_via_pdp=True`, and the call goes inside `wait_for_sync()`.
+
+`timeout` is the longest wait in seconds. With `policy="fail"`, a tuple that doesn't reach the PDP in time raises a `PermitApiError` with status 424, although Permit created the tuple. With `policy="ignore"`, the call returns as usual:
+
+```py
+import asyncio
+import os
+
+from permit import Permit, PermitApiError
+
+PARENT = {"subject": "folder:finance", "relation": "parent", "object": "document:roadmap"}
+
+
+async def main() -> None:
+    token, pdp = os.environ["PERMIT_API_KEY"], "http://localhost:7766"
+    async with Permit(token=token, pdp=pdp, proxy_facts_via_pdp=True) as permit:
+        try:
+            with permit.wait_for_sync(timeout=5, policy="fail") as waiting:
+                await waiting.api.relationship_tuples.create(PARENT)
+            print("The PDP has the relationship")
+        except PermitApiError as error:
+            if error.status_code != 424:
+                raise
+            print("Permit created the tuple, but the PDP does not have it yet")
+
+
+asyncio.run(main())
+```
+
+```text
+The PDP has the relationship
+```
+
+Of the methods on this page, only `create` waits. After a `delete` or a bulk call, a check can use the old relationships until the change reaches the PDP. The Cloud PDP can't wait. See [Configure the Python SDK](/sdk/python/configuration).
+
+## Errors of `permit.api.relationship_tuples` \{#errors}
+
+| Error | Cause |
+|---|---|
+| `pydantic.ValidationError` | A required field is missing, or a value has the wrong type. The SDK sends nothing. |
+| `PermitApiError` with status 400 | The two instances are in different tenants. In `bulk_create`, also when neither instance exists and `tenant` is missing, or when the resource of a subject doesn't fit the relation. |
+| `PermitNotFoundError` | Status 404: the resource of the object has no such relation to the resource of the subject, `create` gets no `tenant` and neither instance exists, or `delete` or `bulk_delete` names an instance that doesn't exist. |
+| `PermitValidationError` | Status 422: a field failed the validation of the API, or `per_page` of a list is above 100. |
+| `PermitApiError` with status 401 or 403 | The API key is wrong, or it has no access to the environment. |
+| `PermitConnectionError` | The server can't be reached, or the request took longer than its timeout. |
+
+`PermitNotFoundError` and the other classes with a status are kinds of `PermitApiError`, so catch them first when you handle both.
+
+After a server error or a `PermitConnectionError`, you can call each of these methods again, because a tuple that is created or deleted twice gives the same result. See [Handle errors and retries in the Python SDK](/sdk/python/errors-and-retries).
+
+## Related pages
+
+- [Manage resource instances with the Python SDK](/sdk/python/resource-instance/resource-instances)
+- [Create a resource with the Python SDK](/sdk/python/resource/create#roles-and-relations)
+- [Bulk operations with the Python SDK](/sdk/python/bulk-operations)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)
+- [How ReBAC policies work](/how-to/build-policies/rebac/overview)
