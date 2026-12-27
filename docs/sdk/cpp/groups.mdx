@@ -1,0 +1,327 @@
+---
+sidebar_position: 4.5
+title: Manage user groups with the C++ SDK
+sidebar_label: Groups
+description: "Create groups with the C++ SDK, add users, give a group a role on a resource instance, let a group join another group, and list groups and their members."
+---
+
+`client.groups()` gives a set of users the same access in Permit.io: assign a role to a group, and every member of the group gets that role, including users you add later. This page is for C++ developers who manage groups from backend code. Groups are part of relationship-based access control (ReBAC).
+
+A group is a resource instance of a group resource type, in one tenant. Members get the group's roles through role derivation. [How groups work](/api/rebac/groups#key-features) describes the objects that Permit creates for a group.
+
+## Methods of the groups service \{#methods}
+
+| Method | What it does | Returns |
+| --- | --- | --- |
+| [`create(group)`](#create-group) | Creates a group. | `permit::GroupWithMembers` |
+| [`get(group)`](#group-identifiers) | Reads one group. | `permit::GroupRead` |
+| [`list(options)`, `all(options)`](#list-groups) | Read the groups of the environment. | `permit::Page` or `permit::Paged` of `permit::GroupRead` |
+| [`assign_user_to_group(user, group, assignment)`](#group-users) | Adds a user. | `permit::GroupWithMembers` |
+| [`remove_user_from_group(user, group, assignment)`](#group-users) | Removes a user. | `void` |
+| [`assign_role_to_group(group, role)`](#group-roles) | Gives a group a role on one object. | `permit::GroupWithMembers` |
+| [`remove_role_from_group(group, role)`](#group-roles) | Takes the role away. | `void` |
+| [`join_group(member, group)`](#nest-groups) | Lets a group join another group. | `permit::GroupWithMembers` |
+| [`leave_group(member, group)`](#nest-groups) | Undoes `join_group`. | `void` |
+| [`list_users`, `list_roles`, `list_children`, `list_parents`](#list-groups) | Read what belongs to a group. Each has an `all_` method too. | `permit::Page` or `permit::Paged` |
+| [`remove(group)`](#delete-group) | Deletes a group. | `void` |
+
+## Prerequisites
+
+- The C++ SDK in your project, and an environment API key in the environment variable `PERMIT_API_KEY`. See [Configure the C++ SDK](/sdk/cpp/configuration).
+- A tenant for the group. The samples use the tenant `acme-corp`.
+- The users to add to the group. See [Sync a user with the C++ SDK](/sdk/cpp/user/sync).
+- A resource with a resource role. The samples use the resource `document` with the actions `read` and `update`, and its role `editor`, which grants both. See [Create a resource with the C++ SDK](/sdk/cpp/resource/create).
+
+## Create a group, give it a role, and add a user \{#create-group}
+
+This program creates the group `engineering`, gives it the role `editor` on the document `2026-report`, and adds the user `john@permit.io`:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+    const permit::GroupsService groups = client.groups();
+
+    groups.create(permit::GroupCreate("engineering", "acme-corp"));
+
+    const permit::GroupAddRole editor("editor", "2026-report", "document", "acme-corp");
+    groups.assign_role_to_group("engineering", editor);
+
+    groups.assign_user_to_group("john@permit.io", "engineering",
+                                permit::GroupAssignUser("acme-corp"));
+    std::cout << "John is an editor of the report through the group engineering\n";
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+```text title="Output"
+John is an editor of the report through the group engineering
+```
+
+If the group exists already, for example because you run the program a second time, `create` throws a `permit::ConflictError`, and the program ends with status 1.
+
+The other samples on this page use the `client` of this program.
+
+### Parameters of `create` \{#create-parameters}
+
+The constructor of `permit::GroupCreate` takes the two required members:
+
+| Member | Type | Required | Description |
+| --- | --- | --- | --- |
+| `group_instance_key` | `std::string` | Yes | The key of the group without its resource type, such as `engineering`. |
+| `group_tenant` | `std::string` | Yes | The key or the ID of the tenant that the group belongs to. |
+| `group_resource_type_key` | `permit::Field<std::string>` | No | The key of the resource type of the group. If you don't set it, the type is `group`. |
+
+If the environment doesn't have the resource type yet, Permit creates it. If the type has no role `member`, Permit creates that role too, without permissions.
+
+### Check a permission that a group grants \{#check-group-permission}
+
+After the policy decision point (PDP) has the change, a check for the user, the action, and the document returns `true`:
+
+```cpp
+permit::Resource report("document", "2026-report");
+report.tenant = "acme-corp";
+
+if (client.check("john@permit.io", "update", report)) {
+  std::cout << "John can update the report\n";
+} else {
+  std::cout << "John can't update the report\n";
+}
+```
+
+```text title="Output"
+John can update the report
+```
+
+The check must name the object, because the group has the role on that object only. A check that names only the resource type, such as `"document"`, doesn't use the role of the group. If a check right after the change returns `false`, the PDP may not have the change yet. Calls of `client.groups()` always go to the Permit API and can't [wait for the PDP](/sdk/cpp/configuration#facts-via-pdp).
+
+## Name a group in a call \{#group-identifiers}
+
+`create` takes the key alone, such as `marketing`, and the resource type in its own member. The parameter `group` of every other method takes one of these values:
+
+| Value | Example | Finds |
+| --- | --- | --- |
+| Key | `engineering` | A group of the default resource type `group` |
+| Resource type and key | `team:marketing` | A group of any resource type |
+| Group ID | The member `id` of the result of `get` or `list` | A group of any resource type. The lists of users, roles, children, and parents don't take it. |
+
+This code creates the group `marketing` with the resource type `team` and then reads it:
+
+```cpp
+permit::GroupCreate marketing("marketing", "acme-corp");
+marketing.group_resource_type_key = "team";
+client.groups().create(marketing);
+
+const permit::GroupRead group = client.groups().get("team:marketing");
+std::cout << group.group_resource_type_key.value_or("group") << ':' << group.group_instance_key
+          << " in " << group.group_tenant << '\n';
+```
+
+```text title="Output"
+team:marketing in acme-corp
+```
+
+Two kinds of keys need the resource type in front, also for the type `group`:
+
+- **A key in the form of a UUID.** The Permit API reads it as an ID and doesn't find the group. Write `group:` and the key.
+- **The key `direct`** in the lists of users, roles, children, and parents. Write `group:direct`.
+
+## Add and remove users \{#group-users}
+
+`assign_user_to_group` adds a user to a group, and `remove_user_from_group` removes the user. Both take the user first and then the group. The user is a user key or a user ID. A user who leaves the group loses the roles that come from the group:
+
+```cpp
+const permit::GroupAssignUser in_acme("acme-corp");
+client.groups().assign_user_to_group("jane@permit.io", "engineering", in_acme);
+std::cout << "Jane joined\n";
+
+client.groups().remove_user_from_group("jane@permit.io", "engineering", in_acme);
+std::cout << "Jane left\n";
+```
+
+```text title="Output"
+Jane joined
+Jane left
+```
+
+- **The tenant is the tenant of the group.** The Permit API needs the member `tenant` of `permit::GroupAssignUser` but doesn't use it. The membership always applies in the group's own tenant, and Permit adds the user to that tenant if the user isn't in it.
+- **Adding a user twice succeeds**, and so does removing a user who isn't a member.
+- **A user or a group that doesn't exist** throws a `permit::NotFoundError`. Sync the user before you add the user to a group.
+
+:::danger Check the group's tenant and the user's tenant in your application
+Permit doesn't check which tenants the user already belongs to. If your application lets the admins of a tenant add users to groups, an admin can add a user from another tenant, or add a user to another tenant's group. The user then gets every role that the group has. Before you call `assign_user_to_group`, check in your application that the group and the user both belong to the admin's tenant.
+:::
+
+## Give a group a role and remove it \{#group-roles}
+
+`assign_role_to_group` gives a group a role on one object, and `remove_role_from_group` takes it away. Both take a `permit::GroupAddRole`, whose constructor takes all of its members in this order:
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `role` | `std::string` | The key or the ID of the role. It must be a role of the resource type in `resource`. |
+| `resource_instance` | `std::string` | The key of the object alone, such as `2026-report`, and not its ID. |
+| `resource` | `std::string` | The key or the ID of the resource type, such as `document`. |
+| `tenant` | `std::string` | The key or the ID of the group's tenant. The API needs it but doesn't use it. |
+
+```cpp
+permit::GroupAddRole viewer("viewer", "budget", "document", "acme-corp");
+client.groups().assign_role_to_group("engineering", viewer);
+std::cout << "engineering can view the budget\n";
+
+client.groups().remove_role_from_group("engineering", viewer);
+std::cout << "engineering can't view the budget\n";
+```
+
+```text title="Output"
+engineering can view the budget
+engineering can't view the budget
+```
+
+- **An object that doesn't exist** is created in the tenant of the group. A mistyped key therefore gives the group a role on a new object, without an error.
+- **An object of another tenant** throws a `permit::ConflictError`.
+- **An ID as `resource_instance`** creates a new object whose key is that ID. Use the key.
+- **Removing a role that the group doesn't have** either succeeds or throws a `permit::NotFoundError`, depending on the roles of the other groups.
+
+## Let a group join another group \{#nest-groups}
+
+`join_group` makes the members of one group members of another group. The first argument is the group that joins, and the `permit::GroupAssignment` names the group that it joins. In this example, the members of `backend` get the roles of `engineering`:
+
+```cpp
+client.groups().create(permit::GroupCreate("backend", "acme-corp"));
+client.groups().join_group("backend", permit::GroupAssignment("engineering"));
+std::cout << "the members of backend have the roles of engineering\n";
+```
+
+```text title="Output"
+the members of backend have the roles of engineering
+```
+
+The assignment works in that direction only: the members of `engineering` get nothing from `backend`. If you swap the two groups, the members of `engineering` get the roles of `backend` instead.
+
+- **Resource type.** Both groups must have the same resource type.
+- **Group names.** `permit::GroupAssignment` takes the key alone or the group ID. With a value such as `group:engineering`, the call throws a `permit::NotFoundError`.
+- **Children and parents.** The Permit API lists `engineering` as a child of `backend`, and `backend` as a parent of `engineering`.
+- **A second `join_group`** for the same two groups throws a `permit::ConflictError`. After a lost reply, the SDK doesn't send the request again. Treat the conflict as "has joined".
+
+To undo it, call `leave_group` with the same arguments. Leaving a group that it hasn't joined also succeeds:
+
+```cpp
+client.groups().leave_group("backend", permit::GroupAssignment("engineering"));
+```
+
+## List groups, members, and roles \{#list-groups}
+
+Each list has a method that returns one page and a method that reads every page:
+
+| Returns | One page | Every page | Type of each item |
+| --- | --- | --- | --- |
+| The groups of the environment | `list` | `all` | `permit::GroupRead` |
+| The users of a group | `list_users` | `all_users` | `permit::GroupUserRead` |
+| The roles of a group | `list_roles` | `all_roles` | `permit::GroupRoleRead` |
+| The groups that a group has joined | `list_children` | `all_children` | `permit::GroupRead` |
+| The groups that have joined a group | `list_parents` | `all_parents` | `permit::GroupRead` |
+
+The methods for the users, roles, children, and parents of a group are [early access](/sdk/cpp/early-access): the Permit API may change them. They take the key of the group and not its ID.
+
+This code prints the groups of the tenant `acme-corp`, and then the users and the roles of the group `engineering`:
+
+```cpp
+permit::GroupListOptions options;
+options.tenant = "acme-corp";
+for (const permit::GroupRead& group : client.groups().all(options)) {
+  std::cout << "group: " << group.group_instance_key << '\n';
+}
+for (const permit::GroupUserRead& user : client.groups().all_users("engineering")) {
+  std::cout << "user: " << user.key << '\n';
+}
+for (const permit::GroupRoleRead& role : client.groups().all_roles("engineering")) {
+  std::cout << "role: " << role.key << " on " << role.resource.key << ' '
+            << role.resource_instance.key << '\n';
+}
+```
+
+```text title="Output"
+group: engineering
+group: backend
+user: john@permit.io
+role: editor on document 2026-report
+```
+
+`permit::GroupListOptions` has these filters, and `page` and `per_page`:
+
+| Member | Lists only the groups |
+| --- | --- |
+| `tenant` | Of this tenant, by its key or ID. |
+| `resource` | Of this resource type, by its key or ID. If the type has no role `member`, for example after its last group was deleted, the call throws a `permit::ApiError` with status 400. |
+| `search` | Whose key has this text. |
+
+Three details matter when you review the access of a group:
+
+- **`all_roles` lists the roles of the group itself.** The roles of the groups that it has joined count for its members too. Read `all_children` as well.
+- **`all_users` of a group that doesn't exist is empty.** To find out whether the group exists, call `get`.
+- **The `id` of a group from `list_children` and `list_parents`** is the ID of the relationship between the two groups. Name such a group by its type and its key.
+
+[Lists and pagination](/sdk/cpp/lists-and-pagination) describes pages, counts, and ranges for every list of the SDK.
+
+## Delete a group \{#delete-group}
+
+`remove` deletes a group, and its members lose the roles that they had through it. The method throws a `permit::NotFoundError` when the environment has no such group:
+
+```cpp
+try {
+  client.groups().remove("backend");
+  std::cout << "backend is deleted\n";
+} catch (const permit::NotFoundError&) {
+  std::cout << "there is no group backend\n";
+}
+```
+
+```text title="Output"
+backend is deleted
+```
+
+:::warning Deleting the last group of a type also deletes the role `member`
+If the group was the last object of its resource type, Permit also deletes the role `member` of that type, with the permissions that you gave it. The next `create` makes the role again, but without permissions.
+:::
+
+## Return values and errors of the group methods \{#errors}
+
+`create`, `assign_user_to_group`, `assign_role_to_group`, and `join_group` return a `permit::GroupWithMembers` with these members:
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `group_instance_key` | `std::string` | The key of the group without its type. |
+| `group_resource_type_key` | `std::optional<std::string>` | The resource type of the group. |
+| `group_tenant` | `std::string` | The tenant of the group. |
+| `assigned_roles` | `std::optional<std::vector<std::string>>` | The roles that the group has. |
+| `users` | `std::optional<std::vector<std::string>>` | The IDs of the users, not their keys. |
+
+`get` returns a `permit::GroupRead`, which has the `id` of the group and no users or roles.
+
+If a call fails, it throws one of these exceptions:
+
+| Exception | Cause |
+| --- | --- |
+| `permit::NotFoundError` | Status 404: the environment doesn't have an object that the call names. |
+| `permit::ConflictError` | Status 409: the group exists already, the group has joined the other one already, or the object is in another tenant. |
+| `permit::ValidationError` | Status 422: a member isn't valid. `details().errors` lists the fields. |
+| `permit::UnauthorizedError`, `permit::ForbiddenError` | Status 401 or 403: the API key is invalid or has no access to the environment. |
+| `permit::ConnectionError`, `permit::TimeoutError` | No reply came, or not in time. |
+| `std::invalid_argument` | The group or the user is blank or holds a character that a key can't hold, such as `/`. The SDK sends no request. |
+
+After a lost reply or a server error, the SDK sends every call again except `create` and `join_group`. [Errors and retries](/sdk/cpp/errors-and-retries) describes the exceptions and the retry rules.
+
+## Related pages
+
+- [Groups API](/api/rebac/groups)
+- [Assign a resource role to a user with the C++ SDK](/sdk/cpp/user/assign-resource-role)
+- [Manage resource instances with the C++ SDK](/sdk/cpp/resource-instance/resource-instances)
+- [Role derivation in ReBAC](/how-to/build-policies/rebac/overview#role-derivation)

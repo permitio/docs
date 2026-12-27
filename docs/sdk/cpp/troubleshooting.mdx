@@ -1,0 +1,302 @@
+---
+sidebar_position: 16
+title: Troubleshoot the C++ SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of a failed build, an exception, a denied check, or missing data in a C++ application that uses the Permit C++ SDK, by message and symptom."
+---
+
+Find a problem by the message that the Permit.io C++ SDK, CMake, or the compiler prints, or by what your application does. This page is for C++ developers whose build, client, or permission check doesn't work as expected. It describes version 1 of the SDK.
+
+| What you see | Section |
+|---|---|
+| CMake or the compiler stops with an error | [The build fails](#build) |
+| The constructor of `permit::Client` throws | [The client can't be created](#create-the-client) |
+| A message with `no reply from` or `no complete reply from` | [No reply comes](#no-reply) |
+| A message with `status 401`, `status 403`, or another status | [The server refuses the call](#refused) |
+| A message with `unexpected reply` | [The SDK can't use the reply](#unexpected-reply) |
+| `client.check()` returns `false`, and you expect `true` | [A check denies a user who should have access](#denied) |
+| `client.check()` returns the old answer after a change | [A change has no effect](#old-data) |
+| A `std::invalid_argument` or a `std::logic_error` | [The call has a mistake](#mistakes) |
+| The program ends without a message of yours, or a call takes long | [The program ends or waits](#ends-or-waits) |
+
+## Test the connection with one program \{#test-the-connection}
+
+This program tests the parts one after the other: the settings, the Permit API with your API key, and the PDP. It also logs each request. Run it on the machine, or in the container, where your application runs, with the same environment variables:
+
+```cpp
+#include <exception>
+#include <iostream>
+#include <string_view>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    permit::ClientOptions options;
+    options.logger = [](permit::LogLevel, std::string_view line) { std::cout << line << '\n'; };
+    const permit::Client client(options);
+    std::cout << client << '\n';
+
+    const permit::Scope scope = client.get_scope();
+    std::cout << "environment: " << scope.environment.value_or("none") << '\n';
+
+    const bool allowed = client.check("john@permit.io", "read", "document");
+    std::cout << "decision: " << (allowed ? "allowed" : "denied") << '\n';
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+If everything can be reached, the program prints a decision. `denied` is a valid result here, because it shows that the PDP answers:
+
+```text title="Output"
+Client{api=https://api.permit.io, pdp=http://localhost:7766}
+get_api_key_scope GET /v2/api-key/scope 200 12 ms attempt 1
+environment: 4d1e8a7b-9c36-4f0a-b1d2-7e5f3c8a6b90
+check POST /allowed 200 12 ms attempt 1
+decision: denied
+```
+
+The last line that the program prints shows how far it came:
+
+| Last line | What works | Continue with |
+|---|---|---|
+| A message, and no line with the URLs of the client | Nothing yet | [The client can't be created](#create-the-client) |
+| `get_api_key_scope: …` | The settings are valid. | [No reply comes](#no-reply) or [The server refuses the call](#refused) |
+| `check: …` | The Permit API accepts the API key. | [No reply comes](#no-reply) or [The server refuses the call](#refused) |
+| `decision: denied` | The client, the API key, and the PDP | [A check denies a user who should have access](#denied) |
+
+## Read the message of an exception \{#read-a-message}
+
+The message of a `permit::Error` starts with the name of the operation, then says what happened, and often ends with what to check. This message is from a check while no PDP runs:
+
+```text title="Message"
+check: no reply from the PDP at http://localhost:7766 (Couldn't connect to server). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+- **The operation** has the name that the Permit API gives it, which can differ from the method. `client.users().sync()` is `replace_user`, for example. `error.operation()` returns it.
+- **The text in parentheses** after `no reply` comes from libcurl, so its words depend on the version of libcurl.
+- **The request ID** is in the message of an error reply that has one, as in `(request req-1)`. Quote it to Permit support.
+
+The message is for people, and can change in any version. In your code, use the class of the exception, `status()`, or `code()`. See [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries#exceptions).
+
+To see each request and each retry, set a [logger](/sdk/cpp/configuration#logging).
+
+## The build fails \{#build}
+
+| Message | Cause | What to do |
+|---|---|---|
+| `Could NOT find CURL (missing: …)` | The development files of libcurl aren't installed. | Install them: `libcurl4-openssl-dev` on Debian and Ubuntu, `curl-dev` on Alpine. On Windows, use [vcpkg](/sdk/cpp/configuration#vcpkg). |
+| `Could NOT find CURL: Found unsuitable version "7.81.0", but required is at least "7.87"` | The libcurl of the system is too old, for example on Ubuntu 22.04. | Use [vcpkg](/sdk/cpp/configuration#vcpkg), which builds libcurl too. |
+| `SHA256 hash of … does not match expected value` | `URL_HASH` isn't the checksum of the archive that CMake downloaded. | Copy the checksum of the same version from the file `SHA256SUMS` of the [release](https://github.com/permitio/permit-cpp/releases). |
+| `URL_HASH is set to … but must be ALGO=value` | The placeholder is still in `CMakeLists.txt`. | Replace `<SHA256_OF_THE_ARCHIVE>` with the checksum. |
+| `Could not find a package configuration file provided by "Permit"` | `find_package` looks for an installed SDK, and there is none in the folders that CMake knows. | Get the SDK with `FetchContent` as in the [quickstart](/sdk/cpp/quickstart-cpp#install-the-cpp-sdk), or pass the folder of your installation in `-DCMAKE_PREFIX_PATH`. With vcpkg, pass its toolchain file in `-DCMAKE_TOOLCHAIN_FILE`. |
+| `Could not find a configuration file for package "Permit" that is compatible with requested version "1.0"` | CMake found the client for Qt, which has the same package name. | Remove that installation. See [Upgrade the C++ SDK to version 1](/sdk/cpp/upgrade-to-v1#upgrade). |
+| `Target … links to: Permit::Permit but the target was not found` | `CMakeLists.txt` doesn't find or fetch the SDK before `target_link_libraries`, or `find_package(Permit)` without a version found the client for Qt. | Call `FetchContent_MakeAvailable(Permit)` first, or name the version in `find_package(Permit 1.0 REQUIRED)`. |
+
+The next messages come from the compiler. The words differ between compilers:
+
+| Code | Cause | What to do |
+|---|---|---|
+| `user.attributes = {{"address", {{"city", "Paris"}}}}` doesn't compile. | Nested braces don't say if they are an object or a list. | Name the type of the inner value: `permit::JsonObject{{"city", "Paris"}}` or `permit::JsonArray{"a", "b"}`. |
+| `update.name = nullptr` doesn't compile. | The API doesn't let you clear this field. | Leave the field out to keep its value, or assign another one. |
+| `client.check(...)` reports a macro with too many arguments. | A header of another library defines a macro with the name `check`, as Unreal Engine does. | Include the headers of the SDK first, and write `(client.check)(user, action, resource)`. |
+| `ignoring return value of function declared with 'nodiscard' attribute` | The code calls a check and doesn't use the decision. | Use the decision. A check that nobody reads protects nothing. |
+| The linker reports missing symbols of the standard library. | The SDK and the application come from different compilers or standard libraries. | Build both with the same compiler. `FetchContent` and vcpkg do that. |
+
+## The client can't be created \{#create-the-client}
+
+The constructor of `permit::Client` sends nothing. It throws a `std::invalid_argument` for a setting that can't work, and the message names the setting:
+
+| Message | What to do |
+|---|---|
+| `There is no API key. Set ClientOptions::api_key, or PERMIT_API_KEY` | Set the variable in the environment of the process. A variable that you set in one terminal isn't in another one, and a service or a container needs it in its own configuration. |
+| `PERMIT_API_KEY is empty, or has a space, a line break or another character that no key has` | Remove spaces, quotes, and line breaks around the API key. A key that you read from a file often ends with a line break. |
+| `ClientOptions::pdp_url must start with http:// or https://` | Write the complete URL: `http://localhost:7766` and not `localhost:7766`. |
+| `ClientOptions::ca_file cannot be read, or is empty` | Check the path, and the rights of the user that runs the process. |
+| `ClientOptions::wait_for_sync needs ClientOptions::facts_via_pdp, because only the PDP container can wait` | Set `facts_via_pdp` to `true`, or leave `wait_for_sync` out. |
+
+If the program ends before `main` with one of these messages, the client is a global object. Create it in `main`.
+
+A setting that is valid and looks wrong doesn't throw. It writes a line with the level `warning` to the [logger](/sdk/cpp/configuration#logging), such as this one for a client with `facts_via_pdp` and the URL of the Cloud PDP: `ClientOptions::facts_via_pdp needs a PDP container, and the PDP URL is that of the cloud PDP, which does not take facts`.
+
+## No reply comes \{#no-reply}
+
+A `permit::ConnectionError` means that the client got no reply after its retries. The message names the server and its URL.
+
+### The PDP can't be reached \{#pdp-not-reached}
+
+```text title="Message"
+check: no reply from the PDP at http://localhost:7766 (Couldn't connect to server). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+1. Run `docker ps`. The list must have a container of the image `permitio/pdp-v2`, with the port `7766->7000/tcp`. If it doesn't, start one. See [Run the PDP](/overview/run-pdp).
+2. Open `http://localhost:7766/health` on the machine where your application runs. A healthy PDP answers with status 200. See [PDP health check endpoints](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints).
+3. If your application runs in a container too, `localhost` is the container of your application. Put both containers into one Docker network, and use the name of the PDP container and its inner port: `http://<PDP_CONTAINER>:7000`.
+4. Check that `PERMIT_PDP_URL` or `pdp_url` has the same host and port. A value in code wins over the variable.
+
+### The Permit API can't be reached \{#api-not-reached}
+
+```text title="Message"
+get_api_key_scope: no reply from the Permit API at https://api.permit.io (Couldn't connect to server). Check the API URL, and that this machine can reach it
+```
+
+Checks go to the PDP, so they can work while calls such as `client.users().list()` fail. Allow outgoing HTTPS connections from the machine to `api.permit.io`, or set a [proxy](/sdk/cpp/configuration#proxies). The operation in this message is `get_api_key_scope`, whatever your code called, because the client first asks for the environment of its API key.
+
+### A proxy is in the way \{#proxy}
+
+If the call goes through a proxy, the message says which setting names it:
+
+```text title="Message"
+check: no reply from the PDP at https://pdp.example.com (Couldn't connect to server). Check that the PDP is running, and that the PDP URL is right. The call goes through the proxy in the variable https_proxy, so check that too
+check: no reply from the PDP at https://pdp.example.com (Couldn't connect to server). Check that the PDP is running, and that the PDP URL is right. The call goes through ClientOptions::proxy, so check its host and its port too
+```
+
+If the PDP is in your own network and needs no proxy, add its host to the variable `no_proxy`. Without a port in the URL of the proxy, the client uses port 1080, or port 443 for a proxy with an `https` URL.
+
+### The certificate isn't trusted \{#certificate}
+
+```text title="Message"
+check: no reply from the PDP at https://pdp.example.com (SSL peer certificate or SSH remote key was not OK; ClientOptions::ca_file names the certificates to trust). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+The certificate of the server comes from an authority that this machine doesn't trust, has expired, or is for another host name. For a private certificate authority, set `ca_file`. See [Proxies and certificates](/sdk/cpp/configuration#proxies). In a small container image, the certificates of the system can be missing: install the package `ca-certificates`.
+
+### The timeout passes \{#timeout}
+
+```text title="Message"
+check: no complete reply from the PDP at http://localhost:7766 within 200 ms. Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+The class is `permit::TimeoutError`, which extends `permit::ConnectionError`. The time covers the retries and the waits between them. Look at the lines of the [logger](/sdk/cpp/configuration#logging):
+
+| Lines | Cause |
+|---|---|
+| One line with `timeout` | The server accepted the connection and didn't answer, or a firewall drops the packets. |
+| Several lines with a status such as `503`, and then `timeout` | The server answers with errors, and the retries used the time. |
+
+A write that ran out of time can still have changed something. Read the object before you write again.
+
+## The server refuses the call \{#refused}
+
+These messages come with a `permit::ApiError`. The text after the status is the answer of the server, so your message can have other words there:
+
+| Message | Cause | What to do |
+|---|---|---|
+| `check: status 401: …` or `check: status 403: … Check that the PDP runs with the same API key as this client` | The container runs with another API key than your application. | Use the same value for `PDP_API_KEY` of the container and `PERMIT_API_KEY` of the application, and start the container again. |
+| `get_api_key_scope: status 401: …` | The Permit API doesn't accept the API key. | Copy the API key of the environment again. See [Get your API key](/overview/get-api-key). |
+| `list_users: status 403: …` | The API key isn't allowed to do this. An environment API key belongs to one environment. | Use an API key of the environment that `scope` or `with_scope()` names, or of its project. |
+| `get_user: status 404 NOT_FOUND: …` | The object doesn't exist in this environment. | Compare the key and the environment with the Permit dashboard. |
+| `… status 404 … If the object exists, check the API URL: the API answers an unknown path like this too` | The object doesn't exist, or `api_url` has a path or a host that isn't the Permit API. | Leave `api_url` out to use `https://api.permit.io`. |
+| `check_url: status 404. Only the PDP container has this operation, not the cloud PDP` | The PDP URL is that of the Cloud PDP, or of a container that is too old for the call. | Use a current container. See [Container PDP queries](/sdk/cpp/container-pdp-queries). |
+| `create_user: status 409 DUPLICATE_ENTITY: …` | An object with this key exists. | Use `client.users().sync()` for a user, or `update()` for the object that exists. |
+| `create_user: status 422: body.email: …` | A field isn't valid. The message names up to 10 fields. | Correct the fields. `details().errors` has all of them. |
+| `replace_user: status 424: … Permit made the change, and it did not reach the PDP within the wait` | `wait_for_sync` has the policy `fail`, and the PDP didn't get the change in time. | Don't repeat the write. Wait longer with `permit::SyncWait`, or use the policy `ignore`. |
+| `… status 429 …` | Too many requests, also after the retries. | Wait for the time in `details().retry_after`, and send fewer requests, for example with [bulk operations](/sdk/cpp/bulk-operations). |
+| `check: status 500: …` | The PDP failed. A container answers like this until it has loaded its policy, which takes some seconds after its start. | Wait until `/health` answers with status 200. If the status stays, read the output of the container. |
+
+## The SDK can't use the reply \{#unexpected-reply}
+
+A `permit::UnexpectedResponseError` means that something answered, and not in the way of a PDP or of the Permit API:
+
+```text title="Message"
+check: unexpected reply with status 301 from the PDP at http://localhost:7766: it is a redirect, which the SDK does not follow. Check the PDP URL
+check: unexpected reply with status 200 from the PDP at http://localhost:7766: Decision.allow is missing
+bulk_check: unexpected reply with status 200 from the PDP at http://localhost:7766: the reply has 0 decisions for 2 checks. If you run the PDP yourself, check its version and its logs. A container older than 0.9.0 gives none until its policy is loaded
+```
+
+| Text | Cause and solution |
+|---|---|
+| `it is a redirect` | A proxy or a load balancer sends the client to another address, often from `http` to `https`. Set the final address in `pdp_url` or `api_url`. |
+| `… is missing`, or a text about JSON | Another service listens on this host and port, or a proxy changes the reply. Open the `/health` path of the URL and look at who answers. |
+| `the reply has 0 decisions for 2 checks` | The container is older than 0.9.0 and has no policy yet. Wait, or use a later version. |
+
+The SDK never turns such a reply into a decision, so treat the exception like any other failed check, and give no access.
+
+## A check denies a user who should have access \{#denied}
+
+The PDP denies everything that no rule allows. A wrong key is no error: a user, an action, or a tenant that the environment doesn't have gives `false`.
+
+This function prints what the PDP knows about the user in one tenant. Compare it with what you expect:
+
+```cpp
+void print_access(const permit::Client& client, const std::string& user,
+                  const std::string& tenant) {
+  permit::UserPermissionsQuery query(user);
+  query.tenants = {tenant};
+  const auto found = client.get_user_permissions(query);
+  if (found.empty()) std::cout << user << " has no permission in " << tenant << '\n';
+  for (const auto& [object, access] : found) {
+    for (const std::string& permission : access.permissions) {
+      std::cout << object << ": " << permission << '\n';
+    }
+  }
+}
+```
+
+A name that starts with `__tenant:` stands for the roles in the tenant. For a user with the role `viewer` in `acme-corp`, `print_access(client, "john@permit.io", "acme-corp")` prints:
+
+```text
+__tenant:acme-corp: document:read
+```
+
+| Result | Cause | What to do |
+|---|---|---|
+| No permission | The key differs from the one in Permit, for example an email in one place and an ID in the other. The user has no role in this tenant. Or the PDP doesn't have the change yet. | Compare the key and the roles on the **Directory** screen of the Permit dashboard. See [A change has no effect](#old-data). |
+| Permissions, and not the one that you check | The role doesn't grant the action, or the check names another action or resource type. | Compare the text after the colon with `<resource type>:<action>` of your check. |
+| The permission is there, and `check` still denies | The check names another tenant. Without a tenant, a check uses the [default tenant](/sdk/cpp/configuration#default-tenant) of the client. | Set `tenant` of the `permit::Resource`. |
+| The permission is there on one object | The role is on a resource instance, and the check names the type or another key. | Pass the key: `permit::Resource("document", "2026-report")`. |
+| Only an attribute-based (ABAC) rule should allow the action | The Cloud PDP ignores these rules without an error. `get_user_permissions` also leaves them out. | Use a container PDP, and send the attributes that the rule reads. See [Check with attributes](/sdk/cpp/permission-checks#check). |
+
+For the reason of one decision, open the check on the [Audit Log](https://app.permit.io/audit-log) screen of the Permit dashboard. With [Debug Mode](/how-to/use-audit-logs/debug-mode) on, the entry has a code such as `user_not_synced` or `no_role_in_tenant`. See [Denial codes in decision logs](/how-to/use-audit-logs/types-and-filtering#denial-codes-in-decision-logs). If the check isn't on the screen, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+
+### Lists of tenants are empty, and URL checks deny \{#empty-lists}
+
+A container that hasn't loaded its policy yet answers `client.check_url()` with `false`, and `client.check_in_all_tenants()` and `client.get_user_tenants()` with an empty list. The SDK can't tell that from a real answer. Send traffic to your application only after the `/health` path of the container answers with status 200.
+
+`client.check_url()` also denies each URL without a [URL mapping rule](/how-to/enforce-permissions/url-mapping/url-mapping-check).
+
+## A change has no effect \{#old-data}
+
+A write such as `client.users().assign_role()` returns when Permit has stored the change. The PDP gets the change after that, so a check that follows at once can use the old data.
+
+- If your application needs the change at once, send it through the container, and wait for it. See [Facts through the PDP](/sdk/cpp/configuration#facts-via-pdp).
+- If the change never arrives, the PDP runs with an API key of another environment, or has lost its connection to Permit. Compare the environments: `client.get_scope()` returns the one of your API key.
+- If the old value stays in Permit too, look at the update. A field that you don't set keeps its value, and `nullptr` clears it. See [Clear a value](/sdk/cpp/users-and-roles#clear-a-value).
+
+## The call has a mistake \{#mistakes}
+
+These exceptions are classes of the standard library and not a `permit::Error`. The client sends nothing. Correct the call, and don't catch them as failed requests:
+
+| Message | Class | What to do |
+|---|---|---|
+| `check: user.key is blank` | `std::invalid_argument` | The user key is empty. Reject the request if nobody is signed in. |
+| `check: the resource has no tenant, and the client has no default tenant. Set Resource::tenant` | `std::invalid_argument` | Name the tenant of the resource. The client was created with `default_tenant = std::nullopt`. |
+| `get_user: user_id has a slash. A key is one segment of a path` | `std::invalid_argument` | Use the ID of the object, or keys without a slash. A check takes a key with a slash. |
+| `list_users needs the environment, and neither the API key nor the client has one. Use with_scope` | `std::logic_error` | The API key belongs to a project or to the organization. Set `scope`, or use an environment API key. See [API key levels and scope](/sdk/cpp/configuration#scope). |
+| `the client is closed` | `std::logic_error` | The code called `close()` on this client. Close it only when the application ends. |
+
+## The program ends or waits \{#ends-or-waits}
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| The program ends with `terminating due to uncaught exception` or `terminate called after throwing an instance of` | Nothing caught an exception of a call. This also ends the program if it happens in a `std::thread`. | Catch `std::exception` where you handle a request, and give no access there. |
+| The program crashes in a call with the result of `std::getenv` | The variable isn't set, and a null pointer is no text. | Compare the pointer with `nullptr` before the call. |
+| A server on Linux ends without a message | The signal `SIGPIPE`, which a lost connection can raise. | Call `std::signal(SIGPIPE, SIG_IGN)` at the start of `main`. |
+| Calls fail or wait in a child process | The client was created before `fork()`. | Create a client in the child. |
+| Each check is slow | The code creates a client for each check, and so a connection. | Create one client, and share it between threads. |
+| A user interface or an event loop stands still | A call blocks its thread until the reply is there. | Make the call in a worker thread, for example with `std::async`. |
+| A request waits 30 seconds when the PDP hangs | That is the default timeout. | Set `pdp_timeout`. See [Timeouts](/sdk/cpp/configuration#timeouts). |
+
+## Report a problem
+
+If this page doesn't solve the problem, open an issue in the [permit-cpp repository](https://github.com/permitio/permit-cpp/issues). Add the version of the SDK, of libcurl, and of the PDP, the system and the compiler, the message of the exception, and the lines of the logger. None of these lines has your API key. A message can have the key or the email of a user, so remove it. Don't report a security problem in an issue: see the [security policy](https://github.com/permitio/permit-cpp/blob/main/SECURITY.md).
+
+## Related pages
+
+- [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries): the classes of the exceptions, and what is sent again.
+- [Configure the C++ SDK](/sdk/cpp/configuration): every setting of the client.
+- [Permission checks with the C++ SDK](/sdk/cpp/permission-checks).
+- [Test code that uses the C++ SDK](/sdk/cpp/testing).

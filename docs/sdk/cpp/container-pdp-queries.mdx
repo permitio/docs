@@ -1,0 +1,301 @@
+---
+sidebar_position: 8
+title: Query a container PDP with the C++ SDK
+sidebar_label: Container PDP queries
+description: "See which C++ SDK calls need a container PDP: check all tenants, check a URL, list local role assignments, include ABAC rules in queries, and write facts through the PDP."
+---
+
+The Permit.io C++ SDK sends every question about permissions to a policy decision point (PDP). The Cloud PDP serves most of these calls. A few need a container PDP, which you run yourself. This reference is for C++ developers who choose a PDP for an application, or whose call threw an error that says `Only the PDP container has this operation`.
+
+## Calls that each PDP serves \{#pdp-support}
+
+Every call in the table goes to the PDP URL of the client, and needs an environment API key.
+
+| Call | PDP endpoint | Container PDP | Cloud PDP |
+| --- | --- | --- | --- |
+| [`client.check`](/sdk/cpp/permission-checks#check) | `POST /allowed` | Yes | Yes |
+| [`client.bulk_check`](/sdk/cpp/permission-checks#bulk-check), [`client.filter_objects`](/sdk/cpp/permission-checks#filter-objects) | `POST /allowed/bulk` | Yes | Yes |
+| [`client.get_user_permissions`](/sdk/cpp/permission-checks#user-permissions) | `POST /user-permissions` | Yes | Yes |
+| [`client.get_authorized_users`](/sdk/cpp/permission-checks#authorized-users) | `POST /authorized_users` | Yes | Yes |
+| [`client.get_user_tenants`](/sdk/cpp/permission-checks#user-tenants) | `POST /user-tenants` | Yes | Yes |
+| [`client.auth_zen`](/sdk/cpp/authzen) | `POST /access/v1/*`, `GET /.well-known/authzen-configuration` | Yes | Yes |
+| [`client.check_in_all_tenants`](#all-tenants) | `POST /allowed/all-tenants` | Yes | No |
+| [`client.check_url`](#check-url) | `POST /allowed_url` | Yes | No |
+| [`client.get_local_role_assignments`, `client.get_all_local_role_assignments`](#local-role-assignments) | `GET /local/role_assignments` | Yes | No |
+
+Two more cases need a container PDP:
+
+- **Attribute-based access control (ABAC) rules.** The Cloud PDP doesn't evaluate ABAC rules, whatever the call. A check that only an ABAC rule allows returns `false` there, without an exception. See [Include ABAC rules in queries](#abac).
+- **Facts through the PDP.** With `ClientOptions::facts_via_pdp`, the calls for users, tenants, role assignments, resource instances, and relationship tuples go to the PDP too. See [Write facts through the PDP](#facts).
+
+For the calls that Permit Nexus PDP serves, see [Nexus PDP feature parity](/concepts/pdp/nexus-pdp-feature-parity).
+
+## Prerequisites
+
+- The C++ SDK in your project ([CMake setup](/sdk/cpp/configuration#create-a-client))
+- Your environment API key ([Get your API key](/overview/get-api-key))
+- A container PDP that runs with the same API key ([Run the PDP](/overview/run-pdp)). `check_url` needs PDP version 0.2.19 or later, and 0.8.0 or later for regex mapping rules. `get_local_role_assignments` needs version 0.3.0 or later, and `get_authorized_users` needs version 0.4.0 or later.
+
+## Connect the client to a container PDP \{#client}
+
+The client reads the PDP URL from `ClientOptions::pdp_url`, then from the environment variable `PERMIT_PDP_URL`, and otherwise uses `http://localhost:7766`. This program names it in code and asks one question that only a container PDP answers:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    permit::ClientOptions options;  // The API key comes from PERMIT_API_KEY.
+    options.pdp_url = "http://localhost:7766";
+    const permit::Client client(options);
+
+    for (const permit::TenantDetails& tenant :
+         client.check_in_all_tenants("john@permit.io", "read", "document")) {
+      std::cout << "John can read documents in " << tenant.key << '\n';
+    }
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+For a user who can read documents in two tenants, the program prints:
+
+```text title="Output"
+John can read documents in default
+John can read documents in acme-corp
+```
+
+The other samples on this page use the `client` of this program.
+
+## Find the tenants in which a user can act with `check_in_all_tenants` \{#all-tenants}
+
+`client.check_in_all_tenants(user, action, resource, context)` returns the tenants in which the user can perform one action, as a vector of `permit::TenantDetails`. Each item has the `key` of the tenant and its `attributes`.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `user` | `permit::User` | The user key, such as `"john@permit.io"`, or a `permit::User` with attributes. |
+| `action` | `std::string_view` | The action key, such as `read`. |
+| `resource` | `permit::Resource` | The resource type, such as `"document"`, or one object, such as `"document:2026-report"`. |
+| `context` | `permit::JsonObject` | Optional. Data about the request that a custom policy can read. |
+
+```cpp
+const std::vector<permit::TenantDetails> tenants =
+    client.check_in_all_tenants("jane@permit.io", "delete", "document");
+if (tenants.empty()) {
+  std::cout << "Jane can't delete documents in any tenant\n";
+}
+```
+
+```text title="Output"
+Jane can't delete documents in any tenant
+```
+
+- **The tenant of the resource doesn't matter.** The PDP decides for each tenant of the environment, so a `tenant` that you set on the resource doesn't change the result.
+- **The result isn't the list of tenants that hold the object.** The PDP doesn't compare the tenant with the one that the object is stored in, so the list can have a tenant that the object is not in. Compare the result with your own data before you act on an object.
+- **On the Cloud PDP**, call `client.get_user_permissions()` without a filter for tenants, and read the entries whose key starts with `__tenant:`.
+
+See [Check a permission in all tenants](/how-to/enforce-permissions/all-tenants-check).
+
+## Check access to a URL with `check_url` \{#check-url}
+
+`client.check_url(user, http_method, url, tenant, context)` returns whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `user` | `permit::User` | The user who sends the request. |
+| `http_method` | `std::string_view` | The method, such as `GET`. |
+| `url` | `std::string_view` | The full URL, with the scheme, the host, and the query. |
+| `tenant` | `std::string_view` | The tenant key. It is required: the default tenant of the client doesn't apply here. |
+| `context` | `permit::JsonObject` | Optional. Data about the request that a custom policy can read. |
+
+```cpp
+const std::string url = "https://api.example.com/documents/2026-report";
+if (client.check_url("john@permit.io", "GET", url, "acme-corp")) {
+  std::cout << "Forward the request\n";
+} else {
+  std::cout << "Answer with status 403\n";
+}
+```
+
+When a rule matches and the policy denies its action, the sample prints:
+
+```text title="Output"
+Answer with status 403
+```
+
+- **No matching rule means no access.** The result is `false` when the policy denies the action, and also when no rule matches the URL and the method. To see which of the two it is, turn on [Debug Mode](/how-to/use-audit-logs/debug-mode) and read the reason in the decision log.
+- **The check is about the resource type.** The PDP passes the variables of the URL template to the policy as attributes, and not as the key of an object. A role that the user has on one object doesn't count.
+- **The SDK doesn't fetch the URL.** It sends the method and the URL to the PDP as you give them.
+- **Blank arguments throw.** A blank method, URL, or tenant throws `std::invalid_argument`, and the SDK sends no request.
+
+Create the rules in the Permit dashboard or with [`client.proxy_configs()`](/sdk/cpp/environment-administration#proxy-configs). See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+
+## List the role assignments of the PDP \{#local-role-assignments}
+
+`client.get_all_local_role_assignments(options)` returns every role assignment that a container PDP holds, and requests the pages as the loop needs them. `client.get_local_role_assignments(options)` returns one page, a `permit::Page<permit::LocalRoleAssignment>`.
+
+```cpp
+permit::LocalRoleAssignmentListOptions of_john;
+of_john.user = "john@permit.io";
+of_john.tenant = "acme-corp";
+
+for (const permit::LocalRoleAssignment& held : client.get_all_local_role_assignments(of_john)) {
+  if (held.resource_instance) {
+    std::cout << held.role << " on " << *held.resource_instance << '\n';
+  } else {
+    std::cout << held.role << " in the tenant " << held.tenant << '\n';
+  }
+}
+```
+
+For a user with a role in the tenant and a role on one document, the sample prints:
+
+```text title="Output"
+viewer in the tenant acme-corp
+editor on document:2026-report
+```
+
+Every member of `permit::LocalRoleAssignmentListOptions` is optional:
+
+| Member | Returns role assignments |
+| --- | --- |
+| `user` | Of the user with this key. |
+| `role` | Of the role with this key. |
+| `tenant` | In the tenant with this key. Without it, the result covers all tenants. |
+| `resource` | On objects of the resource type with this key. |
+| `resource_instance` | On this object, in the form `type:key`, such as `document:2026-report`. |
+| `page` | From this page on. The first page is 1, which is the default. |
+| `per_page` | With this many items on a page, at most 100. If it is not set, one page has 30 items, and the call for all pages reads 100 at a time. |
+
+A blank filter throws `std::invalid_argument`, so a key that is missing in your code doesn't list the assignments of everybody. The container doesn't say how many assignments there are: `total_count` of the page is not set.
+
+The PDP answers from the data that it has loaded, so a role assignment that you created a moment ago can be missing. To read the role assignments that Permit stores, call [`client.role_assignments().all()`](/sdk/cpp/lists-and-pagination). A role assignment is data and not a decision. To allow an action, call `client.check()`.
+
+## Include ABAC rules in queries \{#abac}
+
+A container PDP always evaluates ABAC rules for `check`, `bulk_check`, `filter_objects`, `check_in_all_tenants`, and `check_url`. For the two calls that list permissions or users, turn it on with a flag in the context:
+
+| Call | Flag in the context | What the flag adds |
+| --- | --- | --- |
+| `get_user_permissions` | `enable_abac_user_permissions` | What ABAC rules allow, for the types in `resource_types` only. |
+| `get_authorized_users` | `enable_abac_authorized_users` | The users whom only an ABAC rule allows. |
+
+For `get_user_permissions`, name the resource types, and `__tenant` with them. Without `__tenant`, the result leaves out what the roles in tenants allow:
+
+```cpp
+permit::UserPermissionsQuery query("john@permit.io");
+query.tenants = {"acme-corp"};
+query.resource_types = {"document", "__tenant"};
+query.context = {{"enable_abac_user_permissions", true}};
+
+for (const auto& [object, found] : client.get_user_permissions(query)) {
+  for (const std::string& permission : found.permissions) {
+    std::cout << object << ": " << permission << '\n';
+  }
+}
+```
+
+```text title="Output"
+__tenant:acme-corp: document:read
+document:2026-report: document:update
+```
+
+For `get_authorized_users`, pass the flag as the context of the call:
+
+```cpp
+permit::Resource report("document", "2026-report");
+report.tenant = "acme-corp";
+
+const permit::AuthorizedUsers readers =
+    client.get_authorized_users("read", report, {{"enable_abac_authorized_users", true}});
+std::cout << readers.users.size() << " users can read " << readers.resource << '\n';
+```
+
+```text title="Output"
+2 users can read document:2026-report
+```
+
+ABAC evaluation takes more PDP resources, so set the flags only on the calls that need them. The Cloud PDP ignores both flags.
+
+## Write facts through the PDP \{#facts}
+
+By default, a write goes to the Permit API, and each PDP gets the change a moment later. A check right after the write can use the old data. With `facts_via_pdp`, the client sends the calls for facts to the container PDP, which forwards them to Permit. With `wait_for_sync`, the container answers a write only after the change counts in its decisions:
+
+```cpp
+permit::ClientOptions options;
+options.facts_via_pdp = true;
+options.wait_for_sync = permit::SyncWait(std::chrono::seconds(5), permit::SyncPolicy::fail);
+const permit::Client through_pdp(options);
+
+permit::UserRoleCreate viewer("viewer");
+viewer.tenant = "acme-corp";
+through_pdp.users().assign_role("jane@permit.io", viewer);
+
+const bool can_read = through_pdp.check("jane@permit.io", "read", "document:2026-report");
+std::cout << (can_read ? "Jane can read the report\n" : "Jane can't read the report\n");
+```
+
+```text title="Output"
+Jane can read the report
+```
+
+These writes can wait:
+
+| Service | Calls that wait |
+| --- | --- |
+| `client.users()` | `create`, `update`, `sync`, `assign_role`, `unassign_role` |
+| `client.tenants()` | `create` |
+| `client.role_assignments()` | `assign`, `unassign` |
+| `client.resource_instances()` | `create`, `update` |
+| `client.relationship_tuples()` | `create` |
+
+No `remove` and no `bulk_` call waits. When the change doesn't reach the PDP in time, `permit::SyncPolicy::fail` makes the call throw a `permit::ApiError` with status 424, although Permit has made the change. Don't send the write again. `permit::SyncPolicy::ignore` returns as usual. Without a policy, the settings of the container decide.
+
+For the timeouts, and for environments with several PDPs, see [Facts through the PDP](/sdk/cpp/configuration#facts-via-pdp). For the endpoints of the container, see [Send consistent updates through the PDP](/how-to/manage-data/local-facts-uploader).
+
+## Handle a container-only call on the Cloud PDP \{#container-pdp-only-error}
+
+The Cloud PDP answers a call that only a container PDP serves with status 404 and an empty body. The SDK throws a `permit::NotFoundError` after one request, and the message names the cause:
+
+```cpp
+try {
+  const std::string url = "https://api.example.com/documents";
+  const bool allowed = client.check_url("john@permit.io", "GET", url, "acme-corp");
+  std::cout << (allowed ? "allowed" : "denied") << '\n';
+} catch (const permit::NotFoundError& error) {
+  std::cout << "No access. Set PERMIT_PDP_URL to a container PDP.\n" << error.what() << '\n';
+}
+```
+
+```text title="Output"
+No access. Set PERMIT_PDP_URL to a container PDP.
+check_url: status 404. Only the PDP container has this operation, not the cloud PDP
+```
+
+These errors can come from every call on this page:
+
+| Exception | Cause |
+| --- | --- |
+| `permit::NotFoundError` | The PDP doesn't serve the call. Point the client at a container PDP. |
+| `permit::UnauthorizedError`, `permit::ForbiddenError` | The PDP doesn't accept the API key. Start the container with the API key of the client. |
+| `permit::ConnectionError` | No reply came. Check that the container runs, and that the PDP URL is right. |
+| `permit::UnexpectedResponseError` | The PDP answered with a success status, and the body isn't the result of the call. |
+| `std::invalid_argument` | An argument is blank, or a filter is an empty list. The SDK sends no request. |
+
+A call that fails returns no result, so an empty result is always an answer of the PDP.
+
+:::warning A container that is still starting can answer with "nothing"
+Until a container has loaded its policy, `check_url` returns `false`, and `check_in_all_tenants` and `get_user_tenants` return an empty list. The SDK can't tell that from a real answer. `check` throws a `permit::ServerError` in that time. Before you use one of the three calls right after the container started, wait until a `check` returns without an exception.
+:::
+
+## Related pages
+
+- [Permission checks with the C++ SDK](/sdk/cpp/permission-checks)
+- [Use the AuthZEN API with the C++ SDK](/sdk/cpp/authzen)
+- [Configure the C++ SDK](/sdk/cpp/configuration)
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities)

@@ -5,9 +5,7 @@ sidebar_label: Errors and retries
 description: "Tell a failed check from a denial in the C++ SDK, deny access when a check throws, read permit::Error and its subclasses, and control retries."
 ---
 
-Every call of the Permit.io C++ SDK that fails throws an exception. This page is for C++ developers who decide what their application does when a permission check or a write fails. It describes version 1 of the SDK.
-
-The examples assume an initialized `permit::Client` in `client`, as set up in [Check permissions with the C++ SDK](/sdk/cpp/quickstart-cpp).
+Every call of the Permit.io C++ SDK that fails throws an exception. This page is for C++ developers who decide what their application does when a permission check or a write fails. It describes version 1 of the SDK. To find a problem by its message, see [Troubleshoot the C++ SDK](/sdk/cpp/troubleshooting).
 
 ## Deny access when a check fails \{#deny-on-failure}
 
@@ -19,7 +17,46 @@ The examples assume an initialized `permit::Client` in `client`, as set up in [C
 | `false` | The PDP denies the action. | Deny the action, for example with HTTP status 403. |
 | A `permit::Error` | There is no decision, because the check failed. | Don't allow the action. Log the exception, and answer with a server error, for example HTTP status 503. |
 
-If you catch the exception, return `false` or stop the request. This function treats a failed check as a denial:
+This program gives each outcome its own answer:
+
+```cpp
+#include <iostream>
+#include <string>
+
+#include <permit/permit.h>
+
+int status_for(const permit::Client& client, const std::string& user,
+               const permit::Resource& document) {
+  try {
+    return client.check(user, "read", document) ? 200 : 403;
+  } catch (const permit::Error& error) {
+    std::cerr << "No decision: " << error.what() << '\n';
+    return 503;
+  }
+}
+
+int main() {
+  const permit::Client client;  // reads PERMIT_API_KEY
+  for (const std::string user : {"john@permit.io", "jane@permit.io"}) {
+    std::cout << user << ": " << status_for(client, user, "document:2026-report") << '\n';
+  }
+}
+```
+
+If the policy allows John and denies Jane, the program prints:
+
+```text title="Output"
+john@permit.io: 200
+jane@permit.io: 403
+```
+
+When the PDP doesn't run, both users get status 503, and the log has a line such as this one for each check:
+
+```text
+No decision: check: no reply from the PDP at http://localhost:7766 (Couldn't connect to server). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+If your code needs only a yes or no, return `false` in the `catch`. This function treats a failed check as a denial:
 
 ```cpp
 bool may_read(const permit::Client& client, const std::string& user,
@@ -33,7 +70,11 @@ bool may_read(const permit::Client& client, const std::string& user,
 }
 ```
 
-`client.bulk_check()`, `client.filter_objects()`, and the other permission checks follow the same rule: a failed request throws, and never returns an empty result.
+`client.bulk_check()`, `client.filter_objects()`, and the other permission checks follow the same rule: a failed request throws, and never returns an empty result or a part of the result.
+
+:::warning Never return `true` in a `catch`
+A PDP that stops, a wrong API key, and a network failure all throw. Code that allows the action in the `catch` gives access to everybody until the problem is solved.
+:::
 
 ## Exceptions \{#exceptions}
 
@@ -49,18 +90,60 @@ The exceptions of the SDK are in the namespace `permit` and extend `permit::Erro
 | `ConflictError` | 409 | The object exists already, or the request conflicts with another object. |
 | `ValidationError` | 422 | A field of the request isn't valid. `details().errors` lists the fields. |
 | `RateLimitError` | 429 | Too many requests, after the retries. `details().retry_after` holds the time to wait, when the reply says so. |
-| `ServerError` | 500 to 599 | The Permit API or the PDP failed. |
+| `ServerError` | 500 to 599 | The Permit API or the PDP failed, after the retries. |
 | `ConnectionError` | No reply | The server can't be reached, the connection was lost, or the client was closed during the call. The server may still have carried out the request. |
 | `TimeoutError` | No reply in time | The call took longer than its timeout. It extends `ConnectionError`. |
-| `UnexpectedResponseError` | 200 to 399 | The SDK can't use the reply, for example because it holds no decision or is a redirect. |
+| `UnexpectedResponseError` | 200 to 399 | The SDK can't use the reply, for example because it holds no decision or is a redirect. It has `status()` and `request_id()`. |
 
-A mistake in the call itself throws a class of the standard library: a `std::invalid_argument` for a blank key or filter, or a `std::logic_error` for a call on a closed client. These don't extend `permit::Error`, so a `catch` for `permit::Error` doesn't handle them. A create, such as `client.users().create()`, doesn't refuse a blank key of the new object. Check the values that come from a request, such as a key, before you use them.
+A status without a class of its own, such as 400, throws an `ApiError`. Read `status()` there.
+
+### Catch the exceptions in the right order \{#catch-order}
+
+C++ takes the first `catch` that fits, so write the special classes before the general ones. This code gives each kind of failure its own message:
+
+```cpp
+try {
+  client.users().create(permit::UserCreate("john@permit.io"));
+} catch (const permit::ConflictError&) {
+  std::cout << "John exists already\n";
+} catch (const permit::ApiError& error) {
+  std::cout << "Permit refused the request with status " << error.status() << '\n';
+} catch (const permit::TimeoutError&) {
+  std::cout << "Permit didn't answer in time\n";
+} catch (const permit::Error& error) {
+  std::cout << error.operation() << " failed\n";
+}
+```
+
+```text title="Output"
+John exists already
+```
+
+- **`ConflictError` before `ApiError`**, because it extends `ApiError`.
+- **`TimeoutError` before `ConnectionError`**, for the same reason.
+- **`Error` at the end** gets every other failed call, such as an `UnexpectedResponseError`.
+
+An exception moves with the call into other threads. With `std::async`, `get()` of the future throws it. In a `std::thread`, an exception that leaves the function ends the program, so catch it inside the function.
 
 ### Read an error of the Permit API \{#permit-api-exception}
 
-A `permit::ApiError` has the HTTP status in `status()`, the error code of the Permit API in `code()`, the ID of the request in `request_id()`, and the rest of the reply in `details()`. Quote the request ID to Permit support. Don't compare the text of `what()` in your code, because it can change.
+A `permit::ApiError` has what the reply says:
 
-`what()` quotes the description of the error, which can repeat a value that you sent, such as an email. If the API refuses `client.user_invites().approve()` with status 400, the reply can have personal data, so `what()` leaves its text out. You find the text in `details().detail`.
+| Member | Type | Content |
+|---|---|---|
+| `status()` | `int` | The HTTP status. |
+| `code()` | `std::optional<std::string>` | The error code of the Permit API, such as `DUPLICATE_ENTITY`. |
+| `request_id()` | `std::optional<std::string>` | The ID of the request. Quote it to Permit support. |
+| `details().detail` | `std::optional<std::string>` | What went wrong, in words. |
+| `details().errors` | `std::vector<permit::FieldError>` | The fields that weren't accepted, each with `location`, `message`, and an optional `type`. |
+| `details().additional_info` | `permit::Json` | Other data about the error. It is null if there is none. |
+| `details().retry_after` | `std::optional<std::chrono::milliseconds>` | The time to wait before another call, if the reply names it. |
+| `operation()` | `std::string` | The name of the operation in the Permit API, such as `create_user`. |
+| `what()` | `const char*` | The operation, the status, the code, the description, and often what to check. |
+
+Don't compare the text of `what()` in your code, because it can change in any version. Use the class, `status()`, or `code()`.
+
+`what()` quotes the description of the error, which can repeat a value that you sent, such as an email. Treat it in your logs like other data of your users. It never holds the API key. If the API refuses `client.user_invites().approve()` with status 400, the reply can have personal data, so `what()` leaves its text out. You find the text in `details().detail`.
 
 This function treats a missing user as a normal result, and logs the request ID of every other error of the API:
 
@@ -78,6 +161,8 @@ std::optional<permit::UserRead> find_user(const permit::Client& client, const st
 }
 ```
 
+### Show the fields that aren't valid \{#validation-errors}
+
 A `permit::ValidationError` names each field that the API didn't accept:
 
 ```cpp
@@ -92,6 +177,86 @@ try {
 }
 ```
 
+```text title="Output"
+body.email: value is not a valid email address
+```
+
+The location starts with the part of the request: `body` for a field of the object, `query` for a filter, and `path` for a key. The text of the message comes from the API.
+
+### Wait after too many requests \{#rate-limits}
+
+The client waits and sends the request again after status 429. If the reply asks for a wait of more than a minute, or for more time than the call has left, the call throws a `permit::RateLimitError` at once. Your code can then plan the work for later:
+
+```cpp
+try {
+  client.users().create(permit::UserCreate("john@permit.io"));
+} catch (const permit::RateLimitError& error) {
+  const auto wait = error.details().retry_after.value_or(std::chrono::seconds(60));
+  std::cout << "Try again in "
+            << std::chrono::duration_cast<std::chrono::seconds>(wait).count() << " seconds\n";
+}
+```
+
+```text title="Output"
+Try again in 90 seconds
+```
+
+For the limits, see [API rate limits](/api/api-with-cli#rate-limiting). To send fewer requests, use the [bulk operations](/sdk/cpp/bulk-operations).
+
+## Mistakes in the call \{#mistakes}
+
+A mistake in the call itself throws a class of the standard library, and the client sends nothing:
+
+| Exception | Causes |
+|---|---|
+| `std::invalid_argument` | A blank key, action, or filter, a filter that is an empty list, a key with a slash as an argument of an API call, a text that isn't valid UTF-8, or a setting that isn't valid |
+| `std::logic_error` | A call on a closed client, a call that needs an environment that neither the API key nor `scope` names, or a wait for a change without `facts_via_pdp` |
+
+These don't extend `permit::Error`, so a `catch` for `permit::Error` doesn't handle them, and a mistake doesn't look like a failure of the network. `std::invalid_argument` extends `std::logic_error`, so catch it first if you handle both.
+
+A value that comes from a request can cause such an exception. Check it before the call:
+
+```cpp
+const std::string user;  // empty, because nobody is signed in
+if (user.empty()) {
+  std::cout << "Sign in first\n";
+} else {
+  std::cout << (client.check(user, "read", "document") ? "allowed" : "denied") << '\n';
+}
+```
+
+```text title="Output"
+Sign in first
+```
+
+A create, such as `client.users().create()`, doesn't refuse a blank key of the new object, and the Permit API answers with an error. Test a `const char*`, such as the result of `std::getenv`, for a null pointer before you pass it, because a null pointer can crash the program.
+
+## Timeouts and canceled calls \{#timeouts}
+
+A call takes at most 30 seconds, with all its retries and waits. After that it throws a `permit::TimeoutError`. To change the limit for all calls, for the checks only, or for one call, see [Timeouts](/sdk/cpp/configuration#timeouts).
+
+To cancel a call, make it with a client from `client.with_timeout()`, and close that client in another thread. Closing it ends only its own calls:
+
+```cpp
+const permit::Client request = client.with_timeout(std::chrono::seconds(30));
+std::future<bool> check = std::async(std::launch::async, [request] {
+  return request.check("john@permit.io", "read", "document");
+});
+
+request.close();  // the user has gone away
+try {
+  std::cout << (check.get() ? "allowed" : "denied") << '\n';
+} catch (const std::exception&) {
+  std::cout << "canceled\n";
+}
+```
+
+```text title="Output"
+canceled
+```
+
+A call that runs at that moment throws a `permit::ConnectionError`. A call that starts later throws a `std::logic_error`, so this code catches `std::exception`.
+
 ## Retries \{#retries}
 
 The client sends a failed request again, up to 3 times by default. What the client retries depends on whether a second request is safe:
@@ -100,14 +265,34 @@ The client sends a failed request again, up to 3 times by default. What the clie
 |---|---|
 | Status 429 (too many requests) | Every call, except `client.api_keys().rotate_secret()` |
 | Status 500, 502, 503, or 504, or no complete reply, such as a lost connection | Permission checks and other reads, deletes, `client.users().sync()`, assigning and unassigning a role, creating a relationship tuple, and the other calls that are safe to do twice |
-| Status 409 (conflict) | `client.users().sync()`, and the calls of the previous row after a failure of the same call |
+| Status 409 (conflict) | `client.users().sync()`, and the calls of the previous row if an earlier request of the same call got a server error or no complete reply |
 | Any other status, such as 400, 401, 403, or 404 | None |
+| The timeout of the call | None |
 
-After a server error or a lost connection, the client doesn't send any other create, or an update, again, because the server may have carried it out. Read the object to find out.
+### Wait between the retries \{#retry-waits}
 
-With a `Retry-After` header in the reply, the client waits as long as the header says. If the header asks for more than a minute, the client doesn't retry. Without the header, the client waits a random time, up to 0.2 seconds before the first retry. The limit doubles with each retry, up to 5 seconds.
+- With a `Retry-After` header in the reply, the client waits as long as the header says. If the header asks for more than a minute, the client doesn't retry.
+- Without the header, the client waits a random time, up to 0.2 seconds before the first retry. The limit doubles with each retry, up to 5 seconds.
+- The waits count toward the [timeout](/sdk/cpp/configuration#timeouts) of the call. If the next wait doesn't fit into the time that is left, the call throws the exception of the last attempt.
 
-The waits count toward the [timeout](/sdk/cpp/configuration#timeouts) of the call. If the next wait doesn't fit into the time that is left, the call throws the exception of the last attempt. A call that ran out of time isn't sent again.
+A [logger](/sdk/cpp/configuration#logging) shows each attempt:
+
+```cpp
+permit::ClientOptions options;
+options.scope = permit::Scope("my-project", "production");
+options.logger = [](permit::LogLevel, std::string_view line) { std::cout << line << '\n'; };
+const permit::Client client(options);
+
+std::cout << client.users().get("john@permit.io").key << '\n';
+```
+
+If the first request gets status 503, the output is:
+
+```text title="Output"
+get_user GET /v2/facts/{proj_id}/{env_id}/users/{user_id} 503 12 ms attempt 1
+get_user GET /v2/facts/{proj_id}/{env_id}/users/{user_id} 200 12 ms attempt 2
+john@permit.io
+```
 
 ### Change the retries \{#retry-policy}
 
@@ -120,14 +305,60 @@ options.retry.max_backoff = std::chrono::seconds(1);
 const permit::Client client(options);
 ```
 
+| Member | Type | Default | Values |
+|---|---|---|---|
+| `retry.max_retries` | `int` | 3 | 0 or more. A negative number throws a `std::invalid_argument` when you create the client. |
+| `retry.max_backoff` | `std::chrono::milliseconds` | 5 seconds | From 0 to 1 hour |
+
+For a check that a user waits for, a short `pdp_timeout` matters more than the number of retries, because it also limits the waits.
+
+## After a write with an unclear result \{#unclear-writes}
+
+After a server error or a lost connection, the client doesn't send any other create, or an update, again, because the server may have carried it out. A `permit::ServerError` or a `permit::ConnectionError` of such a call leaves two possibilities, so write code that works in both:
+
+```cpp
+permit::TenantRead create_or_get(const permit::Client& client,
+                                 const permit::TenantCreate& tenant) {
+  try {
+    return client.tenants().create(tenant);
+  } catch (const permit::ConflictError&) {
+    return client.tenants().get(tenant.key);
+  }
+}
+```
+
+If this function throws, call it again. If the first request created the tenant, the second one gets status 409, and the function returns the tenant that exists.
+
+- **For a user**, call `client.users().sync()`. It creates or updates, so you can always repeat it.
+- **For an update**, send it again. The same values give the same result, unless somebody else changed the object in between.
+
 ## Delete an object that doesn't exist \{#delete-missing}
 
-A method that deletes an object by its key, such as `client.users().remove()`, throws a `permit::NotFoundError` when the object doesn't exist. If the first request gets a server error or no reply, and the retry finds no object, the delete succeeds, because the first request can have deleted it. The client can't tell this from a wrong key.
+A method that deletes an object by its key, such as `client.users().remove()`, throws a `permit::NotFoundError` when the object doesn't exist. If your code only needs the object to be gone, treat this as success:
+
+```cpp
+void remove_user(const permit::Client& client, const std::string& key) {
+  try {
+    client.users().remove(key);
+  } catch (const permit::NotFoundError&) {
+    std::cout << key << " doesn't exist\n";
+  }
+}
+```
+
+If the first request gets a server error or no reply, and the retry finds no object, the delete succeeds, because the first request can have deleted it. The client can't tell this from a wrong key.
 
 `client.users().unassign_role()` throws a `permit::NotFoundError` when the user doesn't have the role, also when the first request of the same call removed it. The other methods that take the fields of what to remove can do the same, such as `client.role_assignments().unassign()`, `client.condition_set_rules().remove()`, and `client.groups().remove_role_from_group()`.
 
+The bulk deletes, such as `client.users().bulk_delete()`, skip the keys that don't exist. Only `client.tenants().bulk_delete()` throws a `permit::NotFoundError`.
+
+## Test your error handling \{#test-errors}
+
+The constructors of the exceptions are public, so a test can throw each of them without a server. To test the code around a check, use a stub PDP that answers with status 500, or a URL where nothing listens. See [Test the errors that your code handles](/sdk/cpp/testing#errors).
+
 ## Next steps
 
+- [Troubleshoot the C++ SDK](/sdk/cpp/troubleshooting): the messages, their causes, and what to do.
 - [Configure the C++ SDK](/sdk/cpp/configuration): timeouts, proxies, certificates, and logging.
 - [Permission checks with the C++ SDK](/sdk/cpp/permission-checks).
 - [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).

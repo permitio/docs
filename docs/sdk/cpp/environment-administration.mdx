@@ -1,0 +1,509 @@
+---
+sidebar_position: 12
+title: Administer an environment with the C++ SDK
+sidebar_label: Environment administration
+description: "Manage projects, environments, and API keys, read audit logs, refresh PDPs, and write roles, condition sets, and URL mapping rules with the C++ SDK."
+---
+
+Besides users and tenants, the C++ SDK manages the Permit.io account itself: projects, environments, API keys, audit logs, data refreshes of policy decision points (PDPs), and the policy of an environment. This reference is for C++ developers who automate the administration of Permit from tools or CI/CD pipelines.
+
+## Prerequisites and API key levels \{#api-key-levels}
+
+Set the environment variable `PERMIT_API_KEY` to an API key of the level that the call needs:
+
+| Calls | API key level |
+| --- | --- |
+| `client.projects().list()` and `all()` | An organization key lists all projects. A project or environment key returns only its own project. |
+| `client.projects().create()` | Organization. |
+| `client.projects().get()`, `update()`, and `remove()` | Project or organization. `get()` also accepts an environment key of the project. A change needs write or admin access. |
+| `client.environments()` | Project or organization. `get()`, `list()`, and `all()` also accept an environment key for its own environment. `stats()` needs more than read access. |
+| `client.api_keys().get_environment_key()` | Environment, project, or organization, with write or admin access to the environment. |
+| `client.api_keys().list()` and `all()` | Organization with admin access. |
+| `client.api_keys().get()`, `create()`, `rotate_secret()`, and `remove()` | Admin access to the organization, project, or environment of the target key. |
+| `client.audit_logs()`, `client.pdps()`, `client.roles()`, `client.condition_sets()`, `client.condition_set_rules()`, `client.proxy_configs()`, and the [other policy services](#other-policy-services) | Environment. For a project or organization API key, [select the environment](#select-an-environment). |
+
+When the API key doesn't have the access, most calls throw a `permit::ForbiddenError`. Some reads limit the results instead. For example, `client.environments().get()` throws a `permit::NotFoundError` if you use an environment key to read another environment. For what each level can do, see [API key levels](/manage-your-account/workspace-settings#organization-vs-project-vs-environment-keys).
+
+No call on this page needs a PDP. The requests go to the Permit API.
+
+## Select an environment for a project or organization API key \{#select-an-environment}
+
+A client with an environment API key acts on the environment of the key. With a project or organization API key, name the environment with `client.with_scope()`. This program lists the roles of two environments with one project API key. Replace `my-project` with the key or the ID of your project:
+
+```cpp
+#include <exception>
+#include <iostream>
+#include <string>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+
+    for (const std::string environment : {"staging", "production"}) {
+      const permit::Client scoped = client.with_scope({"my-project", environment});
+      for (const permit::RoleRead& role : scoped.roles().all()) {
+        std::cout << environment << ": " << role.key << '\n';
+      }
+    }
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The program prints one line for each role, such as:
+
+```text title="Output"
+staging: editor
+staging: viewer
+production: viewer
+```
+
+The other samples on this page use the `client` of this program.
+
+- **`with_scope` returns another client** that shares the connections of the first one, and leaves the first one as it is. It sends no request, so it doesn't check that the API key can reach the environment.
+- **The scope applies to the Permit API only.** A PDP answers permission checks for the environment of its own API key.
+- **Without a scope**, the client asks the Permit API once for the scope of its API key. If the key has no environment, a call that needs one throws a `std::logic_error`.
+- **`client.projects()`, `client.environments()`, and `client.api_keys()` don't use the scope.** Pass the project and the environment to each method.
+
+To set one scope for the whole program, use [`ClientOptions::scope`](/sdk/cpp/configuration#scope).
+
+## Projects \{#projects}
+
+`client.projects()` creates, reads, updates, and deletes the projects of your Permit workspace. This code creates a project with one environment:
+
+```cpp
+permit::ProjectCreate billing("billing", "Billing");
+billing.initial_environments = {permit::EnvironmentCreate("dev", "Development")};
+try {
+  const permit::ProjectRead project = client.projects().create(billing);
+  std::cout << "created " << project.key << '\n';
+} catch (const permit::ConflictError&) {
+  std::cout << "the workspace has a project billing already\n";
+}
+```
+
+```text title="Output"
+created billing
+```
+
+If you don't set `initial_environments`, Permit creates a development and a production environment. An empty vector creates none.
+
+`client.projects().update()` changes a project. A member that you don't set keeps its value, and `nullptr` clears it:
+
+```cpp
+permit::ProjectUpdate changes;
+changes.description = "Invoices and payments";
+const permit::ProjectRead project = client.projects().update("billing", changes);
+std::cout << project.key << ": " << project.description.value_or("no description") << '\n';
+```
+
+```text title="Output"
+billing: Invoices and payments
+```
+
+:::danger
+`client.projects().remove()` deletes the project with all its environments and their data, and `client.environments().remove()` deletes one environment with all its data. The C++ SDK has no method to restore them.
+:::
+
+## Environments \{#environments}
+
+Each method of `client.environments()` takes the key or the ID of the project first. This code creates an environment, and then prints every environment of the project:
+
+```cpp
+permit::EnvironmentCreate qa("qa", "QA");
+qa.description = "Manual tests";
+const permit::EnvironmentRead created = client.environments().create("my-project", qa);
+std::cout << "created " << created.key << '\n';
+
+for (const permit::EnvironmentRead& environment : client.environments().all("my-project")) {
+  std::cout << environment.key << ": " << environment.name << '\n';
+}
+```
+
+```text title="Output"
+created qa
+dev: Development
+production: Production
+qa: QA
+```
+
+The list of a project that doesn't exist is empty and doesn't throw. The list also leaves out the environments that the API key can't read.
+
+| Method | What it does |
+| --- | --- |
+| `list(project, options)`, `all(project, options)` | Read the environments of a project. |
+| `get(project, environment)` | Reads one environment. |
+| `create(project, environment)` | Creates an environment. Throws a `permit::ConflictError` if the key exists. |
+| `update(project, environment, changes)` | Changes the name, the description, the settings, or the branch. |
+| `remove(project, environment)` | Deletes an environment with all its data. |
+| `stats(project, environment)` | Reads an environment with its [statistics](#environment-statistics). |
+| `copy(project, environment, copy)`, `start_copy(…)`, `get_copy_result(…)` | [Copy the policy](#copy-an-environment) of an environment. |
+
+### Read the statistics of an environment \{#environment-statistics}
+
+`client.environments().stats()` returns the environment with the number of its objects and the configurations of its PDPs. The call changes nothing, but the API key needs write or admin access to the environment:
+
+```cpp
+const permit::EnvironmentWithStatistics production =
+    client.environments().stats("my-project", "production");
+std::cout << "users: " << production.stats.users << '\n'
+          << "tenants: " << production.stats.tenants << '\n'
+          << "roles: " << production.stats.roles << '\n'
+          << "resources: " << production.stats.resources << '\n'
+          << "monthly active users: " << production.stats.mau << '\n'
+          << "PDP configurations: " << production.pdp_configs.size() << '\n';
+```
+
+```text title="Output"
+users: 1280
+tenants: 42
+roles: 5
+resources: 9
+monthly active users: 310
+PDP configurations: 1
+```
+
+The PDP configurations come without their API keys. To read the API key of an environment, use [`client.api_keys().get_environment_key()`](#api-keys).
+
+### Copy an environment \{#copy-an-environment}
+
+A copy writes the policy of one environment into a new or existing environment of the same project. It copies resources, roles, condition sets and their rules, relations, and role derivations. It doesn't copy users, tenants, or role assignments.
+
+`client.environments().copy()` returns when the copy is done. A copy that takes longer than the time limit of the client throws a `permit::TimeoutError`, and the copy can still end. `client.environments().start_copy()` starts a background task, which suits a large environment.
+
+This code merges `staging` into the existing environment `production`, and waits for the task:
+
+```cpp
+permit::EnvironmentCopyTarget production;
+production.existing = "production";
+
+permit::EnvironmentCopyScopeFilters without_tests;
+without_tests.exclude = {"test-*"};
+permit::EnvironmentCopyScope scope;
+scope.roles = without_tests;
+
+permit::EnvironmentCopy merge(production);
+merge.conflict_strategy = permit::EnvironmentCopyConflictStrategy::overwrite;
+merge.scope = scope;
+
+const permit::EnvironmentsService environments = client.environments();
+permit::TaskResultEnvironmentRead task = environments.start_copy("my-project", "staging", merge);
+while (task.status == permit::TaskStatus::processing) {
+  task = environments.get_copy_result("my-project", "staging", task.task_id,
+                                      std::chrono::seconds(30));
+}
+if (task.status == permit::TaskStatus::success) {
+  std::cout << "merged staging into production\n";
+} else {
+  std::cout << "the copy failed: " << (task.error ? task.error->message : "no reason") << '\n';
+}
+```
+
+```text title="Output"
+merged staging into production
+```
+
+`permit::EnvironmentCopy` has these members:
+
+| Member | Description |
+| --- | --- |
+| `target_environment` | Required, in the constructor. Set `new_environment` to create an environment, or `existing` to name one by its key or ID. |
+| `conflict_strategy` | What to do with an object that both environments have. `permit::EnvironmentCopyConflictStrategy::fail` is the default. `overwrite` replaces the object in the target. |
+| `scope` | The objects to copy: `include` and `exclude` filters for `resources`, `roles`, `user_sets`, `resource_sets`, and `custom_policies`. `*` matches any text. Without a scope, the call copies everything. |
+| `delete_target_only_condition_sets` | `true` deletes the condition sets, with their rules, that only the target has. You can't restore them. |
+
+:::warning `overwrite` also deletes
+In the resources that a copy with `overwrite` writes, it deletes what only the target has: attributes, actions with the permissions and rules on them, and relations with their relationship tuples and role derivations. The change can't be undone. Try the copy with `fail`, or into a new environment, first.
+:::
+
+A copy with the default strategy `fail` into an existing environment changes nothing when it finds a conflict: `copy()` throws a `permit::ConflictError`, and the task of `start_copy()` fails. A role that both environments have is not a conflict by itself: it gets each permission that only the source has, so its users in the target can do more than before.
+
+A failed task isn't an exception, so check `status`. For how the wait and the time limit work together, see [Wait for a background task](/sdk/cpp/bulk-operations#background-tasks). For the copy rules, see [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments).
+
+## API keys \{#api-keys}
+
+`client.api_keys()` reads, creates, rotates, and deletes the API keys of your Permit workspace. The secret of a key is a `permit::Secret`. It has no stream operator, and a `permit::ApiKeyRead` prints `[REDACTED]` in its place. Call `reveal()` only where you need the text.
+
+This code reads the API key of an environment and builds a client for that environment:
+
+```cpp
+const permit::ApiKeyRead key =
+    client.api_keys().get_environment_key("my-project", "production");
+if (!key.secret) throw std::runtime_error("the reply has no secret");
+
+permit::ClientOptions options;
+options.api_key = key.secret->reveal();
+const permit::Client production(options);
+std::cout << "works in the environment " << production.get_scope().environment.value_or("none")
+          << '\n';
+```
+
+```text title="Output"
+works in the environment 5f1a3c52-8f0e-4b6e-9c55-2f4f3f1f6b1d
+```
+
+`get_scope()` returns the IDs of the project and the environment of the new key.
+
+`list()` and `all()` return the keys without their secrets. Use `get()` with the ID of a key to read its secret.
+
+### Create an API key \{#create-an-api-key}
+
+To create a read-only key for an environment, use a client with admin access to that environment. The call takes IDs and no keys, so this code reads the environment first:
+
+```cpp
+const permit::EnvironmentRead production = client.environments().get("my-project", "production");
+
+permit::ApiKeyCreate reporting(production.organization_id);
+reporting.project_id = production.project_id;
+reporting.environment_id = production.id;
+reporting.object_type = permit::ApiKeyObjectType::env;
+reporting.access_level = permit::MemberAccessLevel::read;
+reporting.name = "Reporting job";
+
+const permit::ApiKeyRead key = client.api_keys().create(reporting);
+std::cout << "created the key " << key.name.value_or(key.id) << " with the access "
+          << key.access_level << '\n';
+```
+
+```text title="Output"
+created the key Reporting job with the access read
+```
+
+:::warning Without `access_level`, the new key has admin access
+If you leave `access_level` out, the key gets `permit::MemberAccessLevel::admin`. If you leave `object_type` out, the key is for one environment.
+:::
+
+### Rotate an API key \{#rotate-an-api-key}
+
+`client.api_keys().rotate_secret()` replaces the secret of a key, revokes the old one, and returns the key with its new secret:
+
+```cpp
+const permit::ApiKeyRead key =
+    client.api_keys().get_environment_key("my-project", "production");
+try {
+  const permit::ApiKeyRead rotated = client.api_keys().rotate_secret(key.id);
+  if (!rotated.secret) throw std::runtime_error("the reply has no secret");
+  save_secret(rotated.secret->reveal());
+  std::cout << "the new secret is saved\n";
+} catch (const permit::RateLimitError&) {
+  std::cout << "the secret is not rotated: try again later\n";
+}
+```
+
+```text title="Output"
+the new secret is saved
+```
+
+`save_secret` is a function of yours that writes the text to your secret manager.
+
+:::warning
+After a rotation, every application and PDP that uses the old secret fails to call Permit until you configure the new one. A `permit::Client` keeps the API key that it was built with, so after you rotate the key of a client, build a new client.
+:::
+
+The SDK sends a rotation once and never repeats it, whatever `ClientOptions::retry` says. After a `permit::ServerError` or a `permit::ConnectionError`, the key can have a new secret that you didn't receive. Read it again with `client.api_keys().get()`, from a client that uses another API key.
+
+## Audit logs \{#audit-logs}
+
+`client.audit_logs()` reads the decisions that PDPs sent to Permit. This code prints the denied permission checks of the tenant `acme-corp` in the last 24 hours, newest first. It also needs the headers `<chrono>`, `<ctime>`, and `<iomanip>`:
+
+```cpp
+permit::AuditLogListOptions denied;
+denied.tenant = "acme-corp";
+denied.decision = false;
+denied.to =
+    std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::system_clock::now());
+denied.from = *denied.to - std::chrono::hours(24);
+
+for (const permit::AuditLogRead& entry : client.audit_logs().all(denied)) {
+  const std::time_t time = std::chrono::system_clock::to_time_t(entry.timestamp);
+  std::cout << std::put_time(std::gmtime(&time), "%FT%TZ") << ' '
+            << entry.user_key.value_or("someone") << " can't " << entry.action.value_or("act")
+            << " on " << entry.resource_type.value_or("a resource") << '\n';
+}
+```
+
+```text title="Output"
+2026-03-04T05:06:07Z jane@permit.io can't delete on document
+```
+
+`permit::AuditLogListOptions` has these filters, next to [`page` and `per_page`](/sdk/cpp/lists-and-pagination#list-options):
+
+| Member | Type | Lists only the decisions |
+| --- | --- | --- |
+| `users` | `std::vector<std::string>` | About these users, by key, email, or name. The API searches for the text, so it can find other users too: `ann@example.com` also finds `joann@example.com`. |
+| `action` | `std::string` | About this action. Use it only for a key without capital letters and hyphens. For another key, the API can return an empty list although there are decisions. |
+| `resources` | `std::vector<std::string>` | About these resource types, such as `document`. The API can't filter by one object. |
+| `tenant` | `std::string` | In this tenant. |
+| `decision` | `bool` | That allowed (`true`) or denied (`false`) the action. |
+| `from`, `to` | `permit::Timestamp` | In this time range. The API takes whole seconds. |
+| `pdp_id` | `std::string` | Of the PDP configuration with this ID. |
+| `query_type` | `permit::AuditLogQueryType` | Of this kind of query. Without it, the list has permission checks only. `permit::AuditLogQueryType::none` lists every kind. |
+
+- **The Permit API serves the first 10,000 logs of a list.** A page after them throws a `permit::ApiError` with status 400. To read more, split the time range with `from` and `to`.
+- **A decision appears some time after the PDP made it.**
+- **Compare the members of each entry** if you need exactly one user or one action, because the API searches for a text.
+
+`client.audit_logs().get()` returns one log by its ID, with the decision log of the policy engine. A log can appear in the list shortly before `get()` finds it, and `get()` then throws a `permit::NotFoundError`. For what the members mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
+
+## Refresh the data of PDPs \{#refresh-pdps}
+
+`client.pdps().refresh()` makes every PDP of the environment read its data again. Use it when data that your policy depends on changed outside Permit, such as in an [external data source](/how-to/manage-data/use-external-data-source). The API key needs write or admin access to the environment:
+
+```cpp
+permit::PdpDataRefreshRequest request;
+request.reason = "the billing data changed";
+try {
+  const permit::PdpDataRefreshResponse refresh = client.pdps().refresh(request);
+  std::cout << "asked " << refresh.pdp_ids.size() << " PDP configurations to refresh\n";
+} catch (const permit::NotFoundError&) {
+  std::cout << "the environment has no PDP configuration\n";
+}
+```
+
+```text title="Output"
+asked 2 PDP configurations to refresh
+```
+
+The call returns when Permit accepts the refresh, not when the PDPs have the data. A permission check right after the call can still use the old data.
+
+To refresh one PDP configuration, pass its ID to `client.pdps().refresh_pdp()`. That call also takes a `shard_id` in the request. `client.pdps().list()` returns the configurations of the environment with their IDs.
+
+## Policy objects as code \{#policy-as-code}
+
+You can keep the roles, resources, and condition sets of an environment in C++ code, and apply them from a CI/CD pipeline. To write resources, use [`client.resources().replace()`](/sdk/cpp/resource/replace). To write many roles with one call, use [`client.roles().bulk_replace()`](/sdk/cpp/bulk-operations#bulk-roles).
+
+### Create condition sets and their rules \{#condition-sets}
+
+Attribute-based access control (ABAC) policies grant permissions with condition sets: a user set matches users by attributes, and a resource set matches resources. A condition set rule grants a permission to a user set on a resource set.
+
+This code creates a user set for users in the finance department and a resource set for internal documents:
+
+```cpp
+permit::ConditionSetCreate finance("finance_team", "Finance team");
+finance.type = permit::ConditionSetType::userset;
+const permit::JsonObject in_finance = {
+    {"user.department", permit::JsonObject{{"equals", "finance"}}}};
+finance.conditions = {{"allOf", permit::JsonArray{in_finance}}};
+client.condition_sets().create(finance);
+
+permit::ConditionSetCreate internal("internal_documents", "Internal documents");
+internal.type = permit::ConditionSetType::resourceset;
+internal.resource_id = "document";
+const permit::JsonObject is_internal = {
+    {"resource.classification", permit::JsonObject{{"equals", "internal"}}}};
+internal.conditions = {{"allOf", permit::JsonArray{is_internal}}};
+client.condition_sets().create(internal);
+std::cout << "created 2 condition sets\n";
+```
+
+```text title="Output"
+created 2 condition sets
+```
+
+The attributes `department` and `classification` must exist on the user and on the resource `document`. Create them with `client.user_attributes()` and `client.resource_attributes()`. This code then lets the user set read the resource set:
+
+```cpp
+const permit::ConditionSetRuleCreate can_read("finance_team", "document:read",
+                                              "internal_documents");
+for (const permit::ConditionSetRuleRead& rule : client.condition_set_rules().create(can_read)) {
+  std::cout << rule.user_set << " gets " << rule.permission << " on " << rule.resource_set << '\n';
+}
+```
+
+```text title="Output"
+finance_team gets document:read on internal_documents
+```
+
+`client.condition_set_rules().remove()` takes a `permit::ConditionSetRuleRemove` with the same three keys and removes the permission.
+
+- **A set without conditions** is refused with status 400. An empty `allOf` or `anyOf` is accepted and excludes nothing: a resource set with no other condition holds every object of its type. Before you build a group from a list, check that the list isn't empty.
+- **Conditions that Permit can't apply.** The API stores some of them without an error. Read the set again with `client.condition_sets().get()`, and look at `render_issue`, which names the problem.
+- **A container PDP is needed** for checks that use condition sets, because the Cloud PDP doesn't evaluate ABAC rules.
+
+:::warning Delete the rules to take access away
+Don't remove the conditions of a set to take the access of its users away. When Permit can't generate the policy of a condition set, PDPs keep the last policy that they received for the set, and the users keep their access. Delete the rules of the set instead.
+:::
+
+For how ABAC policies work, see [Build an ABAC policy](/how-to/build-policies/abac/building-abac-policy).
+
+### Derive a role from a role on a related resource \{#role-derivations}
+
+In relationship-based access control (ReBAC), a role derivation gives users a role on an object through a role on a related object. This code makes each `editor` of a folder an `editor` of the documents in it:
+
+```cpp
+const permit::DerivedRoleRuleCreate from_folder("editor", "folder", "parent");
+client.resource_roles().create_role_derivation("document", "editor", from_folder);
+std::cout << "editors of a folder are editors of its documents\n";
+```
+
+```text title="Output"
+editors of a folder are editors of its documents
+```
+
+The constructor of `permit::DerivedRoleRuleCreate` takes the role on the related resource, the related resource, and the relation that links the two. The resource `document` needs the relation `parent` to `folder`, and both resources need the role. `client.resource_roles().delete_role_derivation()` removes the derivation. See [Role derivation in ReBAC](/how-to/build-policies/rebac/overview#role-derivation).
+
+### Create URL mapping rules \{#proxy-configs}
+
+A proxy config has the rules that map an HTTP method and a URL to an action and a resource. [`client.check_url()`](/sdk/cpp/container-pdp-queries#check-url) evaluates them. This code creates a proxy config with one rule, and without a credential for a backend service:
+
+```cpp
+permit::MappingRule read_document(permit::MappingRuleHttpMethod::get,
+                                  "https://api.example.com/documents/{id}", "document");
+read_document.action = "read";
+
+permit::ProxyConfigCreate documents("documents-api", "Documents API");
+documents.secret = nullptr;
+documents.auth_mechanism = nullptr;
+documents.mapping_rules = {read_document};
+
+const permit::ProxyConfigRead created = client.proxy_configs().create(documents);
+std::cout << created.key << " has " << created.mapping_rules.size() << " mapping rule\n";
+```
+
+```text title="Output"
+documents-api has 1 mapping rule
+```
+
+- **Set `secret` in each `create`.** Assign `nullptr` for a config that only maps URLs, or a credential such as `permit::ProxyConfigSecret::bearer(token)` for the Permit proxy. If you don't set it, the call throws a `std::invalid_argument`.
+- **`create` adds what is missing.** The API creates the resources, actions, and attributes that the rules name and the environment doesn't have. `update` doesn't.
+- **`update` merges the rules.** A rule replaces the one with the same URL and HTTP method, or is added. A rule with `should_delete` removes that rule.
+
+See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check).
+
+### Other policy services \{#other-policy-services}
+
+| Service | Objects |
+| --- | --- |
+| `client.resource_actions()`, `client.resource_action_groups()` | The actions of a resource, and groups of actions. |
+| `client.resource_roles()` | The roles of a resource, their permissions, and [role derivations](#role-derivations). |
+| `client.resource_relations()` | The relations between resources. |
+| `client.resource_attributes()`, [`client.user_attributes()`](/sdk/cpp/user/user-attributes-and-invites) | The attributes that conditions use. |
+| `client.condition_sets()`, `client.condition_set_rules()` | [Condition sets and their rules](#condition-sets). |
+| `client.proxy_configs()` | [URL mapping rules](#proxy-configs). |
+
+For every method of these services, see the [reference of the calls](/sdk/cpp/reference-of-calls).
+
+## Errors of administration calls \{#errors}
+
+| Exception | Cause |
+| --- | --- |
+| `permit::ForbiddenError` | Status 403: the level or the access of the API key is too low, or a [Policy Guard](/sdk/cpp/early-access#policy-guards) protects the object. |
+| `permit::UnauthorizedError` | Status 401: the Permit API doesn't accept the API key, for example after a rotation. |
+| `permit::ConflictError` | Status 409: an object with the same key exists, or a copy has a conflict. |
+| `permit::NotFoundError` | Status 404: the project, environment, or object doesn't exist, or the API key can't read the environment. |
+| `permit::ValidationError` | Status 422: a member isn't valid. `details().errors` names the field. |
+| `std::logic_error` | The call needs an environment, and neither the API key nor the client has one. The SDK sends no request. |
+| `std::invalid_argument` | A key or an ID is blank or has a slash, or a required member is not set. The SDK sends no request. |
+
+`std::invalid_argument` is a `std::logic_error`, so catch it first if you handle both. For all exceptions and the retry rules, see [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries).
+
+## Related pages
+
+- [Bulk operations with the C++ SDK](/sdk/cpp/bulk-operations)
+- [Early access APIs in the C++ SDK](/sdk/cpp/early-access)
+- [Create, copy, and merge environments](/manage-your-account/creating-environments)
+- [Policy life cycle with Permit](/how-to/SDLC/CI-CD)

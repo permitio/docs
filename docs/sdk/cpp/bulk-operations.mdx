@@ -1,0 +1,381 @@
+---
+sidebar_position: 11
+title: Bulk operations with the C++ SDK
+sidebar_label: Bulk operations
+description: "Create, replace, or delete users, tenants, roles, resource instances, role assignments, and relationship tuples in bulk with the C++ SDK, and wait for background tasks."
+---
+
+The bulk methods of the C++ SDK create, replace, or delete many objects in one request to the Permit.io API. This reference is for C++ developers who sync application data into Permit, for example during an initial import. The last section covers background tasks, which the Permit API runs after it answers.
+
+## Bulk methods and their limits \{#limits}
+
+| Method | Effect | Maximum items per call |
+| --- | --- | --- |
+| [`client.users().bulk_create()`](#bulk-users) | Creates users. | 3,000 |
+| [`client.users().bulk_replace()`](#bulk-users) | Creates or updates users. | 3,000 |
+| [`client.users().bulk_delete()`](#bulk-users) | Deletes users. | 3,000 |
+| [`client.tenants().bulk_create()`](#bulk-tenants) | Creates tenants. | 2,000 |
+| [`client.tenants().bulk_delete()`](#bulk-tenants) | Deletes tenants and all their data. | 2,000 |
+| [`client.role_assignments().bulk_assign()`](#bulk-role-assignments) | Assigns roles. | 2,000 |
+| [`client.role_assignments().bulk_unassign()`](#bulk-role-assignments) | Unassigns roles. | 2,000 |
+| [`client.resource_instances().bulk_replace()`](#bulk-resource-instances) | Creates or replaces resource instances. | 1,000 |
+| [`client.resource_instances().bulk_delete()`](#bulk-resource-instances) | Deletes resource instances. | 1,000 |
+| [`client.relationship_tuples().bulk_create()`](#bulk-relationship-tuples) | Creates relationship tuples. | 1,000 |
+| [`client.relationship_tuples().bulk_delete()`](#bulk-relationship-tuples) | Deletes relationship tuples. | 1,000 |
+| [`client.roles().bulk_replace()`](#bulk-roles) | Creates or replaces roles. | 1,000 |
+
+- **The SDK sends all items of a call in one request** and doesn't split them. The Permit API rejects the whole request if it has more items than the limit, and changes nothing.
+- **Each call needs at least one item.** The API answers an empty request with an error, so skip the call when your data is empty.
+- **A bulk call counts toward the [API rate limits](/api/api-with-cli#rate-limiting)** like any other call.
+
+The Permit API defines the limits. See [Bulk limits](/how-to/bulk-operations#bulk-limits).
+
+## Split a large set into several calls \{#split-a-large-set}
+
+This program creates or updates 7,000 users in three requests. Set the environment variable `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it:
+
+```cpp
+#include <algorithm>
+#include <cstddef>
+#include <exception>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include <permit/permit.h>
+
+int main() {
+  constexpr std::size_t most = 3000;
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+
+    std::vector<permit::UserCreate> users;
+    for (int number = 0; number < 7000; ++number) {
+      users.emplace_back("user-" + std::to_string(number));
+    }
+    for (std::size_t start = 0; start < users.size(); start += most) {
+      const auto first = users.begin() + static_cast<std::ptrdiff_t>(start);
+      const auto count = static_cast<std::ptrdiff_t>(std::min(most, users.size() - start));
+      client.users().bulk_replace({first, first + count});
+      std::cout << "replaced " << count << " users\n";
+    }
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The program prints:
+
+```text title="Output"
+replaced 3000 users
+replaced 3000 users
+replaced 1000 users
+```
+
+If the second call fails, the users of the first call stay in Permit. `bulk_replace` updates users that exist, so you can run the whole program again.
+
+The other samples on this page use the `client` of this program.
+
+## Bulk users \{#bulk-users}
+
+`users().bulk_create()` creates users that don't exist. When one of them exists, the call throws a `permit::ConflictError` and creates none. Each `permit::UserCreate` can hold `role_assignments`:
+
+```cpp
+permit::UserRoleCreate editor("editor");
+editor.tenant = "acme-corp";
+
+permit::UserCreate john("john@permit.io");
+john.email = "john@permit.io";
+john.role_assignments = {editor};
+
+permit::UserCreate jane("jane@permit.io");
+jane.email = "jane@permit.io";
+
+try {
+  client.users().bulk_create({john, jane});
+  std::cout << "created 2 users\n";
+} catch (const permit::ConflictError& error) {
+  std::cout << "created none: " << error.what() << '\n';
+}
+```
+
+```text title="Output"
+created 2 users
+```
+
+`users().bulk_replace()` creates the users that the environment doesn't have, and updates the others as [`users().sync()`](/sdk/cpp/user/sync) does. A member that you leave out keeps its stored value, and the call removes no role. New `attributes` replace all stored attributes of the user:
+
+```cpp
+permit::UserCreate john("john@permit.io");
+john.first_name = "John";
+john.attributes = {{"department", "finance"}};
+
+permit::UserCreate jane("jane@permit.io");
+jane.first_name = "Jane";
+
+client.users().bulk_replace({john, jane});
+```
+
+`users().bulk_delete()` takes user keys or IDs, and deletes each user with everything that belongs to the user, such as role assignments. It skips a key that names no user, and the reply doesn't say which keys those were:
+
+```cpp
+client.users().bulk_delete({"john@permit.io", "jane@permit.io"});
+```
+
+## Bulk tenants \{#bulk-tenants}
+
+`tenants().bulk_create()` takes a vector of `permit::TenantCreate`, with the same members as [`tenants().create()`](/sdk/cpp/tenant/create). When one of the tenants exists, the call throws a `permit::ConflictError` and creates none:
+
+```cpp
+permit::TenantCreate acme("acme-corp", "Acme Corp");
+acme.attributes = {{"tier", "gold"}};
+
+client.tenants().bulk_create({acme, permit::TenantCreate("example-corp", "Example Corp")});
+```
+
+`tenants().bulk_delete()` takes tenant keys or IDs, each tenant once. Unlike `users().bulk_delete()`, it throws a `permit::NotFoundError` when a key names no tenant, and deletes none of them.
+
+:::warning
+`tenants().bulk_delete()` removes each tenant and all its data, such as role assignments and resource instances. The C++ SDK has no method to restore a deleted tenant.
+:::
+
+```cpp
+try {
+  client.tenants().bulk_delete({"example-corp", "no-such-tenant"});
+} catch (const permit::NotFoundError&) {
+  std::cout << "a tenant doesn't exist, and none was deleted\n";
+}
+```
+
+```text title="Output"
+a tenant doesn't exist, and none was deleted
+```
+
+After a server error or a lost reply, the SDK sends the request again. If the first request deleted the tenants, the repeated one finds none, and the call throws a `permit::NotFoundError` although the tenants are gone. Before you treat that error as a mistake in your data, list the tenants.
+
+## Bulk role assignments \{#bulk-role-assignments}
+
+`role_assignments().bulk_assign()` assigns roles in a tenant or on a resource instance, and returns the number of role assignments that it created. The constructor of `permit::RoleAssignmentCreate` takes the role first and then the user. This code assigns one role in a tenant, and one role on the document `2026-report`:
+
+```cpp
+permit::RoleAssignmentCreate admin("admin", "john@permit.io");
+admin.tenant = "acme-corp";
+
+permit::RoleAssignmentCreate editor("editor", "jane@permit.io");
+editor.tenant = "acme-corp";
+editor.resource_instance = "document:2026-report";
+
+const permit::BulkRoleAssignmentReport report =
+    client.role_assignments().bulk_assign({admin, editor}, permit::MissingUserPolicy::create);
+std::cout << "created " << report.assignments_created << " role assignments\n";
+```
+
+```text title="Output"
+created 2 role assignments
+```
+
+:::warning Set the resource instance for a role on one object
+A role assignment without `resource_instance` is a role in the whole tenant. If the key of the object comes from a variable, make sure that it has a value. A blank text throws a `std::invalid_argument`, but a member that you don't set is a valid request.
+:::
+
+The second argument, a `permit::MissingUserPolicy`, says what happens to an assignment whose user doesn't exist:
+
+| Value | Effect |
+| --- | --- |
+| `permit::MissingUserPolicy::fail` | The call throws a `permit::NotFoundError` and assigns nothing. This is the default. |
+| `permit::MissingUserPolicy::ignore` | Skips the assignments of the user. The call succeeds, and the report doesn't say which assignments it skipped. |
+| `permit::MissingUserPolicy::create` | Creates the user, and then assigns the role. |
+
+`assignments_created` counts the assignments that are new. An assignment that existed already isn't counted, and neither is one that `ignore` skipped.
+
+`role_assignments().bulk_unassign()` takes a vector of `permit::RoleAssignmentRemove`, whose constructor takes the role, the user, and the tenant:
+
+```cpp
+const permit::BulkRoleUnassignmentReport report = client.role_assignments().bulk_unassign({
+    permit::RoleAssignmentRemove("admin", "john@permit.io", "acme-corp"),
+    permit::RoleAssignmentRemove("viewer", "jane@permit.io", "acme-corp"),
+});
+std::cout << "removed role assignments: " << report.assignments_removed << '\n';
+```
+
+If only John had the role, the code prints:
+
+```text title="Output"
+removed role assignments: 1
+```
+
+The call skips an assignment that doesn't exist. An assignment on a resource instance that doesn't exist in the tenant is different: the call throws a `permit::NotFoundError` and removes nothing. Deleting an instance removes the roles on it, so leave out assignments on deleted instances.
+
+## Bulk resource instances \{#bulk-resource-instances}
+
+`resource_instances().bulk_replace()` creates each instance that the environment doesn't have, and replaces the attributes of each one that it has. The constructor of `permit::ResourceInstanceCreate` takes the key of the instance, the resource, and the tenant. The call takes keys only, and no IDs:
+
+```cpp
+permit::ResourceInstanceCreate report("2026-report", "document", "acme-corp");
+report.attributes = {{"classification", "internal"}};
+
+client.resource_instances().bulk_replace({
+    report,
+    permit::ResourceInstanceCreate("budget", "document", "acme-corp"),
+});
+```
+
+- **An instance loses its stored attributes** if the item leaves `attributes` out. Send every attribute that the instance keeps.
+- **An instance stays in its tenant**, also if the item names another tenant. The call doesn't report it.
+
+`resource_instances().bulk_delete()` names each instance as `type:key`. It skips an instance that doesn't exist, and throws a `permit::NotFoundError` for a resource type that doesn't exist. It also deletes the relationship tuples of each instance and the role assignments on it:
+
+```cpp
+client.resource_instances().bulk_delete({"document:2026-report", "document:budget"});
+```
+
+## Bulk relationship tuples \{#bulk-relationship-tuples}
+
+`relationship_tuples().bulk_create()` links resource instances for relationship-based access control (ReBAC) policies. The constructor of `permit::RelationshipTupleCreate` takes the subject, the relation, and the object. When one tuple isn't valid, for example because its two instances are in different tenants, the call throws and creates none:
+
+```cpp
+permit::RelationshipTupleCreate report("folder:finance", "parent", "document:2026-report");
+report.tenant = "acme-corp";
+permit::RelationshipTupleCreate budget("folder:finance", "parent", "document:budget");
+budget.tenant = "acme-corp";
+
+client.relationship_tuples().bulk_create({report, budget});
+```
+
+`tenant` is required if neither of the two instances exists. The API then creates both in that tenant. A tuple that exists already stays as it is.
+
+`relationship_tuples().bulk_delete()` takes the subject, the relation, and the object of each tuple. It skips a tuple that doesn't exist between two instances that do. It throws a `permit::NotFoundError`, and deletes nothing, when an instance or the relation doesn't exist:
+
+```cpp
+client.relationship_tuples().bulk_delete({
+    permit::RelationshipTupleDelete("folder:finance", "parent", "document:2026-report"),
+});
+```
+
+## Bulk roles \{#bulk-roles}
+
+`roles().bulk_replace()` creates each role that the environment doesn't have, and replaces each one that it has. It takes tenant roles and roles of resources. For a role of a resource, set `resource`, and name the permissions by the action alone:
+
+```cpp
+permit::RoleCreateBulk viewer("viewer", "Viewer");
+viewer.permissions = {"document:read", "folder:read"};
+
+permit::RoleCreateBulk editor("editor", "Editor");
+editor.resource = "document";
+editor.permissions = {"read", "update"};
+
+const permit::RoleCreateBulkOperationResult result =
+    client.roles().bulk_replace({viewer, editor});
+for (const std::string& key : result.created) std::cout << "created " << key << '\n';
+for (const std::string& key : result.updated) std::cout << "replaced " << key << '\n';
+```
+
+If the environment had the tenant role `viewer` already, the code prints:
+
+```text title="Output"
+created document#editor
+replaced viewer
+```
+
+:::warning A role that you replace loses what you leave out
+A role that exists loses its description, its attributes, and its permissions for single actions if the item leaves them out. It keeps the roles that it extends, its derivations, and its action groups. To change one member of a role, use [`roles().update()`](/sdk/cpp/role/update).
+:::
+
+## Results and errors of bulk calls \{#results-and-errors}
+
+Except for the calls for role assignments and roles, a bulk method returns nothing. To confirm what a call changed, read the objects back with a [list method](/sdk/cpp/lists-and-pagination).
+
+A bulk call that ends with one of these exceptions of the Permit API has changed nothing:
+
+| Exception | Cause |
+| --- | --- |
+| `permit::ApiError` with `status()` 400 | The call has no items, or the API rejects one of them, such as a tuple between two tenants. |
+| `permit::ForbiddenError` | Status 403: the call has more items than the limit, or the API key may not make the change. |
+| `permit::NotFoundError` | Status 404: an item names an object that doesn't exist, such as the role of an assignment. |
+| `permit::ConflictError` | Status 409: `bulk_create` got a user or a tenant that exists, or an assignment names an instance of another tenant. |
+| `permit::ValidationError` | Status 422: an item isn't valid. `details().errors` of the exception names the item and the field. |
+
+This code prints which item the API didn't accept:
+
+```cpp
+permit::UserCreate john("john@permit.io");
+permit::UserCreate jane("jane@permit.io");
+jane.email = "not an email";
+try {
+  client.users().bulk_replace({john, jane});
+} catch (const permit::ValidationError& error) {
+  for (const permit::FieldError& field : error.details().errors) {
+    std::cout << field.location << ": " << field.message << '\n';
+  }
+}
+```
+
+```text title="Output"
+body.operations.1.email: value is not a valid email address
+```
+
+### Repeat a bulk call after a failure \{#retries}
+
+After a server error or a lost connection, the SDK repeats a bulk call when that is safe:
+
+| Calls | Repeated after a lost reply, or status 429, 500, 502, 503, or 504 |
+| --- | --- |
+| `users().bulk_create()`, `tenants().bulk_create()` | Only after status 429, because the first request may have created the objects |
+| All other bulk calls | Yes |
+
+After a repeated request, `assignments_created`, `assignments_removed`, and `created` describe the last request only. They leave out what an earlier request changed. For the number of attempts, see [Handle errors and retries with the C++ SDK](/sdk/cpp/errors-and-retries#retries).
+
+### Check a permission after a bulk call \{#check-after-a-bulk-call}
+
+A policy decision point (PDP) gets bulk changes from Permit after the call returns, so a permission check right after a bulk call can miss them. Bulk methods can't wait for the PDP. Called on a service from `wait_for_sync()`, they throw a `std::logic_error` and send nothing. If your next step needs the change in the PDP, use the calls for single objects through a container PDP. See [Write facts through the PDP](/sdk/cpp/container-pdp-queries#facts).
+
+## Wait for a background task \{#background-tasks}
+
+Some operations take longer than one request, so the Permit API runs them as [background tasks](/api/background-tasks). These methods of the C++ SDK return a task:
+
+| Method | Task |
+| --- | --- |
+| [`client.environments().start_copy()`](/sdk/cpp/environment-administration#copy-an-environment) | Copies an environment. `client.environments().get_copy_result()` reads the task again. |
+| [`client.policy_guards().associate_project()`](/sdk/cpp/early-access#policy-guards) | Applies a Policy Guard to a project. |
+| [`client.policy_guards().create_rule()`](/sdk/cpp/early-access#policy-guards) | Applies a Policy Guard rule to the guarded projects. |
+
+Each method takes an optional `wait`, a duration of `std::chrono` of up to 60 seconds. The Permit API holds its answer until the task ends or the wait is over. Without it, the API answers at once. The SDK adds the wait to the time limit of the call, so a wait of 30 seconds doesn't run into `ClientOptions::timeout`.
+
+This code copies the environment `staging` into a new environment, and reads the task until it ends or ten minutes are over. The API key needs access to the project:
+
+```cpp
+permit::EnvironmentCopyTarget target;
+target.new_environment = permit::EnvironmentCreate("qa", "QA");
+
+const permit::EnvironmentsService environments = client.environments();
+const auto end = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+permit::TaskResultEnvironmentRead task =
+    environments.start_copy("my-project", "staging", permit::EnvironmentCopy(target));
+while (task.status == permit::TaskStatus::processing && std::chrono::steady_clock::now() < end) {
+  task = environments.get_copy_result("my-project", "staging", task.task_id,
+                                      std::chrono::seconds(30));
+}
+
+if (task.status == permit::TaskStatus::success) {
+  std::cout << "the copy is done\n";
+} else if (task.status == permit::TaskStatus::processing) {
+  std::cout << "the copy still runs, task " << task.task_id << '\n';
+} else {
+  std::cout << "the copy failed: " << (task.error ? task.error->message : "no reason") << '\n';
+}
+```
+
+```text title="Output"
+the copy is done
+```
+
+A failed task isn't an exception: the call returns a task whose `status` is `permit::TaskStatus::failure`. Compare the status with `success` before you go on, and read the cause from `error`.
+
+## Related pages
+
+- [Perform bulk operations with the Permit API](/how-to/bulk-operations)
+- [Lists and pagination in the C++ SDK](/sdk/cpp/lists-and-pagination)
+- [Sync a user with the C++ SDK](/sdk/cpp/user/sync)
+- [Administer an environment with the C++ SDK](/sdk/cpp/environment-administration)
