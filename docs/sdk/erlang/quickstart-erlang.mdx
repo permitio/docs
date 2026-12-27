@@ -6,8 +6,18 @@ sidebar_class_name: hidden
 
 Connect an Erlang application to Permit.io, sync a user, and call `permitio:check/4` to allow or deny a request. This quickstart is for backend developers who have a Permit.io policy and want to enforce the policy from Erlang or Elixir code. At the end, an Erlang app returns an allow or deny result for each request, and the check appears in the Permit audit log.
 
+You need Erlang/OTP 27.3.4 or later with [rebar3](https://rebar3.org/), or an Elixir version that supports it. The path has these steps:
+
+1. Copy the API key of your environment.
+2. Start a policy decision point (PDP), the service that answers the checks.
+3. Install the SDK, save a user with a role, and check a permission.
+4. Find the check in the audit log.
+5. Run all of it as [one program](#whole-program), in Erlang or in Elixir.
+
 import IntroContent from "@site/docs/getting-started/_quickstart-parts/_quickstart_intro.mdx";
 import ErlangExample from "@site/docs/getting-started/_quickstart-parts/_quickstart_erlang.mdx";
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
 
 <IntroContent />
 
@@ -21,14 +31,156 @@ Open the **[Audit Log](https://app.permit.io/audit-log)** screen in the Permit d
 
 If the check doesn't appear in the audit log, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
 
+## 5. Run the whole program \{#whole-program}
+
+This module does every step in one run: it saves a user, assigns a role, and asks for two decisions. Your environment needs a `document` resource with the action `create`, and a role `admin` that grants `document:create`.
+
+The option `facts_via_pdp` sends the user and the role through the PDP, and `wait_for_sync` waits until the PDP has them, so the check right after sees the role. Both need a container PDP. If you use the Cloud PDP, set `PERMIT_PDP_URL` to `https://cloudpdp.api.permit.io` and remove both options. The first check can then miss the role, so run the program again after a few seconds.
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+1. Save this module in the application from step 3:
+
+   ```erlang title="src/permit_quickstart.erl"
+   -module(permit_quickstart).
+   -export([run/0]).
+
+   run() ->
+       {ok, _} = application:ensure_all_started(permitio),
+       Options = #{facts_via_pdp => true, wait_for_sync => {10_000, fail}},
+       {ok, Permit} = permitio:start_link(Options),
+       John = ~"john@permit.io",
+       maybe
+           {ok, #{user := #{key := Key}}} ?=
+               permitio_users:sync(Permit, #{key => John, email => John}),
+           io:format("saved the user ~ts~n", [Key]),
+           {ok, #{role := Role, tenant := Tenant}} ?=
+               permitio_users:assign_role(Permit, John, #{role => ~"admin", tenant => ~"default"}),
+           io:format("assigned the role ~ts in the tenant ~ts~n", [Role, Tenant]),
+           ask(Permit, John),
+           ask(Permit, ~"jane@permit.io")
+       else
+           {error, #{message := Message}} -> io:format("stopped: ~ts~n", [Message])
+       end,
+       permitio:stop(Permit).
+
+   ask(Permit, User) ->
+       Document = #{type => ~"document", tenant => ~"default"},
+       case permitio:check(Permit, User, ~"create", Document) of
+           {ok, true} -> io:format("~ts may create a document~n", [User]);
+           {ok, false} -> io:format("~ts may not create a document~n", [User]);
+           {error, #{message := Message}} -> io:format("no decision: ~ts~n", [Message])
+       end.
+   ```
+
+2. Run it with your API key in the environment:
+
+   ```bash
+   rebar3 shell --eval "permit_quickstart:run()."
+   ```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+1. Create an application with `mix new my_app`, and add the package to `deps` in `mix.exs`:
+
+   ```elixir title="mix.exs"
+   {:permitio, "~> 1.0"}
+   ```
+
+2. Save this module:
+
+   ```elixir title="lib/permit_quickstart.ex"
+   defmodule PermitQuickstart do
+     def run do
+       options = %{facts_via_pdp: true, wait_for_sync: {10_000, :fail}}
+       {:ok, permit} = :permitio.start_link(options)
+       john = "john@permit.io"
+       admin = %{role: "admin", tenant: "default"}
+
+       with {:ok, %{user: user}} <- :permitio_users.sync(permit, %{key: john, email: john}),
+            IO.puts("saved the user #{user.key}"),
+            {:ok, assigned} <- :permitio_users.assign_role(permit, john, admin) do
+         IO.puts("assigned the role #{assigned.role} in the tenant #{assigned.tenant}")
+         ask(permit, john)
+         ask(permit, "jane@permit.io")
+       else
+         {:error, error} -> IO.puts("stopped: #{error.message}")
+       end
+
+       :permitio.stop(permit)
+     end
+
+     defp ask(permit, user) do
+       case :permitio.check(permit, user, "create", %{type: "document", tenant: "default"}) do
+         {:ok, true} -> IO.puts("#{user} may create a document")
+         {:ok, false} -> IO.puts("#{user} may not create a document")
+         {:error, error} -> IO.puts("no decision: #{error.message}")
+       end
+     end
+   end
+   ```
+
+3. Get the package, and run the module with your API key in the environment:
+
+   ```bash
+   mix deps.get
+   mix run -e "PermitQuickstart.run()"
+   ```
+
+</TabItem>
+</Tabs>
+
+The program prints one line for each step. Jane has no role, so the PDP denies the action:
+
+```text
+saved the user john@permit.io
+assigned the role admin in the tenant default
+john@permit.io may create a document
+jane@permit.io may not create a document
+```
+
+Stop the PDP and run the program again. The first step then fails, and the program ends with this line. It allows nothing without a decision:
+
+```text title="Output without a PDP"
+stopped: replace_user: no reply from the PDP at http://localhost:7766 (connection refused). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+## When the check says no \{#check-says-no}
+
+`{ok, false}` means that the PDP got the check and found no rule that allows it. Open the entry of the check in the audit log first: its [denial code](/how-to/use-audit-logs/types-and-filtering#decision-logs), such as `user_not_synced` or `no_role_in_tenant`, names the cause. These are the usual ones:
+
+1. **The user key.** The check needs the same key that you saved, for example the ID and not the email.
+2. **The tenant.** A role counts only in the tenant where you assigned it. A check without a tenant asks about the tenant `default`.
+3. **The role.** In the Policy Editor, the role needs a check mark for the action on the resource.
+4. **The spelling.** `Create` and `create` are different actions. The PDP denies a check with an action or a resource type that doesn't exist, and the call returns no error.
+5. **The environment.** The container PDP has to run with the API key of the environment in which you saved the user.
+6. **The time.** A change reaches the PDP a moment after the call returns, unless you wait for it as the program above does.
+
+An `{error, Error}` is not a denial: there is no decision. Read `message` in the error, and see [Troubleshoot the Erlang SDK](/sdk/erlang/troubleshooting), which lists the messages with their fixes.
+
 ## Erlang SDK pages by task \{#erlang-sdk-pages}
 
 | Task | Page |
 |---|---|
 | Set URLs, timeouts, the API key scope, certificates, and logging, or use the SDK from Elixir | [Configure the Erlang SDK](/sdk/erlang/configuration) |
+| Check permissions before a handler runs | [Check permissions in Cowboy and Phoenix](/sdk/erlang/web-frameworks) |
 | Check many objects, list a user's permissions, or find who has access | [Permission checks with the Erlang SDK](/sdk/erlang/permission-checks) |
 | Tell a failed check from a denial, and control retries | [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries) |
 | Create users, tenants, roles, and resources from code | [Manage users and roles with the Erlang SDK](/sdk/erlang/users-and-roles) |
+| Save a user when they sign in | [Sync a user with the Erlang SDK](/sdk/erlang/user/sync) |
+| Give a user a role on one object | [Assign a resource role](/sdk/erlang/user/assign-resource-role) |
+| Give a set of users the same access | [Manage groups with the Erlang SDK](/sdk/erlang/groups) |
+| Read every page of a list | [Lists and pagination](/sdk/erlang/lists-and-pagination) |
+| Write many objects in one request | [Bulk operations](/sdk/erlang/bulk-operations) |
+| Use the queries that only a container PDP serves | [Container PDP queries](/sdk/erlang/container-pdp-queries) |
+| Ask for decisions in the format of the OpenID AuthZEN API | [AuthZEN API](/sdk/erlang/authzen) |
+| Manage projects, environments, and API keys, and read audit logs | [Environment administration](/sdk/erlang/environment-administration) |
+| Use access requests, operation approvals, and Policy Guards | [Early access features](/sdk/erlang/early-access) |
+| Test your code without a PDP | [Test code that uses the Erlang SDK](/sdk/erlang/testing) |
+| Find the cause of an error message | [Troubleshoot the Erlang SDK](/sdk/erlang/troubleshooting) |
+| Find the function for an operation | [Reference of calls](/sdk/erlang/reference-of-calls) |
 | Move an application from the `openapi` application | [Upgrade the Erlang SDK to version 1](/sdk/erlang/upgrade-to-v1) |
 
 ## Next steps
