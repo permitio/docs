@@ -1,0 +1,322 @@
+---
+sidebar_position: 9
+title: Use the AuthZEN API with the Erlang SDK
+sidebar_label: AuthZEN API
+description: "Send AuthZEN evaluations, batches of evaluations, and subject, resource, and action searches to a PDP from Erlang and Elixir, and read the limits of each search."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+The module `permitio_authzen` of the Permit.io Erlang SDK asks the policy decision point (PDP) for decisions in the AuthZEN API, the Authorization API 1.0 of the OpenID AuthZEN working group. The PDP evaluates the same policy as for `permitio:check/4`. This reference is for Erlang and Elixir developers whose application already uses AuthZEN's subjects, resources, and actions. For other applications, [`permitio:check/4`](/sdk/erlang/permission-checks#check) needs less code. It describes version 1 of the `permitio` package.
+
+The examples assume a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client). The container PDP and the Cloud PDP both serve every AuthZEN call.
+
+## AuthZEN functions of the SDK \{#functions}
+
+| Function | PDP endpoint | Returns |
+|---|---|---|
+| [`evaluation/2`](#evaluation) | `POST /access/v1/evaluation` | The decision of one evaluation. |
+| [`evaluations/2`](#evaluations) | `POST /access/v1/evaluations` | The decisions of a batch, in the order of the evaluations. |
+| [`search_subjects/4`, `search_subjects/5`](#search-subjects) | `POST /access/v1/search/subject` | The users who can perform an action on a resource. |
+| [`search_resources/4`, `search_resources/5`](#search-resources) | `POST /access/v1/search/resource` | The resource instances on which a user has a role. |
+| [`search_actions/3`, `search_actions/4`](#search-actions) | `POST /access/v1/search/action` | The permissions that a user's resource roles grant. |
+| [`metadata/1`](#metadata) | `GET /.well-known/authzen-configuration` | The URLs of the PDP's AuthZEN endpoints. |
+
+Each search reads every page of the PDP and returns all results in one list. The time limit of the call covers all pages. The last argument of the longer form of a search is a map with the `context` for the policy.
+
+## How AuthZEN fields map to Permit \{#mapping}
+
+| Field | Meaning in Permit |
+|---|---|
+| `type` of a subject | Always `~"user"`. |
+| `id` of a subject | The user key. |
+| `properties` of a subject | `first_name`, `last_name`, and `email` of the user. Every other property is a user attribute. |
+| `type` of a resource | The resource type key. |
+| `id` of a resource | The key of the resource instance. Leave it out to ask about the resource type. |
+| `tenant` of a resource | The tenant key. In AuthZEN, it is the property `tenant` of the resource, and the SDK sends it there. |
+| `properties` of a resource | The resource attributes. They count for this call only. |
+| `action` | The action key, such as `~"read"`. |
+| `context` | The context that the PDP passes to the policy. The SDK merges it with the option `context` of the client. |
+
+:::warning Set the tenant in every AuthZEN evaluation
+The SDK adds no tenant to an AuthZEN request, and the option `default_tenant` of the client doesn't apply to it. When the tenant is missing, a container PDP ignores the user's tenant-level roles, and the Cloud PDP checks the resource in the tenant `default`.
+:::
+
+## Evaluate one request \{#evaluation}
+
+`permitio_authzen:evaluation/2` asks whether a subject can perform an action on a resource. The function in this code allows the request only for the decision `true`. A failed call is an error, and never a decision, so the function denies it:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+may_read(UserId, DocumentId) ->
+    Evaluation = #{
+        subject => #{type => ~"user", id => UserId},
+        action => ~"read",
+        resource => #{type => ~"document", id => DocumentId, tenant => ~"acme-corp"}
+    },
+    case permitio_authzen:evaluation(my_permit, Evaluation) of
+        {ok, #{decision := Decision}} ->
+            Decision;
+        {error, #{message := Message}} ->
+            logger:error("no decision: ~ts", [Message]),
+            false
+    end.
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+require Logger
+
+def may_read?(user_id, document_id) do
+  evaluation = %{
+    subject: %{type: "user", id: user_id},
+    action: "read",
+    resource: %{type: "document", id: document_id, tenant: "acme-corp"}
+  }
+
+  case :permitio_authzen.evaluation(:my_permit, evaluation) do
+    {:ok, %{decision: decision}} ->
+      decision
+
+    {:error, error} ->
+      Logger.error("no decision: #{error.message}")
+      false
+  end
+end
+```
+
+</TabItem>
+</Tabs>
+
+A decision is a map with `decision`, a boolean, and `context`, what the PDP adds to the decision. `context` is `null` when the PDP adds nothing. Otherwise it is a function that returns a map, so that no log shows it.
+
+## Evaluate a batch \{#evaluations}
+
+`permitio_authzen:evaluations/2` sends several evaluations in one request. This code asks whether each of two users can read the same report:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+Report = #{type => ~"document", id => ~"2026-report", tenant => ~"acme-corp"},
+Users = [~"john@permit.io", ~"jane@permit.io"],
+{ok, Decisions} = permitio_authzen:evaluations(my_permit, [
+    #{subject => #{type => ~"user", id => User}, action => ~"read", resource => Report}
+ || User <- Users
+]),
+[
+    io:format("~ts can read the report: ~p~n", [User, Decision])
+ || {User, #{decision := Decision}} <- lists:zip(Users, Decisions)
+].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+report = %{type: "document", id: "2026-report", tenant: "acme-corp"}
+users = ["john@permit.io", "jane@permit.io"]
+
+{:ok, decisions} =
+  :permitio_authzen.evaluations(
+    :my_permit,
+    for user <- users do
+      %{subject: %{type: "user", id: user}, action: "read", resource: report}
+    end
+  )
+
+for {user, %{decision: decision}} <- Enum.zip(users, decisions) do
+  IO.puts("#{user} can read the report: #{decision}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+john@permit.io can read the report: true
+jane@permit.io can read the report: false
+```
+
+- **Every evaluation is complete.** AuthZEN lets a batch have defaults, such as one resource for all evaluations. `evaluations/2` has no defaults, so each map has its own `subject`, `action`, and `resource`, and can have a `context`.
+- **Every evaluation has a decision.** `{ok, Decisions}` always has as many decisions as you sent evaluations. If one evaluation is wrong, or the PDP leaves a decision out, the whole call is an error.
+- **An empty list needs no request.** `evaluations(Client, [])` returns `{ok, []}`.
+
+## Find the users who can act on a resource \{#search-subjects}
+
+`permitio_authzen:search_subjects/4` returns the users who can perform an action on a resource. Name the tenant of the resource, because the PDP finds nobody without it:
+
+```erlang
+Report = #{type => ~"document", id => ~"2026-report", tenant => ~"acme-corp"},
+{ok, Subjects} = permitio_authzen:search_subjects(my_permit, ~"user", ~"read", Report),
+[io:format("~ts~n", [User]) || #{id := User} <- Subjects].
+```
+
+```text
+john@permit.io
+maria@permit.io
+```
+
+A container PDP finds the users whom a role allows. To also find the users whom only an attribute-based access control (ABAC) rule allows, pass `#{context => #{enable_abac_authorized_users => true}}` as the fifth argument. ABAC evaluation takes more PDP resources, so set the flag only on the searches that need it. The Cloud PDP doesn't evaluate ABAC policies.
+
+## Find the resources of a user \{#search-resources}
+
+`permitio_authzen:search_resources/4` returns the resource instances of one type on which a user has a role. The PDP doesn't read the action of the search, so a result isn't a decision. Send the results to `evaluations/2` to keep the ones that the user can act on:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+Jane = #{type => ~"user", id => ~"jane@permit.io"},
+{ok, Found} = permitio_authzen:search_resources(my_permit, Jane, ~"read", ~"document"),
+io:format("Jane has a role on ~b documents~n", [length(Found)]),
+
+{ok, Decisions} = permitio_authzen:evaluations(my_permit, [
+    #{
+        subject => Jane,
+        action => ~"read",
+        resource => Document#{tenant => ~"acme-corp", properties => #{}}
+    }
+ || Document <- Found
+]),
+[
+    io:format("Jane can read ~ts~n", [Id])
+ || {#{id := Id}, #{decision := true}} <- lists:zip(Found, Decisions)
+].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+jane = %{type: "user", id: "jane@permit.io"}
+{:ok, found} = :permitio_authzen.search_resources(:my_permit, jane, "read", "document")
+IO.puts("Jane has a role on #{length(found)} documents")
+
+{:ok, decisions} =
+  :permitio_authzen.evaluations(
+    :my_permit,
+    for document <- found do
+      resource = Map.merge(document, %{tenant: "acme-corp", properties: %{}})
+      %{subject: jane, action: "read", resource: resource}
+    end
+  )
+
+for {%{id: id}, %{decision: true}} <- Enum.zip(found, decisions) do
+  IO.puts("Jane can read #{id}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+Jane has a role on 2 documents
+Jane can read handbook
+```
+
+Two fields of a result need your attention:
+
+- **`tenant`.** A result doesn't name the tenant of the resource instance, and the evaluation needs it. Take the tenant from your own data. If you don't have it, use [`permitio:get_user_permissions/2`](/sdk/erlang/container-pdp-queries#user-permissions), which names the tenant of each object.
+- **`properties`.** A result has the stored attributes of the resource instance, as a function. An evaluation sends them, and in a container PDP they win over the attributes that the instance has by then. The example sets `properties` to an empty map, so the PDP uses its own attributes.
+
+A search of resources doesn't find the documents that only a tenant-level role lets the user read. For those, filter a list of your own records with [`permitio:filter_objects/5`](/sdk/erlang/permission-checks#filter-objects).
+
+## Find the actions of a user \{#search-actions}
+
+`permitio_authzen:search_actions/3` returns the actions that a user's roles on resource instances grant. The PDP names each action as a permission, `<resource_type>:<action>`. Cut the resource type off to get the action key that an evaluation takes:
+
+```erlang
+John = #{type => ~"user", id => ~"john@permit.io"},
+{ok, Permissions} = permitio_authzen:search_actions(my_permit, John, #{type => ~"document"}),
+[io:format("~ts~n", [Action]) || <<"document:", Action/binary>> <- Permissions].
+```
+
+```text
+read
+update
+```
+
+For a whole type, as here, the result has each action that the user can perform on at least one resource instance. Ask `evaluation/2` about an instance before you allow anything on it.
+
+Pass a resource without a `tenant`, because a container PDP can find nothing with one. A search of actions doesn't find what a tenant-level role grants. To list those permissions too, call [`permitio:get_user_permissions/2`](/sdk/erlang/container-pdp-queries#user-permissions).
+
+## Read the AuthZEN metadata of a PDP \{#metadata}
+
+`permitio_authzen:metadata/1` returns the URL of the PDP and of each AuthZEN endpoint, as the PDP names them:
+
+```erlang
+{ok, Metadata} = permitio_authzen:metadata(my_permit),
+[io:format("~ts~n", [Name]) || Name <- lists:sort(maps:keys(Metadata))].
+```
+
+The names of the fields are:
+
+```text
+access_evaluation_endpoint
+access_evaluations_endpoint
+policy_decision_point
+search_action_endpoint
+search_resource_endpoint
+search_subject_endpoint
+```
+
+The PDP builds the URLs from the request, so behind a proxy they can differ from the PDP URL of your client. The SDK doesn't use them: every call goes to the PDP URL that you configure. The Cloud PDP answers this call without checking the API key, so a result doesn't prove that the key is right.
+
+## Limits of the AuthZEN API \{#limits}
+
+| Function | Limit | What to do |
+|---|---|---|
+| `search_subjects` | The PDP finds only users, whatever the subject type is. | Pass `~"user"`. |
+| `search_subjects` | A container PDP leaves out the users whom only an ABAC rule allows. | Set the context flag `enable_abac_authorized_users`. |
+| `search_resources` | The action isn't read: the result has every instance on which the user has a role. | Send the results to `evaluations/2`. |
+| `search_resources`, `search_actions` | What a tenant-level role grants isn't found. | Call `permitio:get_user_permissions/2`, or filter your own records with `permitio:filter_objects/5`. |
+| `search_actions` | With a tenant in the resource, a container PDP can find nothing. | Leave the tenant out of this search. |
+
+For the searches of Permit Nexus PDP, see [AuthZen search on Nexus PDP](/concepts/pdp/nexus-pdp-feature-parity#authzen-search). The Cloud PDP limits the request rate of the AuthZEN endpoints. See [Cloud PDP rate limits](/concepts/pdp/cloud-pdp-capabilities#rate-limits).
+
+## Errors of AuthZEN calls \{#errors}
+
+Each function returns a failure as `{error, Error}`, and no result with it:
+
+- **A missing value.** A subject without an `id`, a resource without a `type`, or an evaluation without an `action` returns an error of the kind `invalid_argument`. The SDK sends no request.
+- **A tenant in the properties.** The property `tenant` of a resource also returns `invalid_argument`. Use the field `tenant`.
+- **An error status.** The kind says which one, such as `unauthorized` or `forbidden` when the PDP doesn't accept the API key.
+- **A reply without a decision.** A reply with the status `200` that doesn't hold the decisions or the results returns an error of the kind `unexpected_response`.
+
+This code shows the first two errors:
+
+```erlang
+John = #{type => ~"user", id => ~"john@permit.io"},
+Resources = [
+    #{id => ~"2026-report", tenant => ~"acme-corp"},
+    #{type => ~"document", properties => #{tenant => ~"acme-corp"}}
+],
+[
+    begin
+        Evaluation = #{subject => John, action => ~"read", resource => Resource},
+        {error, #{message := Message}} = permitio_authzen:evaluation(my_permit, Evaluation),
+        io:format("~ts~n", [Message])
+    end
+ || Resource <- Resources
+].
+```
+
+```text
+authzen_evaluation: evaluation.resource needs the field type
+authzen_evaluation: evaluation.resource.properties has a tenant. Use the field tenant
+```
+
+See [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Related pages
+
+- [Query a container PDP with the Erlang SDK](/sdk/erlang/container-pdp-queries)
+- [Permission checks with the Erlang SDK](/sdk/erlang/permission-checks)
+- [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/)
+- [`permitio_authzen` in the API reference](https://permitio.hexdocs.pm/permitio_authzen.html)
