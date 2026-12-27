@@ -1,0 +1,298 @@
+---
+sidebar_position: 15
+title: Troubleshoot the PHP SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of a denied check, an unreachable PDP, a refused API key, or an exception of the PHP SDK, with the messages that you see and what to do about each one."
+---
+
+Find the cause of an error or an unexpected decision in PHP code that uses Permit.io. This page is for PHP developers who see a message of the SDK or a wrong answer from a permission check. It describes version 1 of the `permitio/permit-php` package.
+
+The examples assume an initialized `Permit` client in `$permit`, as set up in [Check permissions with the PHP SDK](/sdk/php/quickstart-php).
+
+## Find your problem \{#find}
+
+| What you see | Go to |
+|---|---|
+| Composer doesn't install the package, or PHP doesn't find the class. | [Installation](#installation) |
+| `new Permit()` throws. | [The client can't be created](#client) |
+| A check returns `false`, and you expect `true`. | [A check returns false](#denied) |
+| A check returns `true`, and you expect `false`. | [A check returns true](#allowed) |
+| `no reply from the PDP`, or `no complete reply from the PDP` | [The PDP doesn't answer](#no-reply) |
+| Status 401 or 403 | [The API key is refused](#api-key) |
+| `Only the PDP container serves this call` | [The call needs a container PDP](#container-only) |
+| `unexpected reply` | [The reply isn't a decision](#unexpected-reply) |
+| Status 404, 409, 422, 424, or 429 | [The Permit API refuses a request](#api-errors) |
+| An `\InvalidArgumentException`, a `\TypeError`, or a `\LogicException` | [A mistake in the call](#arguments) |
+| A write worked, and the next check doesn't see it. | [A check doesn't see a change](#stale) |
+| Checks are slow. | [Checks are slow](#slow) |
+
+Each message of a `PermitException` starts with the name of the operation, such as `check` or `get_user`. The operation isn't always the method that you called. For example, the first call to the Permit API reads the scope of the API key, and its failure starts with `get_api_key_scope`.
+
+## Installation \{#installation}
+
+The package needs PHP 8.3 or later, a 64-bit PHP, and the extensions `curl` and `json`.
+
+| Message | Cause | What to do |
+|---|---|---|
+| `Cannot use permitio/permit-php's latest version 1.0.0 as it requires php ^8.3 which is not satisfied by your platform.` | The PHP that runs Composer is older than 8.3, or `config.platform.php` in `composer.json` names an older version. | Run `php -v`. Update PHP, or correct `config.platform`. |
+| `Cannot use permitio/permit-php's latest version 1.0.0 as it requires ext-curl * which is missing from your platform.` | PHP runs without the extension `curl`. | Install the extension, such as with `apt install php-curl` on Debian and Ubuntu. `php -m` lists the extensions. |
+| `Class "Permit\Permit" not found` | Your script doesn't load the autoloader of Composer, or the package isn't installed. | Add `require __DIR__ . '/vendor/autoload.php';`, and run `composer install`. |
+
+The command line and PHP-FPM can use different versions of PHP with different extensions. Compare `php -v` with the output of `phpinfo()` in a web request.
+
+## The client can't be created \{#client}
+
+`new Permit()` sends no request. It throws an `\InvalidArgumentException` when it can't use a setting:
+
+| Message | What to do |
+|---|---|
+| `There is no API key. Pass apiKey, or set PERMIT_API_KEY.` | Set the variable, or pass the key. If you did set it, see [The client doesn't see an environment variable](#environment-variables). |
+| `apiKey is empty, or has a character that a header cannot hold, such as a space or a line break.` | Remove the space or line break. A key that your code reads from a file often ends with a line break: use `trim()`. |
+| `pdpUrl is not a URL that this client can use. It needs http or https and a host. It can have a port and a path, and no user, password, query, fragment or space.` | Write the complete URL, such as `http://localhost:7766` and not `localhost:7766`. The same rule applies to `apiUrl`. |
+| `caFile is not a file that this process can read.` | Correct the path, and give the user of the PHP process the right to read the file. |
+| `waitForSync needs factsViaPdp, because only the PDP container waits.` | Set `factsViaPdp: true`, or leave out `waitForSync`. |
+| `timeout is not a finite number above 0.` | Give the timeout in seconds, such as `2.5`. |
+| `retries is not between 0 and 10.` | Choose a smaller number of retries. |
+
+### The client doesn't see an environment variable \{#environment-variables}
+
+The client reads `PERMIT_API_KEY`, `PERMIT_PDP_URL`, and `PERMIT_API_URL` with `getenv()`. An empty variable counts as not set. This script shows what the client sees, without the key itself:
+
+```php
+foreach (['PERMIT_API_KEY', 'PERMIT_PDP_URL', 'PERMIT_API_URL'] as $name) {
+    $value = getenv($name);
+    echo $name, ': ', $value === false ? 'not set' : strlen($value) . ' characters', "\n";
+}
+```
+
+Run it where the problem is, for example in a web request:
+
+```text
+PERMIT_API_KEY: 15 characters
+PERMIT_PDP_URL: 22 characters
+PERMIT_API_URL: not set
+```
+
+- **Symfony** puts the values of a `.env` file into `$_ENV` and `$_SERVER`, where `getenv()` doesn't find them. Pass them to the client in `config/services.yaml`. See [Register the client in Symfony](/sdk/php/web-frameworks#symfony-client).
+- **Laravel** doesn't load the `.env` file after `php artisan config:cache`. Read the values in `config/services.php`, and run the command again after each change. See [Register the client in Laravel](/sdk/php/web-frameworks#laravel-client).
+- **PHP-FPM** hides the variables of its container by default. Name them in the settings of the pool, such as `env[PERMIT_PDP_URL] = $PERMIT_PDP_URL`.
+
+Without `PERMIT_PDP_URL`, the client uses `http://localhost:7766`. In a container, that address is the container of your application and not the PDP.
+
+## A check returns false \{#denied}
+
+`false` is an answer of the PDP and not an error. The PDP denies what no role and no rule allows, so a typing error in an action, a resource type, or a tenant gives `false` too.
+
+Compare what Permit has stored with what the PDP knows. Use the values of the check that fails:
+
+```php
+$user = 'jane@permit.io';
+
+foreach ($permit->users()->getAssignedRoles($user) as $assignment) {
+    echo "Permit: {$assignment->role} in {$assignment->tenant}\n";
+}
+foreach ($permit->getUserPermissions($user) as $object => $entry) {
+    echo "PDP: {$object} allows ", implode(', ', $entry->permissions), "\n";
+}
+```
+
+For a user who has the role `viewer` in one tenant, it prints:
+
+```text
+Permit: viewer in acme-corp
+PDP: __tenant:acme-corp allows document:read
+```
+
+Read the output from top to bottom:
+
+| Output | Cause | What to do |
+|---|---|---|
+| `getAssignedRoles()` throws a `NotFoundException`. | Permit has no user with this key. | [Sync the user](/sdk/php/user/sync). Send the same key in the check, such as the email in both places. |
+| No line starts with `Permit:`. | The user has no role. | [Assign a role](/sdk/php/user/assign-role). |
+| The `Permit:` line names another tenant. | The check asks about a tenant in which the user has no role. Without `tenant:`, a check asks about the tenant `default`. | Pass the tenant: `new CheckResource('document', tenant: 'acme-corp')`. |
+| The `Permit:` line is right, and no `PDP:` line matches it. | The PDP hasn't got the change yet, or it runs with the API key of another environment. | Wait a few seconds and run the script again. Then compare the `PDP_API_KEY` of the container with the key of the client. |
+| The `PDP:` line doesn't have the action. | The role doesn't have the permission, or the check spells the action in another way. Keys are case-sensitive. | Correct the role in the Policy Editor, or the action in your code. |
+| The `PDP:` line names one object, such as `document:report-7`. | The user has a role on that object only. | Pass the key of the object: `new CheckResource('document', 'report-7', tenant: 'acme-corp')`. |
+
+Two more causes don't show in this output:
+
+- **ABAC rules on the Cloud PDP.** The Cloud PDP doesn't evaluate attribute-based access control (ABAC) rules, and returns `false` without an exception. Use a container PDP. See [Container PDP and Cloud PDP](/sdk/php/configuration#pdp).
+- **ABAC attributes.** A rule compares the attributes that Permit has stored for the user and the resource with those that the check sends. A number in a rule doesn't match a text such as `'3'`.
+
+The [Audit Log](https://app.permit.io/audit-log) screen of the Permit dashboard shows each check that reached the PDP, with a code for the cause of a denial. See [Denial codes in decision logs](/how-to/use-audit-logs/types-and-filtering#decision-logs). If the check isn't there, see [Troubleshoot missing audit logs](/how-to/use-audit-logs/troubleshooting).
+
+## A check returns true \{#allowed}
+
+| Cause | What to do |
+|---|---|
+| Another role of the user allows the action, for example a role in the tenant or in a [group](/sdk/php/groups). | Run the script in [A check returns false](#denied), and look at all the roles. |
+| The check has no key, so it asks about the resource type and not about the object. | Pass the key as the second argument of `new CheckResource()`. |
+| The check has no tenant, so it asks about the tenant `default`. | Pass `tenant:`, or create the client with [`defaultTenant: null`](/sdk/php/configuration#default-tenant), which makes a missing tenant an error. |
+| The code reads the tenant from the request, and the visitor sent a tenant in which they have a role. The PDP doesn't compare the tenant with the stored object. | Take the tenant from your own data. |
+| The check sends attributes that come from the visitor. They take precedence over the stored attributes. | Send only attributes that your application knows to be true. |
+
+Two mistakes in PHP code also look like an allowed check, because PHP takes every array with entries and every object for true:
+
+```php
+use Permit\CheckRequest;
+
+$checks = [new CheckRequest('jane@permit.io', 'delete', 'document')];
+$decisions = $permit->bulkCheck($checks);
+
+echo $decisions ? "wrong: the array has an entry\n" : '';
+echo $decisions[0] ? "allowed\n" : "denied\n";
+```
+
+```text
+wrong: the array has an entry
+denied
+```
+
+The same applies to an [AuthZEN decision](/sdk/php/authzen): write `if ($decision->allowed)`, and not `if ($decision)`.
+
+## The PDP doesn't answer \{#no-reply}
+
+A `ConnectionException` means that there is no decision. The message has the address, and the cause in parentheses:
+
+```text
+check: no reply from the PDP at http://localhost:7766 (Failed to connect to 127.0.0.1 port 7766 after 0 ms: Could not connect to server). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+```
+
+| In the message | Cause | What to do |
+|---|---|---|
+| `Could not connect to server` | Nothing listens on this address. | Run `docker ps` to see if the PDP runs, and compare the port. The usual command maps port 7766 of your machine to port 7000 of the container. See [Run the PDP](/overview/run-pdp). |
+| `localhost`, and your application runs in a container | `localhost` is the container of your application. | Use the name of the PDP service, such as `http://pdp:7000` in Docker Compose. |
+| `Could not resolve host` | The name of the host is wrong, or this machine can't look it up. | Correct the PDP URL. |
+| `wrong version number` | The URL has `https`, and the PDP speaks `http`. | Write `http://` in the PDP URL. |
+| `certificate` | The client doesn't trust the certificate of the server. | Give the client your certificate authority. See [Proxies and certificates](/sdk/php/configuration#proxies). |
+| `no complete reply from the PDP at … within 2000 ms` | The PDP accepted the request and didn't answer in time. The class is `TimeoutException`. | Look at the load and the logs of the PDP. To change the limit, see [Timeouts](/sdk/php/configuration#timeouts). |
+
+To ask the PDP without your application, open its health endpoint from the same machine or container:
+
+```bash
+curl -i http://localhost:7766/healthy
+```
+
+A PDP that works answers with status 200. For the health endpoints, see [Deploy the PDP to production](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints).
+
+When the message says `no reply from the Permit API`, the machine can't reach `https://api.permit.io`. Check the firewall and the [proxy settings](/sdk/php/configuration#proxies).
+
+## The API key is refused \{#api-key}
+
+| Message | Cause | What to do |
+|---|---|---|
+| `check: status 401: …` or `check: status 403: …`, with `Check that the PDP runs with the same API key as this client` | A container PDP accepts only the API key that it runs with. | Give the client the value of the container's `PDP_API_KEY`. |
+| Status 401 from another operation, such as `get_user` | The Permit API doesn't know the API key, for example because somebody rotated or deleted it. | Copy the key again. See [Get your API key](/overview/get-api-key). |
+| Status 403 from another operation | The API key isn't allowed to do this, for example because the object is in another project, or a limit is reached. | Read `$detail` of the exception. See [API key levels](/sdk/php/environment-administration#api-key-levels). |
+
+To see whether two API keys belong to the same environment, print the scope of each one and compare:
+
+```php
+$scope = $permit->getScope();
+echo "project {$scope->project}\nenvironment {$scope->environment}\n";
+```
+
+The output has the IDs of the project and the environment:
+
+```text
+project 405d8375-3514-403b-8c43-83ae74cfe0e9
+environment 40ef0e48-a11f-4963-a229-e396c9f7e7c4
+```
+
+A project or an organization API key names no environment. A call that needs one throws this `\InvalidArgumentException`:
+
+```text
+list_roles needs the environment, and neither the API key nor the scope of this client has one. Use withScope to choose it.
+```
+
+Choose the environment with `scope`, as in [API key levels and scope](/sdk/php/configuration#scope).
+
+## The call needs a container PDP \{#container-only}
+
+```text
+check_url: status 404. Only the PDP container serves this call. The cloud PDP does not
+```
+
+The PDP URL is that of the Cloud PDP, and the call needs a container that you run. See the [list of these calls](/sdk/php/container-pdp-queries#pdp-support). To find the tenants in which a user can do something, `$permit->getUserPermissions()` without the argument `tenants` works on the Cloud PDP too.
+
+## The reply isn't a decision \{#unexpected-reply}
+
+An `UnexpectedResponseException` means that something answered with a status from 200 to 399, and the SDK can't use the reply. The end of the message says why:
+
+| End of the message | Cause | What to do |
+|---|---|---|
+| `reply.allow is missing` | The address belongs to another server, or a proxy changed the reply. | Open the PDP URL in a browser or with `curl`. |
+| `a redirect, which the client does not follow` | The server sends the client to another address, for example from `http` to `https`. | Set the final address as the PDP URL. |
+| `the reply has 0 decisions for 1 checks. …` | A container older than 0.9.0 answers so until its policy is loaded. | Update the container, and send traffic to it only when it is ready. |
+
+## The Permit API refuses a request \{#api-errors}
+
+| Status and class | Message, for example | What to do |
+|---|---|---|
+| 404, `NotFoundException` | `get_user: status 404 NOT_FOUND: The requested data could not be found. User 'nobody@permit.io' not found.` | The message names the object that is missing. In `assignRole()`, it can be the user, the role, or the tenant. Create it first. |
+| 409, `ConflictException` | `create_user: status 409 DUPLICATE_ENTITY: The object already exists: a user with this key is already in the environment.` | For users, call `sync()`, which creates or updates. For other objects, catch the exception and update the object. |
+| 422, `ValidationException` | `create_user: status 422: body.email: value is not a valid email address: …` | Correct the field that the message names. `$errors` has the list of fields. |
+| 424, `ApiException` | `assign_role_to_user: status 424 …: … Permit made the change, and it did not reach the PDP within the wait` | Don't send the write again. Permit has stored it. Wait longer, or check later. See [Facts through the PDP](/sdk/php/configuration#facts-via-pdp). |
+| 429, `RateLimitedException` | `get_user: status 429 TOO_MANY_REQUESTS: Too many requests` | Send fewer requests: use the [bulk calls](/sdk/php/bulk-operations), and wait the seconds in `$retryAfter`. See [Rate limiting](/api/api-with-cli#rate-limiting). |
+
+For every exception and what the client sends again by itself, see [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+
+## A mistake in the call \{#arguments}
+
+These exceptions aren't a `PermitException`, because the client found the mistake before it sent a request. Correct the code, and don't catch them:
+
+| Message | Cause |
+|---|---|
+| `user key is blank.` | The key is empty or has only spaces, for example because nobody is signed in. |
+| `tenant is blank.` | The tenant is empty. Leave out the argument to use the default tenant. |
+| `The resource has no tenant, and the client has no default tenant. Give the tenant to new CheckResource().` | The client has `defaultTenant: null`, and the check names no tenant. |
+| `Argument #3 ($tenant) must be of type Permit\NotSet\|string, null given` | A variable is null, for example because a lookup found nothing. The client refuses null, because the check would otherwise ask about something else. |
+| `The resource type has a colon. Give the key as its own argument, or use CheckResource::of() for a text such as document:budget.` | `new CheckResource('document:report-7')` has the key in the type. Write `new CheckResource('document', 'report-7')`. |
+| `user key is the text form of a model. Pass the key that the model has.` | The code passes an object, such as a `UserRead`, where a key belongs. Pass `$user->key`, and start the file with `declare(strict_types=1);`. |
+| `tenants is an empty list, which names nothing to look for. Leave it out to get all.` | A filter has no entries. If it is empty because the user may see nothing, don't call the method. |
+| `context is a list. Give each value a name.` | A context or the attributes are a list. Write `['ip' => '192.0.2.7']`. |
+| `get_user: user_id has a slash, which this client does not send.` | The key is part of the URL of the request, and a slash can't be sent there. Use keys without a slash. |
+| `page is below 1.` | The first page has the number 1. |
+
+A `\LogicException` is about the client itself:
+
+| Message | Cause |
+|---|---|
+| `The Permit client is closed.` | The code called `$permit->close()` before, perhaps on a client that other code shares. |
+| `A Permit client cannot be serialized. Create one where it is used.` | The client is in the data of a queued job, a session, or a cache. Get it where the job runs. |
+| `Only the PDP container waits for the sync. Set factsViaPdp in the options of the client.` | `waitForSync()` needs a client with `factsViaPdp: true`. |
+| `get_user cannot use the scope of withScope, because facts go through the PDP, …` | Facts through the PDP act on the environment of the PDP. Use a client without `factsViaPdp` for another environment. |
+
+## A check doesn't see a change \{#stale}
+
+Permit stores a write first, and sends it to the PDP afterwards. A check directly after the write can get the old decision.
+
+- **In a web application,** this is seldom a problem, because the next request comes later.
+- **In a script or a test,** send the writes through the PDP and wait for them. See [Facts through the PDP](/sdk/php/configuration#facts-via-pdp).
+- **If the change never arrives,** the PDP runs with the API key of another environment, or it can't reach Permit. Look at the logs of the container.
+
+## Checks are slow \{#slow}
+
+| Cause | What to do |
+|---|---|
+| The code sends one check for each row of a list. | Send them in one request with [`bulkCheck()`](/sdk/php/permission-checks#bulk-check) or [`filterObjects()`](/sdk/php/permission-checks#filter-objects). |
+| The PDP is far away from the application. | Run a container PDP next to the application. |
+| The code creates a client for each check. | Create one client and share it. The client keeps its connections open. |
+| Each web request in PHP-FPM opens a connection. | See [Settings for PHP-FPM](/sdk/php/web-frameworks#php-fpm). |
+| The first attempt fails, and the client sends the request again. | Turn on the [log of the client](/sdk/php/configuration#logging). Each attempt is one line with its status and duration. |
+
+## Ask for help \{#support}
+
+Ask in the [Permit Slack community](https://io.permit.io/slack), or email [support@permit.io](mailto:support@permit.io). Send this information, and never an API key:
+
+- The version of the SDK, which `echo Permit::VERSION;` prints, and the output of `php -v`
+- The message and the class of the exception
+- The request ID, which is in the message of an `ApiException` and in `$requestId`
+- For a decision, the user, action, resource, and tenant of the check, and its time
+
+## Related pages
+
+- [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries)
+- [Configure the PHP SDK](/sdk/php/configuration)
+- [Test code that uses the PHP SDK](/sdk/php/testing)
+- [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering)
