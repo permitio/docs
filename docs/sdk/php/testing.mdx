@@ -84,7 +84,7 @@ final readonly class PermitReportAccess implements ReportAccess
 }
 ```
 
-The code of your application depends on the interface. This class returns the status and the text of a page:
+The code of your application depends on the interface. This class returns the status and the text of a page. `TENANTS` stands for your database. Always take the tenant from the stored report, and not from the request, because the PDP doesn't compare the two:
 
 ```php title="src/ReportPage.php"
 <?php
@@ -93,13 +93,18 @@ namespace App;
 
 final readonly class ReportPage
 {
+    private const array TENANTS = ['report-7' => 'acme-corp', 'report-8' => 'globex'];
+
     public function __construct(private ReportAccess $access) {}
 
     /** @return array{int, string} */
     public function show(string $user, string $report): array
     {
+        if (!isset(self::TENANTS[$report])) {
+            return [404, 'There is no such report.'];
+        }
         try {
-            $isAllowed = $this->access->mayRead($user, $report, 'acme-corp');
+            $isAllowed = $this->access->mayRead($user, $report, self::TENANTS[$report]);
         } catch (AccessUnavailable) {
             return [503, 'Try again later.'];
         }
@@ -109,7 +114,7 @@ final readonly class ReportPage
 }
 ```
 
-The tests use another implementation, which answers from a list:
+The tests use another implementation, which answers from a list for each tenant:
 
 ```php title="tests/FakeReportAccess.php"
 <?php
@@ -120,7 +125,7 @@ use App\{AccessUnavailable, ReportAccess};
 
 final readonly class FakeReportAccess implements ReportAccess
 {
-    /** @param list<string> $readers The users who can read every report. */
+    /** @param array<string, list<string>> $readers For each tenant, the users who can read its reports. */
     public function __construct(private array $readers = [], private bool $isDown = false) {}
 
     public function mayRead(string $user, string $report, string $tenant): bool
@@ -129,12 +134,12 @@ final readonly class FakeReportAccess implements ReportAccess
             throw new AccessUnavailable('The PDP of this test is down.');
         }
 
-        return in_array($user, $this->readers, true);
+        return in_array($user, $this->readers[$tenant] ?? [], true);
     }
 }
 ```
 
-A fake without readers denies everybody, so a test that forgets to name a reader fails and doesn't pass by accident:
+A fake without readers denies everybody, so a test that forgets to name a reader fails and doesn't pass by accident. The fake looks at the tenant too, so a report of another tenant is denied:
 
 ```php title="tests/ReportPageTest.php"
 <?php
@@ -147,17 +152,18 @@ use PHPUnit\Framework\TestCase;
 
 final class ReportPageTest extends TestCase
 {
-    #[TestWith(['john@permit.io', false, 200])]
-    #[TestWith(['jane@permit.io', false, 403])]
-    #[TestWith(['john@permit.io', true, 503])]
-    public function testShow(string $user, bool $isDown, int $expected): void
+    #[TestWith(['john@permit.io', 'report-7', false, 200])]
+    #[TestWith(['jane@permit.io', 'report-7', false, 403])]
+    #[TestWith(['john@permit.io', 'report-8', false, 403])]
+    #[TestWith(['john@permit.io', 'unknown', false, 404])]
+    #[TestWith(['john@permit.io', 'report-7', true, 503])]
+    public function testShow(string $user, string $report, bool $isDown, int $expected): void
     {
-        $page = new ReportPage(new FakeReportAccess(['john@permit.io'], $isDown));
-
-        [$status, $text] = $page->show($user, 'report-7');
+        $access = new FakeReportAccess(['acme-corp' => ['john@permit.io']], $isDown);
+        [$status, $text] = (new ReportPage($access))->show($user, $report);
 
         self::assertSame($expected, $status);
-        self::assertSame($expected === 200, str_contains($text, 'Text of report-7'));
+        self::assertSame($expected === 200, str_contains($text, "Text of $report"));
     }
 }
 ```
@@ -171,7 +177,7 @@ vendor/bin/phpunit tests/ReportPageTest.php
 The end of the output:
 
 ```text
-OK (3 tests, 6 assertions)
+OK (5 tests, 10 assertions)
 ```
 
 ## Let a local server stand in for the PDP \{#stub-pdp}
@@ -297,7 +303,7 @@ vendor/bin/phpunit tests
 The end of the output:
 
 ```text
-OK (6 tests, 11 assertions)
+OK (8 tests, 15 assertions)
 ```
 
 - **The API key.** `new Permit()` needs an API key, and any text does. The server of this sample doesn't look at it.
@@ -347,7 +353,7 @@ The [Laravel sample](/sdk/php/web-frameworks#laravel) reads the PDP URL from the
 
 Write `server` and not `env`. A variable that your shell exports wins over an `env` element, and your tests would then use your real API key.
 
-Let the server stand in for the PDP, and test each guarded route as an allowed user, as a denied user, and without a PDP. For this test, give the server another rule: it allows the user `john@permit.io` the action `create` on the type `document`, and nothing else.
+Let the server stand in for the PDP, and test each guarded route as an allowed user, as a denied user, and without a PDP. For this test, give the server another rule: it allows the user `john@permit.io` the action `create` on the type `document` in the tenant `default`, and nothing else.
 
 ```php title="tests/Feature/CreateDocumentTest.php"
 public function test_only_a_user_with_the_permission_creates_a_document(): void
@@ -369,7 +375,7 @@ public function test_nobody_creates_a_document_without_a_pdp(): void
 }
 ```
 
-`forgetInstance()` makes Laravel create the client again, with the changed URL. If your code has its own interface, as in [Put your question behind an interface](#fake), give the application the fake instead: `$this->app->instance(ReportAccess::class, new FakeReportAccess(['john@permit.io']))`.
+`forgetInstance()` makes Laravel create the client again, with the changed URL. If your code has its own interface, as in [Put your question behind an interface](#fake), give the application the fake instead: `$this->app->instance(ReportAccess::class, new FakeReportAccess(['acme-corp' => ['john@permit.io']]))`.
 
 ## Test a Symfony application \{#symfony}
 
@@ -410,7 +416,7 @@ when@test:
     services:
         App\ReportAccess:
             class: App\Tests\FakeReportAccess
-            arguments: [['john@permit.io']]
+            arguments: [{ acme-corp: ['john@permit.io'] }]
 ```
 
 ## Test code that writes to Permit \{#writes}
