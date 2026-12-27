@@ -1,0 +1,370 @@
+---
+sidebar_position: 1.4
+title: Upgrade the .NET SDK from v1 to v2
+sidebar_label: Upgrade from v1
+description: "Move a .NET application from version 1 to version 2 of the Permit package: the steps, the changes the compiler doesn't report, and a table of the common calls."
+---
+
+Version 2 of the Permit.io .NET SDK is a client with different names for most types and methods. This page is for .NET developers whose application uses version 1 of the NuGet package `Permit`. It covers the steps of the upgrade, the changes that the compiler doesn't report, and the version 2 replacement of the common version 1 calls. The [migration guide](https://github.com/permitio/permit-dotnet/blob/main/MIGRATION.md) in the SDK repository lists every change.
+
+| | Version 1 | Version 2 |
+|---|---|---|
+| Package | `Permit` | `Permit` |
+| .NET version | .NET 8 or later | .NET 10 or later |
+| Namespaces | `PermitSDK`, `PermitSDK.Models`, `PermitSDK.OpenAPI.Models` | `PermitSDK` for the client and the checks, `PermitSDK.Api` for the models of the Permit API |
+| JSON library | Newtonsoft.Json | System.Text.Json |
+| Logging | The console | The `ILoggerFactory` of your application |
+
+Both versions are the same package, so a project can't use them side by side.
+
+## Upgrade an application \{#upgrade}
+
+1. Update to version 1.9.0, the last version 1 release, and follow "Before you update" in the [changelog](https://github.com/permitio/permit-dotnet/blob/main/CHANGELOG.md):
+
+   ```bash
+   dotnet add package Permit --version 1.9.0
+   ```
+
+2. Set the `TargetFramework` of your project to `net10.0` or later. Make sure that the application builds and passes its tests, and commit that state.
+3. Go through [Changes that the compiler doesn't report](#silent-changes). Some of them decide who gets access, and you can search for the old names before you replace them.
+4. Install version 2:
+
+   ```bash
+   dotnet add package Permit
+   ```
+
+5. Run `dotnet build`, and fix each error with [Version 1 calls and their version 2 replacements](#calls).
+6. Run your tests, and [check the result](#verify).
+
+If the application uses the `PermitSDK.AspNet` package, replace it with an authorization handler. See [Move from PermitSDK.AspNet](/sdk/dotnet/aspnet-core#move-from-permitsdk-aspnet).
+
+To let a coding agent do the upgrade, give it the [permit-dotnet-2-migration skill](https://github.com/permitio/permit-dotnet/tree/main/skills/permit-dotnet-2-migration) from the SDK repository. The skill has a scanner that lists the code that each change can affect. The `Permit` package has the skill too, in the folder `skills`.
+
+## Stay on version 1 until you upgrade \{#stay-on-v1}
+
+An application that can't move to .NET 10 can stay on version 1.9.0. This version range keeps an update tool from installing version 2:
+
+```xml
+<PackageReference Include="Permit" Version="[1.9.0,2.0.0)" />
+```
+
+Version 1 is deprecated and no longer receives fixes. Upgrade to version 2 to receive security updates.
+
+## Changes that the compiler doesn't report \{#silent-changes}
+
+Code that compiles with version 2 can still behave differently. Check each of these changes.
+
+### Decisions \{#silent-decisions}
+
+| Subject | Version 1 | Version 2 |
+|---|---|---|
+| A check that fails | `Check` returns `false`, unless the client has `raiseErrors: true`. | `CheckAsync` throws a `PermitException`. `false` always means that the policy denies the action. See [the example](#example-failed-check). |
+| User permissions when the PDP answers with an error status | `GetUserPermissions` returns an empty map, unless the client has `raiseErrors: true`. | `GetUserPermissionsAsync` throws. |
+| A check without a tenant | With `useDefaultTenantIfEmpty: false`, the client sends the check without a tenant. | With `DefaultTenant = null`, the client throws `ArgumentException` and sends nothing. |
+
+In version 2, these rules also apply to checks:
+
+- A bulk check that fails throws a `PermitException`, like a single check.
+- A bulk check sends the context that you set on a check, together with the context of the call. If you have [custom policy code](/integrations/gitops/custom_policy/) that reads a context, test it. A rule that you make in Permit can't read a context.
+- A blank key, such as `document:`, or a user whose key is null throws an `ArgumentException`, which isn't a `PermitException`. The client sends nothing. An empty list as a filter of `GetUserPermissionsAsync` throws too. If nothing may be listed, don't make the call.
+- Custom policy code can read the first and last name of the user in a check. If you have code that uses a name, test it. A rule that you make in Permit doesn't read the names in a check.
+
+### Client and requests \{#silent-client}
+
+| Subject | Version 1 | Version 2 |
+|---|---|---|
+| Environment variables | The SDK reads none. | The client reads `PERMIT_API_KEY`, `PERMIT_API_URL`, and `PERMIT_PDP_URL` when no option gives the setting. It doesn't read `PDP_URL`. |
+| Timeout | 100 seconds for each request. | 30 seconds for the whole call, including its retries. See [Timeouts](/sdk/dotnet/configuration#timeouts). |
+| Retries | Each request is sent once. | A failed request is sent again, up to 3 times, when a second request is safe. See [Retries](/sdk/dotnet/errors-and-retries#retries). |
+| Lifetime of the client | `Permit` can't be disposed. | `Permit` is `IDisposable` and holds the connections. Create one client for the whole application. |
+| Logs | The client writes to the console. | The client writes to the `ILoggerFactory` that you pass, and without one it writes no logs. |
+| Attributes that you send | Any object. | Text, numbers, `true`, `false`, null, lists, and dictionaries. `DateTime`, an anonymous object, a class of your own, or a collection that would lose its keys, such as a list of `KeyValuePair`, throws `ArgumentException`. So does a number of 2^64 or more, or below -2^63, in a write: send it as a text. A `DateTimeOffset` in UTC ends with `+00:00`, where version 1 writes `Z` for a `DateTime`. |
+
+### Replies and errors \{#silent-replies}
+
+| Subject | Version 1 | Version 2 |
+|---|---|---|
+| Exception types | `HttpRequestException`, `TaskCanceledException`, or `JsonException`. | A `PermitException`. A `catch` for one of the version 1 types still compiles, but it doesn't catch the failure. |
+| Lists | `ListAssignedRoles` reads every page in version 1.9.0. The other lists read one page. | `ListAsync` reads one page, and `ListAllAsync` reads every page. |
+| Attributes in a reply | A `JObject` of Newtonsoft.Json. | An `IReadOnlyDictionary<string, JsonElement>`. A cast to `JObject` compiles and throws. A whole number that version 1 saved can be `3.0`. See [the example](#example-attributes). |
+| A time in an attribute | A `DateTime`. | A text that stays as Permit stores it. Read it with `GetDateTime()` of the `JsonElement`. |
+| A model as JSON | Newtonsoft.Json writes the names of the API, such as `first_name`. | The models aren't made for a JSON serializer. Copy the values that you need into a class of your own. |
+| An enum value that the SDK doesn't know | The call fails. | The call succeeds, and the value keeps its text in `Value`. |
+| `ErrorCode` of a successful Permit Elements login | `0` | `null`. Check `login.Error is not null` to find a login that failed. |
+| Credentials in a reply | A string. | A `Secret`, which prints `[REDACTED]`. `Reveal()` returns the text. |
+
+The migration guide has more changes of this kind, with the text to search for in your code: [Changes that the compiler does not find](https://github.com/permitio/permit-dotnet/blob/main/MIGRATION.md#changes-that-the-compiler-does-not-find).
+
+## Version 1 calls and their version 2 replacements \{#calls}
+
+Each method of version 2 that sends a request ends in `Async` and takes a `CancellationToken` as its last argument.
+
+### Client and configuration \{#calls-client}
+
+`new Permit(...)` takes a `PermitClientOptions` in place of single arguments:
+
+| Version 1 argument | Version 2 option |
+|---|---|
+| `token` | `ApiKey` |
+| `pdp` | `PdpUrl`, a `Uri` |
+| `apiUrl` | `ApiUrl`, a `Uri` |
+| `projectId`, `envId` | `Project` and `Environment`, only together |
+| `defaultTenant` | `DefaultTenant` |
+| `useDefaultTenantIfEmpty: false` | `DefaultTenant = null` |
+| `raiseErrors` | None. A failed call always throws. |
+| `debugMode`, `level`, `label`, `logAsJson` | None. Set the level of the category `PermitSDK` in the logging of your application, for example `Debug` in place of `debugMode: true`. |
+
+### Permission checks \{#calls-checks}
+
+| Version 1 | Version 2 |
+|---|---|
+| `permit.Check(user, action, resource)` | `permit.CheckAsync(user, action, resource)` |
+| `new UserKey(key, email: email)` | `new User(key) { Email = email }` |
+| `new ResourceInput(type, key: key, tenant: tenant)` | `new Resource(type) { Key = key, Tenant = tenant }` |
+| `permit.BulkCheck(checks)`, `permit.BulkCheckVerbose(checks)` | `permit.BulkCheckAsync(checks)`, with the decisions in the order of the checks |
+| `new CheckQuery(user, action, resource, context)` | `new CheckRequest(user, action, resource) { Context = context }` |
+| `permit.Enforcer.GetUserPermissions(user, tenants: tenants)` | `permit.GetUserPermissionsAsync(new UserPermissionsQuery(user) { Tenants = tenants })` |
+
+### Users, tenants, and roles \{#calls-api}
+
+The methods of `permit.Api` are in one service for each kind of object:
+
+| Version 1 | Version 2 |
+|---|---|
+| `Api.SyncUser(user)` | `Users.SyncAsync(user)`. The result has the user in `User`, and `Created`. |
+| `Api.CreateUser`, `Api.GetUser`, `Api.DeleteUser` | `Users.CreateAsync`, `Users.GetAsync`, `Users.DeleteAsync` |
+| `Api.AssignRole(user, role, tenant)` | `Users.AssignRoleAsync(user, new UserRoleCreate { Role = role, Tenant = tenant })`, or `RoleAssignments.AssignAsync` |
+| `Api.UnassignRole` | `Users.UnassignRoleAsync`, or `RoleAssignments.UnassignAsync` |
+| `Api.GetAssignedRoles` | `RoleAssignments.ListAsync`, for one page |
+| `Api.ListAssignedRoles` | `RoleAssignments.ListAllAsync`, for every page |
+| `Api.CreateTenant`, `Api.ListTenants` | `Tenants.CreateAsync`, `Tenants.ListAsync` or `Tenants.ListAllAsync` |
+| `Api.CreateRole`, `Api.CreateResourceRole` | `Roles.CreateAsync`, `ResourceRoles.CreateAsync` |
+| `Api.CreateResource`, `Api.CreateResourceAction` | `Resources.CreateAsync`, `ResourceActions.CreateAsync` |
+| `Api.CreateResourceInstance` | `ResourceInstances.CreateAsync` |
+| `Api.CreateRelationshipTuple` | `RelationshipTuples.CreateAsync` |
+| `Elements.LoginAs(user, tenant)` | `Elements.LoginAsUserAsync(user, tenant)` |
+
+The other `Get`, `Update`, and `Delete` methods follow the same pattern: `Api.UpdateTenant` is `Tenants.UpdateAsync`. For the calls of the generated clients, such as `PermitClient`, see [the list of all calls](https://github.com/permitio/permit-dotnet/blob/main/docs/generated-clients.md).
+
+:::warning A PermitClient call names its project and environment
+In version 2, a call acts on the project and the environment of the API key. When a `PermitClient` call names others, use a client from [`permit.WithScope()`](/sdk/dotnet/configuration#with-scope). Without it, the call acts on the environment of the API key.
+:::
+
+### Models \{#calls-models}
+
+| Version 1 | Version 2 |
+|---|---|
+| `First_name`, `Created_at` | `FirstName`, `CreatedAt` |
+| `Data` and `Total_count` of a page | `Items` and `TotalCount`. For most lists, the count is null unless you set `IncludeTotalCount`. |
+| `Extends` of a role | `ExtendedRoles` |
+| `When` of a derived role | `Settings` |
+| `Object` of a relationship tuple | `ObjectKey` |
+| An ID as `Guid` | An ID as `string` |
+| A model that you change after you create it | A model that doesn't change. Set its properties in the initializer, or copy it with `with`. |
+| A field of an update, which can't be cleared | A property such as `ClearEmail` clears the field. A property that you don't set stays as it is. Only `UserInviteUpdate` replaces the whole invite: null removes a value. |
+
+### Errors \{#calls-errors}
+
+| Version 1 | Version 2 |
+|---|---|
+| `PermitApiException` with `StatusCode == 404` | `PermitNotFoundException` |
+| `PermitApiException` with `StatusCode == 409` | `PermitConflictException` |
+| `PermitApiException<HTTPValidationError>` | `PermitValidationException`, with the fields in `Errors` |
+| `HttpRequestException` | `PermitConnectionException` |
+| `TaskCanceledException` after the time limit | `PermitTimeoutException` |
+| `JsonException` | `PermitUnexpectedResponseException` |
+
+See [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries#exception-types) for every type.
+
+## Before and after \{#before-and-after}
+
+Each pair of samples does the same task. The samples after the first one use a client named `permit`.
+
+### Create a client and check a permission \{#example-check}
+
+Version 1:
+
+```csharp 1.x
+using PermitSDK;
+using PermitSDK.Models;
+
+var permit = new Permit(token: "<YOUR_API_KEY>", pdp: "http://localhost:7766");
+var user = new UserKey("john@permit.io");
+var document = new ResourceInput("document", key: "report-7", tenant: "acme");
+var allowed = await permit.Check(user, "read", document);
+```
+
+Version 2:
+
+```csharp
+using PermitSDK;
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        ApiKey = "<YOUR_API_KEY>",
+        PdpUrl = new Uri("http://localhost:7766"),
+    }
+);
+var document = new Resource("document") { Key = "report-7", Tenant = "acme" };
+var allowed = await permit.CheckAsync("john@permit.io", "read", document);
+```
+
+### Handle a failed check \{#example-failed-check}
+
+In version 1, a client without `raiseErrors: true` returns `false` when the PDP can't be reached:
+
+```csharp 1.x
+var allowed = await permit.Check("john@permit.io", "read", "document");
+```
+
+Version 2 throws. To keep the resource protected as before, catch the exception:
+
+```csharp
+using PermitSDK;
+
+bool allowed;
+try
+{
+    allowed = await permit.CheckAsync("john@permit.io", "read", "document");
+}
+catch (PermitException error)
+{
+    // The PDP gave no decision, so don't allow the action.
+    Console.Error.WriteLine($"The permission check failed: {error.Message}");
+    allowed = false;
+}
+```
+
+### Sync a user and assign a role \{#example-sync}
+
+Version 1 needs two calls:
+
+```csharp 1.x
+using PermitSDK.OpenAPI.Models;
+
+var user = new UserCreate { Key = "john@permit.io", First_name = "John" };
+await permit.Api.SyncUser(user);
+await permit.Api.AssignRole("john@permit.io", "viewer", "acme");
+```
+
+Version 2 can send the role with the user. The role is added to the roles that the user has:
+
+```csharp
+using PermitSDK.Api;
+
+var user = new UserCreate
+{
+    Key = "john@permit.io",
+    FirstName = "John",
+    RoleAssignments = [new UserRoleCreate { Role = "viewer", Tenant = "acme" }],
+};
+await permit.Users.SyncAsync(user);
+```
+
+### Read every page of a list \{#example-list}
+
+Version 1:
+
+```csharp 1.x
+var pageNumber = 1;
+while (true)
+{
+    var page = await permit.Api.ListRoles(page: pageNumber, perPage: 100);
+    foreach (var role in page.Data)
+    {
+        Console.WriteLine(role.Key);
+    }
+    if (page.Data.Count < 100)
+    {
+        break;
+    }
+    pageNumber += 1;
+}
+```
+
+Version 2 reads the pages in one loop:
+
+```csharp
+await foreach (var role in permit.Roles.ListAllAsync())
+{
+    Console.WriteLine(role.Key);
+}
+```
+
+See [Lists and pagination in the .NET SDK](/sdk/dotnet/lists-and-pagination).
+
+### Handle a missing object \{#example-errors}
+
+Version 1:
+
+```csharp 1.x
+using PermitSDK.OpenAPI.Models;
+
+try
+{
+    var user = await permit.Api.GetUser("john@permit.io");
+    Console.WriteLine(user.Email);
+}
+catch (PermitApiException error) when (error.StatusCode == 404)
+{
+    Console.WriteLine("There is no such user.");
+}
+```
+
+Version 2:
+
+```csharp
+using PermitSDK;
+
+try
+{
+    var user = await permit.Users.GetAsync("john@permit.io");
+    Console.WriteLine(user.Email);
+}
+catch (PermitNotFoundException)
+{
+    Console.WriteLine("There is no such user.");
+}
+```
+
+### Read an attribute \{#example-attributes}
+
+Version 1:
+
+```csharp 1.x
+using Newtonsoft.Json.Linq;
+
+var user = await permit.Api.GetUser("john@permit.io");
+var attributes = (JObject)user.Attributes;
+var level = (int)attributes["level"];
+```
+
+Version 2 returns the attributes as `JsonElement` values from System.Text.Json:
+
+```csharp
+var user = await permit.Users.GetAsync("john@permit.io");
+if (user.Attributes is not null && user.Attributes.TryGetValue("level", out var level))
+{
+    Console.WriteLine(Convert.ToInt32(level.GetDecimal()));
+}
+```
+
+Version 1 sends a whole `double`, `float`, or `decimal` as `3.0`, and the Permit API returns it like that. `GetInt32()` throws a `FormatException` for `3.0`. `GetDecimal()` reads both `3.0` and `3`.
+
+## Check the result \{#verify}
+
+Run the application against a test environment:
+
+1. Send one request that the policy allows and one that it denies, with the user, the tenant, and the context of a real request.
+2. Stop the PDP and send the first request again. The application must not allow the action.
+3. Read one list with a filter and more than 30 items.
+4. Write a user with attributes, and read the attributes back.
+
+## Next steps
+
+- [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet).
+- [Configure the .NET SDK](/sdk/dotnet/configuration).
+- [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+- [Migration guide](https://github.com/permitio/permit-dotnet/blob/main/MIGRATION.md): every change, with an ID for each.
+- [Changelog of the .NET SDK](https://github.com/permitio/permit-dotnet/blob/main/CHANGELOG.md).

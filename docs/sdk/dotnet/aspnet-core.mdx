@@ -1,0 +1,256 @@
+---
+sidebar_position: 1.1
+title: Enforce permissions in ASP.NET Core
+sidebar_label: ASP.NET Core
+description: "Protect the endpoints of an ASP.NET Core application with an authorization handler that asks Permit, and deny the request when the check fails."
+---
+
+Protect the endpoints of an ASP.NET Core application with Permit.io. You add one authorization handler and one attribute, `[RequirePermission("read", "document")]`, for minimal APIs and controllers. This guide is for .NET developers whose application authenticates its users. It also replaces the `PermitSDK.AspNet` package, which is deprecated and has no version for the .NET SDK 2.0.
+
+An endpoint with the attribute runs only when the policy decision point (PDP) allows the request. The handler denies the request when the policy denies it, and also when the check fails, for example because the PDP is down.
+
+## Prerequisites
+
+- An ASP.NET Core application for .NET 10 or later that authenticates its users. The examples also run in a project from `dotnet new web`, but it has no sign-in.
+- A policy with a resource `document`, the action `read`, and a role that grants it. See [Build an RBAC policy](/how-to/build-policies/rbac/building-rbac-policy).
+- A user `john@permit.io` with that role in the tenant `acme`. See [Sync users](/how-to/sync-users).
+- A PDP ([Run the PDP](/overview/run-pdp)) and your environment API key ([Get your API key](/overview/get-api-key)).
+
+## 1. Add the package \{#add-the-package}
+
+In the directory of your project, run:
+
+```bash
+dotnet add package Permit
+```
+
+## 2. Ask Permit, and deny when the check fails \{#permission-check}
+
+Create `PermissionCheck.cs`. `IsAllowedAsync` returns the decision of the PDP. A check that fails has no decision, so the method logs the exception and returns `false`:
+
+```csharp web title="PermissionCheck.cs"
+using PermitSDK;
+
+public sealed class PermissionCheck(Permit permit, ILogger<PermissionCheck> logger)
+{
+    public async Task<bool> IsAllowedAsync(
+        string user,
+        string action,
+        Resource resource,
+        CancellationToken stop
+    )
+    {
+        try
+        {
+            return await permit.CheckAsync(user, action, resource, cancellationToken: stop);
+        }
+        catch (PermitException exception)
+        {
+            logger.LogError(exception, "The permission check failed, so access is denied");
+            return false;
+        }
+    }
+}
+```
+
+## 3. Add the attribute and the handler \{#authorization-handler}
+
+Create `RequirePermissionAttribute.cs`. The attribute names the action and the resource, and `KeyFromRoute` names the route parameter that holds the key of the resource instance:
+
+```csharp continues title="RequirePermissionAttribute.cs"
+using Microsoft.AspNetCore.Authorization;
+using PermitSDK;
+
+public sealed class RequirePermissionAttribute(string action, string resourceType)
+    : AuthorizeAttribute, IAuthorizationRequirement, IAuthorizationRequirementData
+{
+    public string Action { get; } = action;
+    public string ResourceType { get; } = resourceType;
+    public string? KeyFromRoute { get; init; }
+
+    public IEnumerable<IAuthorizationRequirement> GetRequirements() => [this];
+
+    // A resource with a blank key throws. A wrong name in KeyFromRoute can't become a check of
+    // the whole resource type.
+    public Resource ResourceIn(string tenant, HttpContext http) =>
+        KeyFromRoute is null
+            ? new Resource(ResourceType) { Tenant = tenant }
+            : new Resource(ResourceType)
+            {
+                Tenant = tenant,
+                Key = $"{http.GetRouteValue(KeyFromRoute)}",
+            };
+}
+```
+
+Create `PermissionHandler.cs`. The handler takes the user key and the tenant from the claims of the authenticated user:
+
+```csharp continues title="PermissionHandler.cs"
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
+
+public sealed class PermissionHandler(PermissionCheck check)
+    : AuthorizationHandler<RequirePermissionAttribute>
+{
+    protected override async Task HandleRequirementAsync(
+        AuthorizationHandlerContext context,
+        RequirePermissionAttribute permission
+    )
+    {
+        var user = context.User.FindFirstValue(ClaimTypes.NameIdentifier);
+        var tenant = context.User.FindFirstValue("tenant");
+        if (user is null || tenant is null || context.Resource is not HttpContext http)
+        {
+            return;
+        }
+        var resource = permission.ResourceIn(tenant, http);
+        if (await check.IsAllowedAsync(user, permission.Action, resource, http.RequestAborted))
+        {
+            context.Succeed(permission);
+        }
+    }
+}
+```
+
+ASP.NET Core denies a request whose requirement no handler marks with `Succeed`. So a request without a user, without a tenant, or without a positive decision never reaches the endpoint.
+
+Change the two claims to the ones that your authentication sets:
+
+- **User key.** Use the claim that holds the key of the user in Permit. ASP.NET Core Identity sets `ClaimTypes.NameIdentifier` to the ID of the user, and `AddJwtBearer` maps the claim `sub` to it.
+- **Tenant.** Take the tenant from the claims or from your database, never from a header or a parameter that the user can change. If your application has one tenant, remove the tenant from the code. The client then uses its [default tenant](/sdk/dotnet/configuration#default-tenant).
+
+## 4. Register the client and the handler \{#register}
+
+Add the services in `Program.cs`. Keep the authentication of your application in place of `AddCookie`. The application has one Permit client, which every request uses:
+
+```csharp continues title="Program.cs"
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
+using PermitSDK;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddAuthentication().AddCookie();
+builder.Services.AddAuthorization();
+builder.Services.AddSingleton(services =>
+    Permit.FromEnvironment(services.GetRequiredService<ILoggerFactory>())
+);
+builder.Services.AddSingleton<PermissionCheck>();
+builder.Services.AddSingleton<IAuthorizationHandler, PermissionHandler>();
+
+var app = builder.Build();
+
+// Creates the client, so that a missing setting stops the application at startup.
+app.Services.GetRequiredService<Permit>();
+```
+
+`Permit.FromEnvironment` reads the API key from `PERMIT_API_KEY` and the PDP URL from `PERMIT_PDP_URL`. To take them from your configuration instead, see [Configure the .NET SDK](/sdk/dotnet/configuration#create-a-client).
+
+## 5. Protect the endpoints \{#protect-endpoints}
+
+### Check before the endpoint runs \{#check-by-route}
+
+Put the attribute on the endpoint. This one checks whether the user can `read` the document that the route names:
+
+```csharp continues title="Program.cs"
+app.MapGet(
+    "/documents/{id}",
+    [RequirePermission("read", "document", KeyFromRoute = "id")]
+    (string id) => new { id }
+);
+```
+
+When you load the document, search for its ID and the tenant of the user together. An ID of another tenant then finds nothing.
+
+An endpoint with several `[RequirePermission]` attributes needs all of the permissions. An endpoint without the attribute isn't checked.
+
+### Check an object after you load it \{#check-after-loading}
+
+When the policy needs data from your database, such as the tenant or the attributes of the object, load the object first and call `PermissionCheck` in the endpoint. Add this endpoint and the last line of `Program.cs`:
+
+```csharp continues title="Program.cs"
+app.MapPut(
+        "/documents/{id}",
+        async (string id, ClaimsPrincipal user, PermissionCheck check, CancellationToken stop) =>
+        {
+            // In your application, load the document from your database.
+            var document = new { Key = id, Tenant = "acme", Status = "draft" };
+            var resource = new Resource("document")
+            {
+                Key = document.Key,
+                Tenant = document.Tenant,
+                Attributes = new Dictionary<string, object?> { ["status"] = document.Status },
+            };
+            var allowed =
+                user.FindFirstValue(ClaimTypes.NameIdentifier) is { } key
+                && await check.IsAllowedAsync(key, "update", resource, stop);
+            return allowed ? Results.Ok(document) : Results.Forbid();
+        }
+    )
+    .RequireAuthorization();
+
+app.Run("http://localhost:4000");
+```
+
+### Protect a controller \{#controllers}
+
+The same attribute works on a controller or on one of its actions. Register the controllers with `builder.Services.AddControllers()` and `app.MapControllers()`:
+
+```csharp continues title="ReportsController.cs"
+using Microsoft.AspNetCore.Mvc;
+
+[ApiController]
+[Route("reports")]
+public sealed class ReportsController : ControllerBase
+{
+    [HttpGet("{id}")]
+    [RequirePermission("read", "document", KeyFromRoute = "id")]
+    public IActionResult Get(string id) => Ok(new { id });
+}
+```
+
+## 6. Test the endpoint \{#test}
+
+1. Set the API key and start the application. Replace `<YOUR_API_KEY>` with your environment API key:
+
+   ```bash
+   export PERMIT_API_KEY='<YOUR_API_KEY>'
+   dotnet run
+   ```
+
+2. Sign in to your application as `john@permit.io` in the tenant `acme`.
+3. Open `http://localhost:4000/documents/report-7`.
+
+The application answers with one of these statuses:
+
+| Status | Meaning |
+|---|---|
+| `200` | The policy lets John read the document. |
+| `401`, or a redirect to the sign-in page | The user isn't signed in. The application doesn't ask the PDP for a decision. |
+| `403`, or a redirect to the access denied page | The policy denies the action, the user has no claim `tenant`, or the check failed. For a check that failed, the log of the application has the line `The permission check failed, so access is denied` with the exception. |
+
+To see the last case, stop the PDP and send the request again. The client repeats a check that gets no reply, so the answer can take up to two seconds.
+
+## Move from PermitSDK.AspNet \{#move-from-permitsdk-aspnet}
+
+`PermitSDK.AspNet` has a client of its own and doesn't use the .NET SDK 2.0. To replace it, remove the package, add the files of this guide, and change these parts:
+
+| `PermitSDK.AspNet` | This guide |
+|---|---|
+| `builder.Services.AddPermit(...)` | The client, `PermissionCheck`, and `PermissionHandler` from [step 4](#register) |
+| `app.UsePermit()` | Nothing. The authorization middleware of ASP.NET Core calls the handler. |
+| `[Permit("read", "article")]` | `[RequirePermission("read", "article")]` |
+| `.RequirePermit("read", "article")` on a minimal API | `[RequirePermission("read", "article")]` in front of the lambda expression |
+| `ResourceKeyFromRoute = "id"` | `KeyFromRoute = "id"` |
+| `TenantFromClaim`, and the other sources of a key or a tenant | Read the value in `PermissionHandler`, or [check the object after you load it](#check-after-loading). |
+| `[Permit("read,write", "article")]`, which needs one of the two actions | [`permit.BulkCheckAsync`](/how-to/enforce-permissions/bulk-check) in the endpoint. Two `[RequirePermission]` attributes need both actions. |
+| The user from `sub` or another claim | One claim, which you name in `PermissionHandler` |
+| `Permit__ApiKey` and `Permit__PdpUrl` | `PERMIT_API_KEY` and `PERMIT_PDP_URL` |
+
+Compare the statuses too: this guide answers `403` when the PDP is down.
+
+## Related pages
+
+- [Check permissions with permit.check()](/how-to/enforce-permissions/check)
+- [Configure the .NET SDK](/sdk/dotnet/configuration)
+- [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries)
+- [Externalize authorization in a .NET app](/quick-start/aspnet)
