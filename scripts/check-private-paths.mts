@@ -45,6 +45,7 @@ const PUBLIC_REPOS = new Set([
   "permit-fe-sdk",
   "permit-golang",
   "permit-java",
+  "permit-js",
   "permit-kotlin",
   "permit-mcp",
   "permit-node",
