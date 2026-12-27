@@ -5,7 +5,7 @@ sidebar_label: Upgrade to version 1
 description: "Move a PHP application from the dev-main branch to version 1 of permit-php: the package, the changes PHP doesn't report, and a table of the common calls."
 ---
 
-Version 1.0.0 is the first release of the Permit.io PHP SDK on Packagist. This page is for PHP developers whose application uses the `dev-main` branch of the `permit-php` repository. It covers the steps of the upgrade, the changes that PHP doesn't report, and the replacement of the common calls. The [migration guide](https://github.com/permitio/permit-php/blob/main/MIGRATION.md) in the SDK repository describes each change with code before and after, and lists the classes and methods of the generated client.
+Version 1.0.0 is the first release of the Permit.io PHP SDK on Packagist. This page is for PHP developers whose application uses the `dev-main` branch of the `permit-php` repository. It covers the steps of the upgrade, the changes that PHP doesn't report, and the replacement of the common calls. The [migration guide](https://github.com/permitio/permit-php/blob/main/MIGRATION.md) in the SDK repository describes each change with code before and after, and lists every class and method of the earlier client.
 
 | | `dev-main` before version 1 | Version 1 |
 |---|---|---|
@@ -25,7 +25,49 @@ Version 1.0.0 is the first release of the Permit.io PHP SDK on Packagist. This p
 6. Search your code for `OpenAPI\Client`. A static analyzer such as PHPStan finds old names without running the code.
 7. Run your tests with a user who is allowed, a user who is denied, and a PDP that can't be reached. The last one must not give access.
 
-With a requirement on `dev-main`, `composer install` keeps the commit in your `composer.lock`, and `composer update` installs version 1. To stay on the earlier code until you upgrade, keep the entry in `repositories` and run `composer require permitio/permit-php:dev-legacy`. The branch `legacy` gets no changes.
+This is the part of `composer.json` before the upgrade:
+
+```json title="composer.json"
+{
+    "repositories": [
+        { "type": "vcs", "url": "https://github.com/permitio/permit-php.git" }
+    ],
+    "require": {
+        "permitio/permit-php": "dev-main"
+    }
+}
+```
+
+And after it:
+
+```json title="composer.json"
+{
+    "require": {
+        "permitio/permit-php": "^1.0"
+    }
+}
+```
+
+### Stay on the earlier code until you upgrade \{#legacy}
+
+With a requirement on `dev-main`, `composer install` keeps the commit in your `composer.lock`, and `composer update` installs version 1. To stay on the earlier code until you upgrade, keep the entry in `repositories` and run `composer require permitio/permit-php:dev-legacy`.
+
+The branch `legacy` gets no changes, and needs PHP 8.3 and Guzzle 8. An application with Guzzle 7, such as one on Laravel 12, can't install it. There, keep the commit in your `composer.lock`, and update other packages by name, such as `composer update vendor/package`.
+
+### Find the code to change \{#find-the-code}
+
+Search your code and your tests for these texts:
+
+| Search for | What it is | Where to read on |
+|---|---|---|
+| `OpenAPI\Client` | Every class of the earlier client | [Earlier calls and their version 1 replacements](#calls) |
+| `catch (` around a call to Permit | A block that can stop working without an error | [Failed calls throw other classes](#exceptions) |
+| `->getAllow()` | The answer of a check. In version 1, `check()` returns the boolean. | [Client and permission checks](#calls-client) |
+| `$project, $environment` | Two arguments that version 1 doesn't take | [Extra arguments are dropped](#extra-arguments) |
+| `empty(` and `if (!` with a list | A page is an object, and never empty for PHP | [Lists](#calls-lists) |
+| `->get` and `['` on a user, a role, or another result | Getters and array access of a model | [Models](#calls-models) |
+| `Async(` and `WithHttpInfo(` | Other forms of a call | [Classes of the Permit API](#calls-api) |
+| `GuzzleHttp` and `MockHandler` | Settings of the HTTP library, and fakes in tests | [Settings of the HTTP library](#http-library) |
 
 To let a coding agent do the upgrade, give it the [migration skill](https://github.com/permitio/permit-php/tree/main/.agents/skills/permit-php-migrate) from the SDK repository.
 
@@ -49,6 +91,45 @@ Code can still run after the upgrade and behave differently. Check each of these
 | Text form of a result | Hides personal data and is not JSON. | Use `json_encode($user)`. Read a secret with `reveal()`. |
 | Extra arguments | The calls take no project and no environment. PHP drops arguments that a method doesn't have, so an old call can act on the wrong key. | Remove both arguments in the same step in which you change the method name. |
 | Dates | `\DateTimeImmutable`. `modify()` returns a new date. | Use the returned value. |
+| Redirects | A redirect throws an `UnexpectedResponseException`. | Use the final address as the URL of the PDP and of the API. |
+| A repeated delete | If the first request got no clear answer, and the next one finds no object, the delete succeeds. | Nothing, in most cases. See [Delete an object that doesn't exist](/sdk/php/errors-and-retries#delete-missing). |
+
+### Failed calls throw other classes \{#exceptions}
+
+A `catch` with a class that doesn't exist is valid PHP. The block stays in your code and never runs, and the exception goes up to the caller. Look at every `catch` around a call to Permit:
+
+```php
+use Permit\Exception\PermitException;
+
+try {
+    $allowed = $permit->check('john@permit.io', 'read', 'document');
+} catch (PermitException $e) {
+    error_log($e->getMessage());
+    $allowed = false;
+}
+```
+
+| `dev-main` before version 1 | Version 1 |
+|---|---|
+| `OpenAPI\Client\ApiException` for an error reply | `Permit\Exception\ApiException`, or its subclass for the status, such as `NotFoundException` |
+| `OpenAPI\Client\ApiException` for a call without a reply | `ConnectionException`, or its subclass `TimeoutException` |
+| `\RuntimeException` from `check()` | The block still runs, because `PermitException` extends `\RuntimeException`. |
+| `\UnexpectedValueException` from `check()` | `UnexpectedResponseException` |
+| `\InvalidArgumentException` from `check()` | The same class, also for all other calls. It isn't a `PermitException`. |
+| `GuzzleHttp\Exception\GuzzleException` | None. A failed call throws a `PermitException`. |
+| `getCode()` | `getCode()`, or `$status` of an `ApiException` |
+| `getResponseBody()`, `getResponseObject()` | `$errorCode`, `$detail`, `$requestId`, and `$additionalInfo`. The raw body isn't available. |
+| `getResponseHeaders()` | `$requestId`, and `$retryAfter` of a `RateLimitedException` |
+
+### Extra arguments are dropped \{#extra-arguments}
+
+The earlier calls start with the project and the environment. The calls of version 1 don't, and PHP drops arguments at the end that a method doesn't have. If you change only the name of the method, `$permit->users()->delete($project, $environment, 'john@permit.io')` deletes the user whose key is that of the project.
+
+:::warning Remove the arguments together with the old name
+`get()`, `delete()`, and `$permit->tenants()->removeUser()` take only keys, so PHP reports nothing. Change the name and the arguments of these calls in one step. The other calls throw a `\TypeError`.
+:::
+
+The project and the environment aren't always the first two arguments. The earlier `listTenantUsers($project, $tenant, $environment)` has the tenant between them.
 
 ## Earlier calls and their version 1 replacements \{#calls}
 
@@ -64,8 +145,27 @@ Code can still run after the upgrade and behave differently. Check each of these
 | `getUserPermissionsUserPermissionsPost($query)` | `$permit->getUserPermissions($user, tenants: $tenants)` |
 | `getUserTenantsUserTenantsPost($query)` | `$permit->getUserTenants($user)` |
 | `authorizedUsersAuthorizedUsersPost($query)` | `$permit->getAuthorizedUsers($action, $resource)` |
+| `isAllowedAllTenantsAllowedAllTenantsPost($query)` | `$permit->checkInAllTenants($user, $action, $resource)` |
+| `isAllowedUrlAllowedUrlPost($query)->getAllow()` | `$permit->checkUrl($user, $httpMethod, $url, $tenant)` |
+| `listRoleAssignmentsLocalRoleAssignmentsGet(...)` | `$permit->getLocalRoleAssignments($filter)` |
 
-### Generated API classes \{#calls-api}
+A `Query` with an array for the user and the resource becomes a `CheckUser` and a `CheckResource`:
+
+```php
+use Permit\CheckResource;
+use Permit\CheckUser;
+
+$permitted = $permit->check(
+    new CheckUser('john@permit.io', attributes: ['level' => 3]),
+    'read',
+    new CheckResource('document', 'report-7', tenant: 'acme-corp'),
+    context: ['ip' => '192.0.2.7'],
+);
+```
+
+The fourth argument of the earlier `check()` was the tenant, and is the context in version 1. A string there throws a `\TypeError`. For every check, see [Permission checks with the PHP SDK](/sdk/php/permission-checks).
+
+### Classes of the Permit API \{#calls-api}
 
 Each class `OpenAPI\Client\Api\*Api` is a method of the client. The client looks up the project and the environment of the API key, so the calls don't take them:
 
@@ -81,9 +181,107 @@ Each class `OpenAPI\Client\Api\*Api` is a method of the client. The client looks
 | `$user->getEmail()` | `$user->email` |
 | `ApiException::getResponseBody()` | `$errorCode`, `$detail`, `$requestId`, and `$additionalInfo` of an `ApiException` |
 
-For another project or environment, use [`$permit->withScope()`](/sdk/php/configuration#scope).
+`createX`, `getX`, `updateX`, and `deleteX` are `create()`, `get()`, `update()`, and `delete()`. `listXs` is `list()` for one page and `all()` for every page. This table has every class, and the methods whose name changed in another way:
+
+| Class before version 1 | Version 1 | Methods with another name |
+|---|---|---|
+| `APIKeysApi` | `$permit->apiKeys()` | `getEnvironmentApiKey` is `getEnvironmentKey()`, and `getApiKeyScope` is `$permit->getScope()` |
+| `AuditLogsApi` | `$permit->auditLogs()` | `getDetailedAuditLog` is `get()` |
+| `AuthenticationApi` | `$permit->elements()` | `elementsLoginAs` is `loginAs()` |
+| `ConditionSetRulesApi` | `$permit->conditionSetRules()` | `assignSetPermissions` is `create()`, `unassignSetPermissions` is `delete()`, and `listSetPermissions` is `list()` |
+| `ConditionSetsApi` | `$permit->conditionSets()` | |
+| `ElementsConfigsApi` | `$permit->elementsConfigs()` | |
+| `EnvironmentsApi` | `$permit->environments()` | `statsEnvironments` is `stats()` |
+| `PolicyDecisionPointsApi` | `$permit->pdps()` | `listPdpConfigs` is `list()` |
+| `ProjectsApi` | `$permit->projects()` | |
+| `ResourceActionsApi`, `ResourceAttributesApi` | `$permit->resourceActions()`, `$permit->resourceAttributes()` | |
+| `ResourceInstancesApi` | `$permit->resourceInstances()` | |
+| `ResourceRolesApi` | `$permit->resourceRoles()` | `assignPermissionsToResourceRole` is `assignPermissions()`, and `removePermissionsFromResourceRole` is `removePermissions()` |
+| `ResourcesApi` | `$permit->resources()` | `replaceResource` is `replace()` |
+| `RoleAssignmentsApi` | `$permit->roleAssignments()` | `assignRole` is `assign()`, and `unassignRole` is `unassign()` |
+| `RolesApi` | `$permit->roles()` | `assignPermissionsToRole` is `assignPermissions()`, and `removePermissionsFromRole` is `removePermissions()` |
+| `TenantsApi` | `$permit->tenants()` | `deleteTenantUser` is `removeUser()` |
+| `UserAttributesApi` | `$permit->userAttributes()` | |
+| `UsersApi` | `$permit->users()` | `replaceUser` is `sync()`, `assignRoleToUser` is `assignRole()`, and `unassignRoleFromUser` is `unassignRole()` |
+
+Each call has one form, which waits for the reply and returns it. For `getUserWithHttpInfo()` and `getUserAsync()`, call `$permit->users()->get()`. Where promises sent several checks at the same time, use [`$permit->bulkCheck()`](/sdk/php/permission-checks#bulk-check). For many writes, use the [bulk calls](/sdk/php/bulk-operations).
+
+For another project or environment, use [`$permit->withScope()`](/sdk/php/configuration#with-scope). For the page of each call, see [All calls of the PHP SDK](/sdk/php/reference-of-calls).
 
 The migration guide also lists the calls without a replacement, such as the calls for organization members and policy repositories, and says what to use in place of each.
+
+### Models \{#calls-models}
+
+The constructor of a model takes named arguments, and its properties have the values. A model can't change after you create it:
+
+```php
+use Permit\Model\UserCreate;
+
+$user = $permit->users()->create(new UserCreate(
+    'emma@permit.io',
+    email: 'emma@permit.io',
+    firstName: 'Emma',
+));
+
+echo $user->firstName ?? $user->key, "\n";
+```
+
+```text
+Emma
+```
+
+| `dev-main` before version 1 | Version 1 |
+|---|---|
+| `new UserCreate(['key' => $key, 'first_name' => $name])` | `new UserCreate($key, firstName: $name)` |
+| `$user->getFirstName()`, `$user['first_name']` | `$user->firstName` |
+| `$user->setFirstName($name)` | Pass the value to the constructor. |
+| `$user->valid()`, `$user->listInvalidProperties()` | A required value that is missing throws an `\ArgumentCountError`, and a value of the wrong type a `\TypeError`. |
+
+`$user['key']` throws an `\Error`. PHP reports nothing for an old name before `??` or in `isset()`: `$user->first_name ?? ''` is always the empty string, because the property is `firstName`.
+
+### Lists \{#calls-lists}
+
+`list()` returns a `Page`. Its filters are an object, such as `UserFilter`:
+
+```php
+use Permit\Filter\UserFilter;
+
+$page = $permit->users()->list(new UserFilter(search: 'jane'), page: 1, perPage: 50);
+
+foreach ($page as $user) {
+    echo $user->key, "\n";
+}
+echo $page->totalCount, " in total\n";
+```
+
+```text
+jane@permit.io
+1 in total
+```
+
+| `dev-main` before version 1 | Version 1 |
+|---|---|
+| `getData()` | `$page->items`, or a loop over the page |
+| `getTotalCount()`, `getPageCount()` | `$page->totalCount` and `$page->pageCount`. They are null for a list that has no counts. |
+| An array, such as from `listRoles()` | A `Page`. For functions such as `array_map()`, use `$page->items`. |
+| `empty($roles)` | `count($roles) === 0` |
+| A loop that counts up `$page` | A loop over `all()` |
+
+For the filters of each list, see [Read lists with the PHP SDK](/sdk/php/lists-and-pagination#filters).
+
+### Settings of the HTTP library \{#http-library}
+
+Version 1 sends its requests with the PHP extension `curl`, and doesn't take an HTTP client of yours:
+
+| Option of `GuzzleHttp\Client` | Version 1 |
+|---|---|
+| `timeout`, `connect_timeout`, `read_timeout` | `timeout`, `apiTimeout`, and `pdpTimeout` of `ClientOptions`. See [Timeouts](/sdk/php/configuration#timeouts). |
+| `verify` with the path of a file | The option `caFile` |
+| `verify` with `false` | None. The client always checks the certificate. |
+| `proxy` | The environment variable `https_proxy`. See [Proxies and certificates](/sdk/php/configuration#proxies). |
+| `handler` that repeats requests | The option `retry`. See [Change the retries](/sdk/php/errors-and-retries#retry-policy). |
+| `handler` that logs, and `setDebug(true)` of the `Configuration` | The option `logger`. See [Logging](/sdk/php/configuration#logging). |
+| `handler` with a `MockHandler` in a test | An interface of your own, or a local server. See [Test code that uses the PHP SDK](/sdk/php/testing). |
 
 ## Before and after \{#before-and-after}
 
@@ -118,9 +316,47 @@ try {
 }
 ```
 
+## Test the upgrade \{#test}
+
+PHP reports a wrong class or method only when the line runs. Run a static analyzer first, and then test each place that calls Permit with these three answers. The last client asks a port on which no PDP listens:
+
+```php
+use Permit\ClientOptions;
+use Permit\Exception\PermitException;
+use Permit\Permit;
+use Permit\RetryPolicy;
+
+function outcome(Permit $permit, string $user): string
+{
+    try {
+        return $permit->check($user, 'create', 'document') ? 'allowed' : 'denied';
+    } catch (PermitException $e) {
+        return 'no decision, ' . $e::class;
+    }
+}
+
+$noRetries = new ClientOptions(retry: RetryPolicy::none());
+$unreachable = new Permit(pdpUrl: 'http://127.0.0.1:9', options: $noRetries);
+
+echo outcome($permit, 'john@permit.io'), "\n";
+echo outcome($permit, 'jane@permit.io'), "\n";
+echo outcome($unreachable, 'john@permit.io'), "\n";
+```
+
+When John has a role that allows the action, and Jane has none, the sample prints:
+
+```text
+allowed
+denied
+no decision, Permit\Exception\ConnectionException
+```
+
+Your application must give access in the first case only. For tests of your own code, see [Test code that uses the PHP SDK](/sdk/php/testing).
+
 ## Next steps
 
 - [Configure the PHP SDK](/sdk/php/configuration).
 - [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+- [Troubleshoot the PHP SDK](/sdk/php/troubleshooting).
 - [Migration guide in the SDK repository](https://github.com/permitio/permit-php/blob/main/MIGRATION.md).
 - [PHP SDK API reference](https://permitio.github.io/permit-php/).
