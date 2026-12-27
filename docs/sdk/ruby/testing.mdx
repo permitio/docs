@@ -32,8 +32,9 @@ class ReportAccess
     @permit = permit
   end
 
+  # `report` is the stored record. Its tenant never comes from the request of the user.
   def read?(user, report)
-    @permit.check(user, 'read', { type: 'document', key: report, tenant: 'acme-corp' })
+    @permit.check(user, 'read', { type: 'document', key: report[:key], tenant: report[:tenant] })
   rescue Permit::Error => e
     warn "No access, because the check failed: #{e.message}"
     false
@@ -62,21 +63,22 @@ RSpec.describe ReportAccess do
   subject(:access) { described_class.new(permit) }
 
   let(:permit) { instance_double(Permit::Client) }
-  let(:report) { { type: 'document', key: 'report-7', tenant: 'acme-corp' } }
+  let(:report) { { key: 'report-7', tenant: 'acme-corp' } }
 
   it 'allows a user whom the PDP allows' do
-    allow(permit).to receive(:check).with('john@permit.io', 'read', report).and_return(true)
-    expect(access.read?('john@permit.io', 'report-7')).to be(true)
+    resource = { type: 'document', key: 'report-7', tenant: 'acme-corp' }
+    allow(permit).to receive(:check).with('john@permit.io', 'read', resource).and_return(true)
+    expect(access.read?('john@permit.io', report)).to be(true)
   end
 
   it 'denies a user whom the PDP denies' do
     allow(permit).to receive(:check).and_return(false)
-    expect(access.read?('jane@permit.io', 'report-7')).to be(false)
+    expect(access.read?('jane@permit.io', report)).to be(false)
   end
 
   it 'denies without a decision' do
     allow(permit).to receive(:check).and_raise(Permit::ConnectionError, 'no reply')
-    expect(access.read?('john@permit.io', 'report-7')).to be(false)
+    expect(access.read?('john@permit.io', report)).to be(false)
   end
 end
 ```
@@ -127,18 +129,21 @@ class FakePermit
 end
 
 class ReportAccessTest < Minitest::Test
-  def test_asks_about_the_report_in_its_tenant
-    report = { type: 'document', key: 'report-7', tenant: 'acme-corp' }
-    permit = FakePermit.new { |*asked, _| asked == ['john@permit.io', 'read', report] }
+  REPORT = { key: 'report-7', tenant: 'acme-corp' }.freeze
 
-    assert ReportAccess.new(permit).read?('john@permit.io', 'report-7')
-    refute ReportAccess.new(permit).read?('jane@permit.io', 'report-7')
+  def test_asks_about_the_report_in_its_tenant
+    resource = { type: 'document', **REPORT }
+    permit = FakePermit.new { |*asked, _| asked == ['john@permit.io', 'read', resource] }
+
+    assert ReportAccess.new(permit).read?('john@permit.io', REPORT)
+    refute ReportAccess.new(permit).read?('jane@permit.io', REPORT)
+    refute ReportAccess.new(permit).read?('john@permit.io', { **REPORT, tenant: 'globex' })
   end
 
   def test_denies_without_a_decision
     permit = FakePermit.new { raise Permit::TimeoutError, 'no reply' }
 
-    refute ReportAccess.new(permit).read?('john@permit.io', 'report-7')
+    refute ReportAccess.new(permit).read?('john@permit.io', REPORT)
   end
 end
 ```
@@ -146,10 +151,10 @@ end
 `ruby report_access_test.rb` ends with this line:
 
 ```text
-2 runs, 3 assertions, 0 failures, 0 errors, 0 skips
+2 runs, 4 assertions, 0 failures, 0 errors, 0 skips
 ```
 
-Nothing compares the fake with the SDK. When you update the gem, compare the arguments of `check` in the fake with [Check access to one resource](/sdk/ruby/permission-checks#check).
+The rule of the first test compares the whole resource, so a check in another tenant is denied. Nothing compares the fake with the SDK. When you update the gem, compare the arguments of `check` in the fake with [Check access to one resource](/sdk/ruby/permission-checks#check).
 
 ## Answer the requests of a real client \{#webmock}
 
@@ -164,18 +169,19 @@ RSpec.describe ReportAccess do
     Permit::Client.new(api_key: 'test', pdp_url: 'http://pdp.test', max_retries: 0)
   end
   let(:check) { stub_request(:post, 'http://pdp.test/allowed') }
+  let(:report) { { key: 'report-7', tenant: 'acme-corp' } }
 
   it 'allows and denies' do
     check.to_return_json({ body: { allow: true } }, { body: { allow: false } })
 
-    answers = Array.new(2) { described_class.new(permit).read?('john@permit.io', 'report-7') }
+    answers = Array.new(2) { described_class.new(permit).read?('john@permit.io', report) }
     expect(answers).to eq([true, false])
   end
 
   it 'denies when the PDP fails' do
     check.to_return(status: 500).then.to_timeout
 
-    answers = Array.new(2) { described_class.new(permit).read?('john@permit.io', 'report-7') }
+    answers = Array.new(2) { described_class.new(permit).read?('john@permit.io', report) }
     expect(answers).to eq([false, false])
   end
 end
@@ -215,13 +221,15 @@ If your tests start the application as a process of its own, a double can't reac
 # stub_pdp.ru
 require 'json'
 
-ALLOWED = [%w[john@permit.io read document]].freeze
+# The user, the action, the resource type, and the tenant of each allowed check.
+ALLOWED = [%w[john@permit.io read document acme-corp]].freeze
 
 run(lambda do |env|
   return [404, {}, []] unless env['PATH_INFO'] == '/allowed'
 
   check = JSON.parse(env['rack.input'].read)
-  asked = [check.dig('user', 'key'), check['action'], check.dig('resource', 'type')]
+  resource = check['resource']
+  asked = [check.dig('user', 'key'), check['action'], resource['type'], resource['tenant']]
   [200, { 'content-type' => 'application/json' }, [JSON.generate(allow: ALLOWED.include?(asked))]]
 end)
 ```
@@ -238,7 +246,7 @@ export PERMIT_API_KEY=test
 export PERMIT_PDP_URL=http://127.0.0.1:7766
 ```
 
-The list denies everything that it doesn't name. The stub answers only `permit.check`, and every other call raises a `Permit::NotFoundError`. It doesn't look at the API key, so never use it outside of tests.
+The list denies everything that it doesn't name, also the same check in another tenant. The stub answers only `permit.check`, and every other call raises a `Permit::NotFoundError`. It doesn't look at the API key, so never use it outside of tests.
 
 ## Test a Rails application \{#rails}
 

@@ -53,6 +53,12 @@ You can use both. Whatever the place, send the user a different status for each 
 
 :::danger Take the user and the tenant from your own data
 Read the user from the session or the verified token, and the tenant from the record. A user key or a tenant in the parameters, the body, or a header of the request is a claim of the caller. With it, a caller can act as somebody else.
+
+The PDP doesn't compare the tenant of a check with the tenant of the stored object. A check with a wrong tenant can allow an object that the user must not see.
+:::
+
+:::warning Confirm the email before you use it as the user key
+If your app doesn't confirm an email, a visitor can sign up with the email of somebody who has access in Permit, and gets that access. An ID that never changes, such as the ID in your database, is a safer user key.
 :::
 
 ## Check permissions in Rails controllers \{#rails}
@@ -81,7 +87,7 @@ module PermitAuthorization
 end
 ```
 
-`current_user` stands for the method of your login that returns the logged-in user. The SDK takes a user key as a `String` or a `Symbol`, so convert a numeric ID with `to_s`.
+`current_user` stands for the method of your login that returns the logged-in user. Your login has to run first, and answer with 401 when nobody is logged in. The SDK takes a user key as a `String` or a `Symbol`, so convert a numeric ID with `to_s`.
 
 ### 2. Check before the action \{#rails-before-action}
 
@@ -114,6 +120,10 @@ end
 
 The tenant is the `account_key` of the record. A user of another account has no role in that tenant, so the PDP denies the request.
 
+:::warning An action without a `before_action` runs without a check
+In this controller, an action that no `before_action` names runs for every logged-in user. When you add an action, such as `update`, add its check in the same change. Test each action with a user who is denied.
+:::
+
 ### 3. Filter a list \{#rails-list}
 
 An index action has many records. `filter_objects` checks them in one request:
@@ -139,7 +149,7 @@ end
 
 ### Show only the buttons that work \{#rails-buttons}
 
-A page can hide what the user isn't allowed to do. This method asks for several actions on one record in one request:
+A page can hide what the user isn't allowed to do. This method asks for several actions on one record in one request. Pass the same resource as in the check of the action, with the tenant of the record:
 
 ```ruby
 def permissions_on(resource, actions = %w[read update delete])
@@ -176,7 +186,13 @@ class RequestAccess
 end
 ```
 
-A path or a method that isn't in the list is denied. A new route then stays closed until you add it. The check is in the default tenant of the client. If your app has more tenants, pass the tenant of the session to `allowed?`, and check `{ type: resource, tenant: tenant }`.
+A path or a method that isn't in the list is denied. A new route then stays closed until you add it.
+
+:::warning This check doesn't protect a single report
+The middleware doesn't know the record. It asks about the type `document` in the default tenant of the client, so whoever may read documents there gets past it for `/reports/7` and for every other report. In the route of a single report, load the record and check it with its own tenant, as in [the Sinatra example](#sinatra).
+
+If your app has more tenants, pass the tenant of the session to `allowed?`, and check `{ type: resource, tenant: tenant }`. Your app must then read only the records of that tenant.
+:::
 
 ### 2. Add the middleware \{#rack-middleware}
 
@@ -253,7 +269,7 @@ To keep the list of URLs in Permit and not in your code, use [`permit.check_url`
 
 ## Check permissions in Sinatra \{#sinatra}
 
-In Sinatra, a helper stops the route with `halt`, and an `error` block answers when the call fails:
+In Sinatra, a helper stops the route with `halt`, and an `error` block answers when the call fails. This route takes the tenant from the stored report:
 
 ```ruby
 # reports_app.rb
@@ -261,13 +277,18 @@ require 'permit-sdk'
 require 'sinatra/base'
 
 class ReportsApp < Sinatra::Base
+  # The tenant of each report by its ID. This stands for your database.
+  TENANTS = { '7' => 'acme-corp', '8' => 'globex' }.freeze
+
   set :permit, Permit::Client.new(pdp_timeout: 2)
   set :show_exceptions, :after_handler
 
+  before { halt 401, "Log in first\n" unless env['REMOTE_USER'] }
+
   helpers do
     def require_permission(action, resource)
-      user = env['REMOTE_USER'] or halt 401, "Log in first\n"
-      halt 403, "No access\n" unless settings.permit.check(user, action, resource)
+      allowed = settings.permit.check(env['REMOTE_USER'], action, resource)
+      halt 403, "No access\n" unless allowed
     end
   end
 
@@ -277,12 +298,15 @@ class ReportsApp < Sinatra::Base
   end
 
   get '/reports/:id' do
-    require_permission('read', "document:report-#{params['id']}")
-    "The report #{params['id']}\n"
+    id = params['id']
+    tenant = TENANTS[id] or halt 404, "No such report\n"
+    require_permission('read', { type: 'document', key: "report-#{id}", tenant: tenant })
+    "The report #{id}\n"
   end
 end
 ```
 
+- **The tenant.** Always take it from the stored report, and not from the request or from the logged-in user. A user with a role in `acme-corp` only gets the status 403 for report 8, because that report is in `globex`.
 - **`show_exceptions`.** In development, Sinatra shows its own page for an exception, and runs your `error` block only with `:after_handler`.
 - **The user.** Put your login in front of the app, as in the [`config.ru` of the Rack example](#rack-run), and end the file with `run ReportsApp`.
 - **`halt` in the helper.** The route ends there, so no code after `require_permission` runs for a user without the permission.
@@ -297,6 +321,7 @@ A job runs after the request, and the user can lose the permission in between. P
 |---|---|---|
 | `rescue StandardError` around the check, and then the action | An error of the PDP opens access | Rescue `Permit::Error`, and answer with 503. |
 | `if PERMIT.check(...)` without an `else` that ends the request | The code after the `if` runs for everyone | End the request with `return head :forbidden`, or check in a `before_action`. |
+| The tenant of the request or of the logged-in user in a check of one record | A role in that tenant opens a record of another tenant | Take the tenant from the record. |
 | A check for `'document'` where you mean one report | The PDP answers for the resource type, and not for this report | Name the `key` and the `tenant` of the record. |
 | Checks in a loop | One request to the PDP for each record | Use [`filter_objects` or `bulk_check`](/sdk/ruby/permission-checks#filter-objects). |
 | No `pdp_timeout:` | Each check holds a thread for up to 30 seconds when the PDP doesn't answer | Set a limit that is shorter than the timeout of your web server. |
