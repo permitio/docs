@@ -1,0 +1,146 @@
+---
+title: Update a resource with the Erlang SDK
+sidebar_label: Update
+sidebar_position: 4
+description: "Reference for permitio_resources:update/3 in the Erlang SDK, which changes the fields of a resource and keeps those that you leave out."
+---
+
+`permitio_resources:update/3` changes the definition of a resource in a Permit.io environment. Fields that you leave out keep their stored values. This reference is for Erlang and Elixir developers who maintain their policy schema from backend code. To send the whole definition, use [`permitio_resources:replace/3`](/sdk/erlang/resource/replace). To add one action, attribute, role, or relation, use the [functions for the parts of a resource](/sdk/erlang/resource/actions-and-attributes).
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+:::warning A new map deletes everything that it leaves out
+Each map in `actions`, `attributes`, `roles`, or `relations` replaces the whole set. Permit deletes the entries that the map leaves out, with all data that depends on them, such as permissions and role assignments. Users can lose access. To keep a set, leave its field out.
+:::
+
+## `permitio_resources:update/3` specification \{#signature}
+
+```erlang
+-spec update(permitio:client(), Resource :: binary(), permitio_models:resource_update()) ->
+    {ok, permitio_models:resource_read()} | {error, permitio:error()}.
+```
+
+## `permitio_resources:update/3` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `Resource` | `binary()` | Yes | The key or the ID of the resource. |
+| `Update` | `permitio_models:resource_update()` | Yes | A map with the fields to change. |
+
+## `resource_update()` fields \{#payload}
+
+| Field | Type | Effect |
+|---|---|---|
+| `name` | `binary()` | Replaces the name. You can't clear a name. |
+| `description` | `binary()` or `null` | Replaces the description. `null` clears it. |
+| `urn` | `binary()` | Replaces the Uniform Resource Name. |
+| `type_attributes` | A map or `null` | Replaces your own data about the resource. `null` removes it. |
+| `actions` | A map | Replaces the whole set of actions. |
+| `attributes` | A map | Replaces the whole set of attributes. |
+| `roles` | A map | Replaces the whole set of roles of the resource. |
+| `relations` | A map | Replaces the whole set of relations. |
+
+The maps have the same form as for a [new resource](/sdk/erlang/resource/create#payload). You can't change the key of a resource.
+
+An entry that is in the old set and in the new map keeps each field that the new definition leaves out. For example, `#{read => #{}}` keeps the name of the action `read`. A relation is different: it gets a new description from Permit, which replaces your own.
+
+## Example: rename a resource \{#implementation}
+
+This module changes the name and the description of `document`, and keeps the actions, attributes, roles, and relations:
+
+```erlang
+-module(update_resource).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Update = #{name => ~"Shared document", description => ~"A document that a team edits"},
+    case permitio_resources:update(Permit, ~"document", Update) of
+        {ok, #{name := Name, actions := Actions}} ->
+            io:format("~ts has ~b actions~n", [Name, map_size(Actions)]);
+        {error, #{kind := not_found}} ->
+            io:format("there is no resource document~n");
+        {error, #{message := Message}} ->
+            io:format("the resource was not updated: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/update_resource.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "update_resource:run()."
+```
+
+```text
+Shared document has 4 actions
+```
+
+## Example: add an action and keep the others \{#add-an-action}
+
+`permitio_resource_actions:create/3` adds one action, and can't delete another one by mistake:
+
+```erlang
+{ok, _} = permitio_resource_actions:create(my_permit, ~"document", #{
+    key => ~"archive", name => ~"Archive"
+}),
+{ok, #{actions := Actions}} = permitio_resources:get(my_permit, ~"document"),
+io:format("~0p~n", [lists:sort(maps:keys(Actions))]).
+```
+
+```text
+[<<"archive">>,<<"create">>,<<"delete">>,<<"read">>,<<"update">>]
+```
+
+## Example: remove an action from the set \{#replace-the-actions}
+
+This code sends every action except `delete`. Permit deletes the action `delete`, and each role loses the permission `document:delete`:
+
+```erlang
+{ok, #{actions := Stored}} = permitio_resources:get(my_permit, ~"document"),
+Kept = maps:map(fun(_, _) -> #{} end, maps:remove(~"delete", Stored)),
+{ok, #{actions := Changed}} =
+    permitio_resources:update(my_permit, ~"document", #{actions => Kept}),
+io:format("~0p~n", [lists:sort(maps:keys(Changed))]).
+```
+
+```text
+[<<"create">>,<<"read">>,<<"update">>]
+```
+
+The empty map for each action keeps its name, description, and attributes. Don't send the actions of a reply as they are, because they have fields such as `id`, which the SDK refuses in an update.
+
+## `permitio_resources:update/3` return value \{#return-value}
+
+On success, `permitio_resources:update/3` returns `{ok, Resource}`. `Resource` is a `resource_read()` map with the resource after the update. [Get a resource](/sdk/erlang/resource/get#resource-read-fields) lists its fields.
+
+A policy decision point (PDP) gets the new definition after the call returns, so for a short time a check can use the old one.
+
+## `permitio_resources:update/3` errors \{#errors}
+
+If the call fails, it returns `{error, Error}`. `Error` is a map with the `kind` of the error and a `message` for your log:
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `not_found` | 404 | The environment has no resource with this key or ID, or the map names another resource, a role, or an action that doesn't exist. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | `Resource` is blank or has a character such as `/`, or `Update` has a field with an unknown name or a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats the request only after status 429. After another failure, the first request may have done its work, so read the resource before you send it again. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Common mistakes with `permitio_resources:update/3` \{#common-mistakes}
+
+- **One action in `actions`.** `#{actions => #{archive => #{}}}` deletes all the other actions, with their permissions. Use `permitio_resource_actions:create/3`.
+- **`null` for a set.** `actions`, `attributes`, `roles`, and `relations` don't accept `null`. An empty map removes every entry.
+- **Your own description of a relation.** An update with `relations` replaces it. To keep it, leave `relations` out, and add single relations with `permitio_resource_relations:create/3`.
+
+## Related resource functions \{#related}
+
+- [Replace a resource with the Erlang SDK](/sdk/erlang/resource/replace)
+- [Define actions and attributes of a resource with the Erlang SDK](/sdk/erlang/resource/actions-and-attributes)
+- [Resource roles and relations with the Erlang SDK](/sdk/erlang/resource/roles-and-relations)
+- [Get a resource with the Erlang SDK](/sdk/erlang/resource/get)

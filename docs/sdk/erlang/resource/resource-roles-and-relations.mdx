@@ -1,0 +1,359 @@
+---
+title: Resource roles and relations with the Erlang SDK
+sidebar_label: Resource roles and relations
+description: "Reference for the Erlang SDK functions that manage relations between resources, roles on resource instances, their permissions, and role derivations."
+---
+
+`permitio_resource_relations` and `permitio_resource_roles` hold the schema of a relationship-based access control (ReBAC) policy in Permit.io: how resources are related, which roles a user can have on one object, and which roles follow from a role on a related object. This reference is for Erlang and Elixir developers who build such a policy from backend code. For the terms, see [What is ReBAC?](/how-to/build-policies/rebac/overview).
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client). The examples use the resources `folder` and `document`. A document has the relation `parent` to a folder.
+
+## Relations \{#relations}
+
+A relation says that instances of one resource can be linked to instances of another. You define it on the resource of the object. For "a folder is the parent of a document", the object is the document, and the subject is the folder:
+
+```erlang
+-spec create(permitio:client(), Resource :: binary(), permitio_models:relation_create()) ->
+    {ok, permitio_models:relation_read()} | {error, permitio:error()}.
+-spec get(permitio:client(), Resource :: binary(), Relation :: binary()) ->
+    {ok, permitio_models:relation_read()} | {error, permitio:error()}.
+-spec delete(permitio:client(), Resource :: binary(), Relation :: binary()) ->
+    ok | {error, permitio:error()}.
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `Resource` | `binary()` | Yes | The key or the ID of the object resource, such as `~"document"`. |
+| `Relation` | `binary()` | Yes | The key or the ID of the relation, such as `~"parent"`. |
+
+A `relation_create()` map has these fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `binary()` | Yes | The key of the relation: letters, digits, `-`, and `_`. |
+| `name` | `binary()` | Yes | The name of the relation. |
+| `subject_resource` | `binary()` | Yes | The key or the ID of the resource on the other side, such as `~"folder"`. |
+| `description` | `binary()` | No | What the relation stands for. |
+
+The module has no function to update a relation. `permitio_resource_relations:list/3` reads one page of the relations of a resource, with a `total_count`, and `permitio_resource_relations:all/3` goes through all of them.
+
+### Example: add a relation \{#add-a-relation}
+
+This code creates the resource `workspace`, and says that a workspace can be the parent of a folder:
+
+```erlang
+{ok, _} = permitio_resources:create(my_permit, #{
+    key => ~"workspace", name => ~"Workspace", actions => #{read => #{}}
+}),
+{ok, Relation} = permitio_resource_relations:create(my_permit, ~"folder", #{
+    key => ~"parent", name => ~"Parent", subject_resource => ~"workspace"
+}),
+#{subject_resource := Subject, key := Key, object_resource := Object} = Relation,
+io:format("~ts is the ~ts of ~ts~n", [Subject, Key, Object]).
+```
+
+```text
+workspace is the parent of folder
+```
+
+The relation links nothing yet. To link one workspace and one folder, create a [relationship tuple](/sdk/erlang/relationship-tuple/relationship-tuples).
+
+:::warning
+If you delete a relation, Permit also deletes the relationship tuples and the role derivations that use it. Users lose the access that they had through them.
+:::
+
+### `relation_read()` fields \{#relation-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `key`, `id` | `binary()` | The key and the ID of the relation. |
+| `name` | `binary()` | The name of the relation. |
+| `description` | `binary()` or `null` | What the relation stands for. |
+| `subject_resource`, `subject_resource_id` | `binary()` | The key and the ID of the subject resource, such as `folder`. |
+| `object_resource`, `object_resource_id` | `binary()` | The key and the ID of the object resource, such as `document`. |
+| `organization_id`, `project_id`, `environment_id` | `binary()` | The IDs of the organization, the project, and the environment that the relation belongs to. |
+| `created_at`, `updated_at` | `binary()` | The times when the relation was created and last changed, in the ISO 8601 format. |
+
+## Resource roles \{#resource-roles}
+
+A resource role is a role that a user has on one instance of a resource, such as `editor` on `document:budget`. A role for tenants, which `permitio_roles` manages, counts for every object in a tenant.
+
+| Function | What it does |
+|---|---|
+| `permitio_resource_roles:create/3` | Creates a role of a resource. |
+| `permitio_resource_roles:get/3` | Reads a role. |
+| `permitio_resource_roles:update/4` | Changes the fields of a role that you name. |
+| `permitio_resource_roles:delete/3` | Deletes a role, with its permissions, assignments, and derivations. |
+| `permitio_resource_roles:list/3`, `permitio_resource_roles:all/3` | Read the roles of a resource. The pages have no counts. |
+
+`create/3` takes a `resource_role_create()` map, and `update/4` a `resource_role_update()` map:
+
+| Field | Create | Update | Description |
+|---|---|---|---|
+| `key` | Required | Not allowed | The key of the role: letters, digits, `-`, and `_`. |
+| `name` | Required | Optional | The name of the role. |
+| `permissions` | Optional | Optional | The keys of the actions and action groups that the role allows, without the resource, such as `~"read"`. A new list replaces the old one. |
+| `extended_roles` | Optional | Optional | The keys of other roles of this resource. The role also has all their permissions. |
+| `granted_to` | Optional | Optional, or `null` | The [role derivations](#role-derivations) of the role. `null` removes them. |
+| `description` | Optional | Optional, or `null` | What the role is for. |
+| `attributes` | Optional | Optional, or `null` | Your own metadata about the role. |
+
+### Example: create a role that extends another \{#create-a-role}
+
+This module adds the role `owner` to the resource `document`. An owner can delete a document, and do everything that an editor can:
+
+```erlang
+-module(add_resource_role).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Owner = #{
+        key => ~"owner",
+        name => ~"Owner",
+        permissions => [~"delete"],
+        extended_roles => [~"editor"]
+    },
+    case permitio_resource_roles:create(Permit, ~"document", Owner) of
+        {ok, #{key := Key, resource := Resource}} ->
+            io:format("created ~ts#~ts~n", [Resource, Key]);
+        {error, #{kind := conflict}} ->
+            io:format("document has a role owner already~n");
+        {error, #{message := Message}} ->
+            io:format("the role was not created: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/add_resource_role.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "add_resource_role:run()."
+```
+
+```text
+created document#owner
+```
+
+To give a user this role on one document, see [Assign a role on a resource instance](/sdk/erlang/user/assign-resource-role).
+
+If you delete a role, the roles that extend it stay, without the permissions that they had from it.
+
+### Add and remove permissions \{#permissions}
+
+`permitio_resource_roles:assign_permissions/4` adds permissions to a role, and `permitio_resource_roles:remove_permissions/4` takes some away. The other permissions of the role stay:
+
+```erlang
+{ok, #{permissions := More}} = permitio_resource_roles:assign_permissions(
+    my_permit, ~"document", ~"viewer", [~"update", ~"delete"]
+),
+io:format("after the first call: ~ts~n", [lists:join(", ", More)]),
+{ok, #{permissions := Fewer}} = permitio_resource_roles:remove_permissions(
+    my_permit, ~"document", ~"viewer", [~"update", ~"delete"]
+),
+io:format("after the second call: ~ts~n", [lists:join(", ", Fewer)]).
+```
+
+```text
+after the first call: read, update, delete
+after the second call: read
+```
+
+`permitio_resource_roles:remove_permissions/4` skips a permission that the role doesn't have, without an error. It also skips a permission with the resource in front, such as `~"document:update"`, so the role keeps it. Compare the `permissions` of the reply with what you expect.
+
+### Read the roles above and below a role \{#ancestors}
+
+`permitio_resource_roles:ancestors/3` returns the roles that a role extends, the roles that they extend, and so on. `permitio_resource_roles:descendants/3` returns the roles that extend it. Use the second one before you change a role, to see which others change with it:
+
+```erlang
+{ok, Above} = permitio_resource_roles:ancestors(my_permit, ~"document", ~"owner"),
+{ok, Below} = permitio_resource_roles:descendants(my_permit, ~"document", ~"editor"),
+[io:format("owner extends ~ts~n", [Key]) || #{key := Key} <- Above],
+[io:format("~ts changes with editor~n", [Key]) || #{key := Key} <- Below].
+```
+
+```text
+owner extends editor
+owner changes with editor
+```
+
+### `resource_role_read()` fields \{#role-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `key`, `id` | `binary()` | The key and the ID of the role. |
+| `name` | `binary()` | The name of the role. |
+| `resource`, `resource_id` | `binary()` | The key and the ID of the resource of the role. |
+| `permissions` | List of `binary()`, or `null` | The keys of the actions and action groups that the role itself allows. |
+| `extended_roles` | List of `binary()` | The keys of the roles that the role extends. |
+| `granted_to` | `derived_role_block_read()` or `null` | The derivations, with an `id`, the rules in `users_with_role`, and the `settings`. |
+| `description` | `binary()` or `null` | What the role is for. |
+| `attributes` | Hidden map or `null` | Your own metadata about the role. Read it with `permitio:reveal/1`. |
+| `organization_id`, `project_id`, `environment_id` | `binary()` | The IDs of the organization, the project, and the environment that the role belongs to. |
+| `created_at`, `updated_at` | `binary()` | The times when the role was created and last changed, in the ISO 8601 format. |
+
+## Role derivations \{#role-derivations}
+
+A role derivation gives a role on an object to the users who have a role on a related object. With the rule "a viewer of a folder is a viewer of each document in it", you share a folder with one role assignment.
+
+A `derived_role_rule_create()` map describes one rule. `permitio_resource_roles:delete_role_derivation/4` takes a `derived_role_rule_delete()` map with the same fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `role` | `binary()` | Yes | The key of the role on the related resource, such as `~"viewer"`. |
+| `on_resource` | `binary()` | Yes | The key of the related resource, such as `~"folder"`. |
+| `linked_by_relation` | `binary()` | Yes | The key of the relation, such as `~"parent"`. |
+| `settings` | `role_derivation_settings()` | No | Not used by `create_role_derivation/4`. See [conditions](#conditions). |
+
+### Example: derive a role from the parent folder \{#create-a-derivation}
+
+This code gives the role `viewer` on a document to each viewer of the document's folder:
+
+```erlang
+{ok, Rule} = permitio_resource_roles:create_role_derivation(my_permit, ~"document", ~"viewer", #{
+    role => ~"viewer", on_resource => ~"folder", linked_by_relation => ~"parent"
+}),
+#{role := Role, on_resource := Resource, linked_by_relation := Relation} = Rule,
+io:format("a ~ts of the ~ts (~ts) is a viewer~n", [Role, Resource, Relation]).
+```
+
+```text
+a viewer of the folder (parent) is a viewer
+```
+
+The reply is a `derived_role_rule_read()` map. It has the fields of the rule, the IDs `role_id`, `resource_id`, and `relation_id`, and the `settings` that count for it.
+
+### Example: check the derived role \{#check-a-derivation}
+
+`folder:finance` is the parent of `document:budget`. The first line makes `john@permit.io` a viewer of the folder, and `sam@permit.io` has no role. The policy decision point (PDP) decides about the document:
+
+```erlang
+Viewer = #{role => ~"viewer", resource_instance => ~"folder:finance"},
+{ok, _} = permitio_users:assign_role(my_permit, ~"john@permit.io", Viewer),
+timer:sleep(2000),
+Budget = #{type => ~"document", key => ~"budget", tenant => ~"acme-corp"},
+Print = fun(User) ->
+    case permitio:check(my_permit, User, ~"read", Budget) of
+        {ok, true} -> io:format("~ts can read the budget~n", [User]);
+        {ok, false} -> io:format("~ts can't read the budget~n", [User]);
+        {error, #{message := Message}} -> io:format("no access for ~ts: ~ts~n", [User, Message])
+    end
+end,
+lists:foreach(Print, [~"john@permit.io", ~"sam@permit.io"]).
+```
+
+```text
+john@permit.io can read the budget
+sam@permit.io can't read the budget
+```
+
+The pause gives the PDP time to get the new assignment. In your application, [wait for the PDP](/sdk/erlang/user/assign-role#wait-for-the-pdp) instead. If the PDP can't be reached, the check returns an error, and the code gives no access.
+
+### Conditions for a derivation \{#conditions}
+
+With the setting `no_direct_roles_on_object`, a user who has a role assigned on the object itself doesn't get the derived role there. For example, a user with the role `viewer` on one document stays a viewer of it, also as an editor of the folder.
+
+`permitio_resource_roles:update_role_derivation_conditions/4` sets the condition for all derivations of a role, and for those that the role gets later:
+
+```erlang
+{ok, Settings} = permitio_resource_roles:update_role_derivation_conditions(
+    my_permit, ~"document", ~"editor", #{no_direct_roles_on_object => true}
+),
+io:format("~p~n", [Settings]).
+```
+
+```text
+#{no_direct_roles_on_object => true}
+```
+
+To set the condition for one rule alone, give the rule with its `settings` to `permitio_resource_roles:update/4`. `permitio_resource_roles:create_role_derivation/4` accepts `settings`, but the Permit API doesn't keep them, so the derivation applies without the condition:
+
+```erlang
+Rule = #{
+    role => ~"viewer",
+    on_resource => ~"folder",
+    linked_by_relation => ~"parent",
+    settings => #{no_direct_roles_on_object => true}
+},
+{ok, #{granted_to := #{users_with_role := [Stored]}}} = permitio_resource_roles:update(
+    my_permit, ~"document", ~"viewer", #{granted_to => #{users_with_role => [Rule]}}
+),
+io:format("~p~n", [maps:get(settings, Stored)]).
+```
+
+```text
+#{no_direct_roles_on_object => true}
+```
+
+`users_with_role` in an update replaces the list of rules, so name every rule that the role is to have. To change the settings of a rule that the role has already, remove the rule with one update, and add it with the new settings in the next.
+
+### Remove a derivation \{#delete-a-derivation}
+
+`permitio_resource_roles:delete_role_derivation/4` takes the rule to remove:
+
+```erlang
+Rule = #{role => ~"viewer", on_resource => ~"folder", linked_by_relation => ~"parent"},
+case permitio_resource_roles:delete_role_derivation(my_permit, ~"document", ~"viewer", Rule) of
+    ok -> io:format("the derivation is gone~n");
+    {error, #{kind := not_found}} -> io:format("there is no such derivation~n");
+    {error, #{message := Message}} -> io:format("not removed: ~ts~n", [Message])
+end.
+```
+
+```text
+the derivation is gone
+```
+
+The client can send this request again after a lost connection. If the first request deleted the derivation, the second one finds nothing, and the call returns `not_found`. So `not_found` can also mean that your call removed it.
+
+## Example: create a resource role from Elixir \{#elixir}
+
+```elixir
+{:ok, role} =
+  :permitio_resource_roles.create(:my_permit, "folder", %{
+    key: "editor",
+    name: "Editor",
+    permissions: ["read"]
+  })
+
+IO.puts("created #{role.resource}##{role.key}")
+```
+
+```text
+created folder#editor
+```
+
+## When a permission check uses the change \{#wait-for-the-pdp}
+
+A policy decision point (PDP) gets the change after the call returns, so a permission check right after `permitio_resource_roles:create/3` can use the old policy. This call can't wait for the PDP: `permitio:wait_for_sync/2` counts for users, tenants, roles of users, resource instances, and relationship tuples.
+
+## Errors for resource roles and relations \{#errors}
+
+If a call fails, it returns `{error, Error}`. `Error` is a map with the `kind` of the error and a `message` for your log:
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `conflict` | 409 | The resource has a role or a relation with this key, or the role has this derivation. |
+| `not_found` | 404 | There is no such resource, role, relation, or derivation, or the call names an action that the resource doesn't have. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | A key is blank or has a character such as `/`, or a map has a field with an unknown name or a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats a call that reads, deletes, or removes, and `permitio_resource_roles:update_role_derivation_conditions/4`, up to 3 times after status 429, 500, 502, 503, or 504, and after a lost connection. It repeats a call that creates, updates, or assigns only after status 429. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Common mistakes with resource roles and relations \{#common-mistakes}
+
+- **The relation on the wrong resource.** For "a folder is the parent of a document", create the relation on `document`, with `folder` as the `subject_resource`.
+- **A derivation without relationship tuples.** The rule applies only to objects that a tuple links. Create the tuples with [`permitio_relationship_tuples:create/2`](/sdk/erlang/relationship-tuple/relationship-tuples#create).
+- **`permitio_roles` for a role on an object.** `permitio_roles` manages the roles for tenants. A role that you assign on `document:budget` has to be a role of the resource `document`.
+- **A check without the key of the object.** A resource role counts only for one instance, so pass `key` and `tenant` in the resource of the check.
+
+## Related functions \{#related}
+
+- [Create a resource with roles and relations](/sdk/erlang/resource/create#roles-and-relations)
+- [Relationship tuples with the Erlang SDK](/sdk/erlang/relationship-tuple/relationship-tuples)
+- [Assign a role on a resource instance](/sdk/erlang/user/assign-resource-role)
+- [Building ReBAC policies](/how-to/build-policies/rebac/building-rebac-policies)

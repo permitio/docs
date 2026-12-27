@@ -1,0 +1,227 @@
+---
+title: Define actions and attributes of a resource with the Erlang SDK
+sidebar_label: Actions and attributes
+sidebar_position: 7
+description: "Create, read, change, and delete the actions, action groups, and attributes of a resource with the Erlang SDK, without touching the others."
+---
+
+Three modules of the Erlang SDK change single parts of a resource in a Permit.io environment: `permitio_resource_actions`, `permitio_resource_action_groups`, and `permitio_resource_attributes`. This reference is for Erlang and Elixir developers who extend their policy schema from backend code. Each call changes one part and keeps all others. To send whole sets, use [`permitio_resources:update/3`](/sdk/erlang/resource/update).
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## Functions of the three modules \{#functions}
+
+The modules have the same functions. `Module` in this table is the name of one of them:
+
+| Function | Result | Effect |
+|---|---|---|
+| `Module:create(Client, Resource, Part)` | `{ok, Part}` | Creates a part. |
+| `Module:get(Client, Resource, Key)` | `{ok, Part}` | Reads one part. |
+| `Module:list(Client, Resource, Options)` | `{ok, Page}` | Reads one page of parts. |
+| `Module:all(Client, Resource, Options)` | An iterator | Reads every part. |
+| `Module:update(Client, Resource, Key, Update)` | `{ok, Part}` | Changes the fields that `Update` has. |
+| `Module:delete(Client, Resource, Key)` | `ok` | Deletes the part. |
+
+Each function returns `{error, Error}` if it fails. `Resource` and `Key` are the key or the ID. You can leave `Options` out.
+
+The options `page` (from 1) and `per_page` (30 by default, 100 for `all`, and up to 100) select a page. For actions and action groups, the option `attributes` finds the parts with these attributes, such as `#{risk => ~"high"}`. `total_count` and `page_count` of a page are `null`. The list is empty for a resource that doesn't exist.
+
+## Actions \{#actions}
+
+An action is something that a user can do with a resource, such as `read`. A permission check asks about one action.
+
+```erlang
+-spec create(permitio:client(), Resource :: binary(), permitio_models:resource_action_create()) ->
+    {ok, permitio_models:resource_action_read()} | {error, permitio:error()}.
+```
+
+### Fields of an action \{#action-fields}
+
+| Field | In a create | In an update | Description |
+|---|---|---|---|
+| `key` | `binary()`, required | Can't change | The key of the action: letters, digits, `-`, and `_`. |
+| `name` | `binary()`, required | `binary()` | The name of the action. |
+| `description` | `binary()` | `binary()`, or `null` to clear it | What the action does. |
+| `attributes` | A map | A map that replaces the old one, or `null` | Your own data about the action. |
+
+A `resource_action_read()` map in a reply has these fields, and also `id`, `permission_name` (such as `document:read`), `resource_id`, `organization_id`, `project_id`, `environment_id`, `created_at`, and `updated_at`. `attributes` is a hidden value or `null`.
+
+### Example: add an action and allow it for a role \{#create-action}
+
+This module adds the action `approve` to `document`, and allows it for the tenant role `admin`:
+
+```erlang
+-module(add_action).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    Action = #{key => ~"approve", name => ~"Approve", attributes => #{risk => ~"high"}},
+    case permitio_resource_actions:create(Permit, ~"document", Action) of
+        {ok, #{permission_name := Permission}} -> allow(Permit, Permission);
+        {error, #{kind := conflict}} -> io:format("the key approve is taken~n");
+        {error, #{message := Message}} -> io:format("not created: ~ts~n", [Message])
+    end.
+
+allow(Permit, Permission) ->
+    case permitio_roles:assign_permissions(Permit, ~"admin", [Permission]) of
+        {ok, #{key := Role}} -> io:format("~ts allows ~ts~n", [Role, Permission]);
+        {error, #{message := Message}} -> io:format("not allowed: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/add_action.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "add_action:run()."
+```
+
+```text
+admin allows document:approve
+```
+
+Until a role or a policy allows the action, the policy decision point (PDP) denies it for everyone.
+
+### Example: list, change, and delete actions \{#manage-actions}
+
+```erlang
+{ok, Actions} = permitio_pages:to_list(permitio_resource_actions:all(my_permit, ~"document")),
+io:format("~0p~n", [lists:sort([Key || #{key := Key} <- Actions])]),
+Update = #{description => ~"Moves the document to the archive"},
+{ok, #{description := Text}} =
+    permitio_resource_actions:update(my_permit, ~"document", ~"delete", Update),
+io:format("~ts~n", [Text]),
+ok = permitio_resource_actions:delete(my_permit, ~"document", ~"delete"),
+{error, #{kind := Kind}} = permitio_resource_actions:get(my_permit, ~"document", ~"delete"),
+io:format("~p~n", [Kind]).
+```
+
+```text
+[<<"create">>,<<"delete">>,<<"read">>,<<"update">>]
+Moves the document to the archive
+not_found
+```
+
+:::warning Deleting an action removes permissions
+`permitio_resource_actions:delete/3` also deletes the permissions and the rules of condition sets that allow the action. Action groups lose the action. A check of the action is then always denied.
+:::
+
+## Action groups \{#action-groups}
+
+An action group names several actions of a resource. A role that has the group as a permission allows all of them.
+
+```erlang
+-spec create(
+    permitio:client(), Resource :: binary(), permitio_models:resource_action_group_create()
+) ->
+    {ok, permitio_models:resource_action_group_read()} | {error, permitio:error()}.
+```
+
+An action group has the fields of an action, and one more:
+
+| Field | In a create | In an update | Description |
+|---|---|---|---|
+| `actions` | List of `binary()`, `[]` by default | A list that replaces the old one | The keys of the actions, which have to exist. |
+
+A `resource_action_group_read()` map in a reply has the fields of an action in a reply, without `permission_name`, and with `actions`.
+
+### Example: allow several actions with one permission \{#create-action-group}
+
+```erlang
+{ok, #{key := Group, actions := Actions}} =
+    permitio_resource_action_groups:create(my_permit, ~"document", #{
+        key => ~"writing", name => ~"Writing", actions => [~"create", ~"update"]
+    }),
+{ok, #{permissions := Permissions}} =
+    permitio_roles:assign_permissions(my_permit, ~"viewer", [~"document:writing"]),
+io:format("~ts: ~0p~n~0p~n", [Group, Actions, Permissions]).
+```
+
+The permission names the group, and not the single actions:
+
+```text
+writing: [<<"create">>,<<"update">>]
+[<<"document:read">>,<<"document:writing">>]
+```
+
+Check the actions, such as `~"update"`, and not the group. An action and an action group of one resource can't have the same key. If you delete a group, the permissions that name it are deleted too.
+
+## Attributes \{#attributes}
+
+An attribute defines a property that each instance of the resource can have, such as `classification`. The conditions of resource sets use them in attribute-based access control (ABAC).
+
+```erlang
+-spec create(
+    permitio:client(), Resource :: binary(), permitio_models:resource_attribute_create()
+) ->
+    {ok, permitio_models:resource_attribute_read()} | {error, permitio:error()}.
+```
+
+### Fields of an attribute \{#attribute-fields}
+
+| Field | In a create | In an update | Description |
+|---|---|---|---|
+| `key` | `binary()`, required | Can't change | The key of the attribute: letters, digits, `-`, and `_`. |
+| `type` | `binary()`, required | `binary()` | `~"string"`, `~"number"`, `~"bool"`, `~"time"`, `~"array"`, `~"json"`, `~"object"`, or `~"object_array"`. |
+| `description` | `binary()` | `binary()`, or `null` to clear it | What the attribute means. |
+
+A `resource_attribute_read()` map in a reply has these fields, and also `id`, `built_in` (`true` for an attribute that Permit manages), `resource_id`, `resource_key`, `organization_id`, `project_id`, `environment_id`, `created_at`, and `updated_at`.
+
+### Example: define an attribute and use it in a check \{#create-attribute}
+
+This code defines the attribute `private`. A check can then send its value with the resource:
+
+```erlang
+{ok, #{key := Key, type := Type}} =
+    permitio_resource_attributes:create(my_permit, ~"document", #{
+        key => ~"private", type => ~"bool"
+    }),
+io:format("defined ~ts as ~ts~n", [Key, Type]),
+Document = #{type => ~"document", tenant => ~"acme-corp", attributes => #{private => true}},
+case permitio:check(my_permit, ~"sam@permit.io", ~"read", Document) of
+    {ok, true} -> io:format("sam may read it~n");
+    {ok, false} -> io:format("sam may not read it~n");
+    {error, #{message := Message}} -> io:format("sam may not read it: ~ts~n", [Message])
+end.
+```
+
+No role and no policy gives `sam@permit.io` access, so the PDP denies the check:
+
+```text
+defined private as bool
+sam may not read it
+```
+
+The definition alone changes no decision. A resource set with a condition on `private` does. See [ABAC policy components](/how-to/build-policies/abac/components).
+
+:::warning Deleting an attribute deletes resource sets
+`permitio_resource_attributes:delete/3` also deletes the resource sets of this resource whose conditions use the attribute, the sets below them, and the rules of all these sets. Users can lose access.
+:::
+
+## Errors of the three modules \{#errors}
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `conflict` | 409 | The key is taken. Actions and action groups of a resource share their keys. |
+| `not_found` | 404 | The environment has no such resource or part, or an action group names an action that doesn't exist. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | A key is blank or has a character such as `/`, or a map or an option has a field with an unknown name or a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats a request to create or update only after status 429. It repeats the other requests also after status 500, 502, 503, or 504, and after a lost connection. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Common mistakes with the parts of a resource \{#common-mistakes}
+
+- **An action for a condition.** Don't create an action `read_private`. Use the action `read` and an attribute `private`.
+- **The value in the definition.** An attribute definition has a type and no value. The value belongs to a [resource instance](/sdk/erlang/resource-instance/resource-instances), or to the resource of a check.
+- **The arguments in another order.** The resource comes before the key of the part: `permitio_resource_actions:get(Client, ~"document", ~"read")`.
+
+## Related resource functions \{#related}
+
+- [Resource roles and relations with the Erlang SDK](/sdk/erlang/resource/roles-and-relations)
+- [Add or remove the permissions of a role with the Erlang SDK](/sdk/erlang/role/assign-permissions)
+- [Update a resource with the Erlang SDK](/sdk/erlang/resource/update)
+- [Define user attributes with the Erlang SDK](/sdk/erlang/user/user-attributes-and-invites#user-attribute-definitions)
