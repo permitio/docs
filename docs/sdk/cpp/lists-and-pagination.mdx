@@ -1,0 +1,361 @@
+---
+sidebar_position: 10
+title: Lists and pagination in the C++ SDK
+sidebar_label: Lists and pagination
+description: "Read one page or every page of a list with the C++ SDK, filter the list, count its items, and handle an error in the middle of a loop."
+---
+
+Every list in the C++ SDK has two methods: a `list` method returns one page with its counts, and an `all` method returns a range that reads every page. This reference is for C++ developers who read users, tenants, role assignments, or other Permit.io objects from backend code.
+
+Use `all` when you process every item, for example in a sync job. Use `list` when you show one page at a time, for example in an admin screen.
+
+| Service | One page | Every page |
+| --- | --- | --- |
+| `client.users()`, `client.tenants()`, `client.roles()`, `client.resources()`, and most others | `list` | `all` |
+| `client.resource_instances()`, `client.relationship_tuples()`, `client.role_assignments()`, with the details of related objects | `list_detailed` | `all_detailed` |
+| `client.tenants()`, for the users of a tenant | `list_tenant_users` | `all_tenant_users` |
+| `client.groups()`, for the users, roles, children, and parents of a group | `list_users`, `list_roles`, `list_children`, `list_parents` | `all_users`, `all_roles`, `all_children`, `all_parents` |
+| `client`, for the role assignments that a container policy decision point (PDP) holds | `get_local_role_assignments` | `get_all_local_role_assignments` |
+
+## Read every item with an `all` method \{#read-every-item}
+
+An `all` method returns a `permit::Paged<T>`, a range for a `for` loop. This program prints every tenant of the environment. Set the environment variable `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+
+    for (const permit::TenantRead& tenant : client.tenants().all()) {
+      std::cout << tenant.key << ": " << tenant.name << '\n';
+    }
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+For an environment with three tenants, the program prints:
+
+```text title="Output"
+default: Default Tenant
+acme-corp: Acme Corp
+example-corp: Example Corp
+```
+
+The other samples on this page use the `client` of this program.
+
+A `permit::Paged` range works like this:
+
+- **`all` itself sends no request.** The loop asks for the first page when it starts, and for the next page when it has used the last item of a page. A loop that ends early with `break` or `return` reads no further pages.
+- **Each step of the loop can throw**, because it can send a request. Put the `try` block around the whole loop.
+- **Each page is a call of its own**, with its own time limit and its own retries. A loop over many pages can take much longer than the time limit of one call.
+- **Each loop over the same range starts again** from the first page, and sends the requests again.
+- **An item is valid until the next step.** Copy what you need after the loop. A reference to an item, or a `std::string_view` into it, is not valid after the step.
+- **The list isn't a snapshot.** An item that somebody creates or deletes during the loop can move other items to another page, so the loop can miss an item or see one twice.
+
+### Keep the items after the loop \{#keep-items}
+
+A `permit::Paged` has no `size()`, and its iterators read the list once. To sort the items, to count them, or to go through them several times, copy them into a container:
+
+```cpp
+std::vector<std::string> keys;
+for (const permit::UserRead& user : client.users().all()) keys.push_back(user.key);
+
+std::sort(keys.begin(), keys.end());
+std::cout << keys.size() << " users, the first is " << keys.front() << '\n';
+```
+
+```text title="Output"
+2 users, the first is jane@permit.io
+```
+
+### Delete the items that a loop finds \{#delete-items}
+
+If a loop deletes the items that it reads, the items after them move to pages that the loop has read already, and the loop misses them. Copy the keys first, and delete in a second loop:
+
+```cpp
+permit::ResourceInstanceListOptions drafts;
+drafts.resource = "document";
+drafts.search = {"draft-"};
+
+std::vector<std::string> found;
+for (const permit::ResourceInstanceRead& instance : client.resource_instances().all(drafts)) {
+  found.push_back(instance.resource + ":" + instance.key);
+}
+for (const std::string& instance : found) {
+  client.resource_instances().remove(instance);
+  std::cout << "deleted " << instance << '\n';
+}
+```
+
+```text title="Output"
+deleted document:draft-1
+deleted document:draft-2
+```
+
+To delete many objects with one request, see [Bulk operations](/sdk/cpp/bulk-operations).
+
+### Limit the time of a whole loop \{#limit-the-time}
+
+`ClientOptions::timeout` limits each call, and so each page. To limit the whole loop, look at the clock in it:
+
+```cpp
+const auto end = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+int seen = 0;
+bool complete = true;
+for (const permit::RoleAssignmentRead& held : client.role_assignments().all()) {
+  if (std::chrono::steady_clock::now() > end) {
+    complete = false;
+    break;
+  }
+  ++seen;
+  std::cout << held.user << " is " << held.role << '\n';
+}
+std::cout << seen << " role assignments" << (complete ? "\n" : ", and there can be more\n");
+```
+
+```text title="Output"
+john@permit.io is admin
+jane@permit.io is viewer
+2 role assignments
+```
+
+## Read one page with a `list` method \{#read-one-page}
+
+A `list` method takes the number of the page and its size, and returns a `permit::Page<T>`. This code reads the second page of 50 users:
+
+```cpp
+permit::UserListOptions options;
+options.page = 2;
+options.per_page = 50;
+
+const permit::Page<permit::UserRead> page = client.users().list(options);
+for (const permit::UserRead& user : page.items) {
+  std::cout << user.key << ": " << user.email.value_or("no email") << '\n';
+}
+std::cout << "page " << options.page << " of " << page.page_count.value_or(0) << '\n';
+```
+
+For an environment with 52 users, the code prints:
+
+```text title="Output"
+sam@permit.io: sam@permit.io
+lee@permit.io: no email
+page 2 of 2
+```
+
+Without options, a `list` method reads the first page in the default size.
+
+### Members that choose the page \{#list-options}
+
+Each options type, such as `permit::UserListOptions`, has these two members. Lists without filters, such as `client.projects().list()`, take a `permit::ListOptions`, which has nothing else.
+
+| Member | Type | Default | Description |
+| --- | --- | --- | --- |
+| `page` | `int` | `1` | The number of the page. The first page is 1. An `all` method starts at this page. |
+| `per_page` | `std::optional<int>` | Not set | The number of items on a page. If it is not set, a `list` method returns 30 items, and an `all` method asks for the largest pages that the list allows. |
+
+### Members of `permit::Page` \{#counts}
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `items` | `std::vector<T>` | The items. The vector is empty for a page without items. |
+| `total_count` | `std::optional<std::int64_t>` | The number of items on all pages that match the filters, if the reply has it. |
+| `page_count` | `std::optional<std::int64_t>` | The number of pages, if the reply has it. |
+
+Whether a reply has the counts depends on the list:
+
+| List | `total_count` |
+| --- | --- |
+| Users, the users of a tenant, invites, groups and their lists, resource relations, API keys, audit logs, and every `list_detailed` method | Always set |
+| Tenants, roles, resources, condition sets, and role assignments | Set if you set `include_total_count` in the options. The Permit API marks this parameter as deprecated. |
+| Resource instances and relationship tuples | Not set. Use `list_detailed`. |
+| Projects, environments, PDPs, condition set rules, proxy configs, resource actions, action groups, resource roles, attributes, and local role assignments | Not set |
+
+### Count the items of a list \{#count}
+
+To count without reading the items, ask for a page with one item, and read `total_count`:
+
+```cpp
+permit::ResourceInstanceListOptions documents;
+documents.resource = "document";
+documents.tenant = "acme-corp";
+documents.per_page = 1;
+
+const auto page = client.resource_instances().list_detailed(documents);
+if (page.total_count) {
+  std::cout << *page.total_count << " documents in Acme Corp\n";
+} else {
+  std::cout << "the reply has no count\n";
+}
+```
+
+```text title="Output"
+128 documents in Acme Corp
+```
+
+Don't use `value_or(0)` for a count that a decision depends on. An empty `total_count` means that the reply has no count, not that there are no items.
+
+## Page size limits \{#limits}
+
+| List | Largest `per_page` | Size without `per_page` in `list` | Size without `per_page` in `all` |
+| --- | --- | --- | --- |
+| Role assignments: `client.role_assignments()` | 1,000 | 30 | 1,000 |
+| All other lists | 100 | 30 | 100 |
+
+- **`list` sends `per_page` as you give it.** Above the limit, the Permit API answers with status 422, and the call throws a `permit::ValidationError`.
+- **`all` lowers a larger `per_page` to the limit**, so it doesn't throw.
+- **Below 1, both throw** a `std::invalid_argument`, and the SDK sends no request. The same is true for `page`.
+
+Audit logs have a second limit: the Permit API serves only the first 10,000 logs of a list, and answers with status 400 for a page after them. To read older logs, narrow the list with a time range, as [Read audit logs](/sdk/cpp/environment-administration#audit-logs) shows.
+
+## Filter a list \{#filters}
+
+Set the filter members of the options type. An item has to match all of them. This code reads the role assignments of two users in one tenant:
+
+```cpp
+permit::RoleAssignmentListOptions options;
+options.tenants = {"acme-corp"};
+options.users = {"john@permit.io", "jane@permit.io"};
+
+for (const permit::RoleAssignmentRead& held : client.role_assignments().all(options)) {
+  std::cout << held.user << " is " << held.role;
+  if (held.resource_instance) std::cout << " on " << *held.resource_instance;
+  std::cout << '\n';
+}
+```
+
+```text title="Output"
+john@permit.io is admin
+jane@permit.io is editor on document:2026-report
+```
+
+These lists have filters:
+
+| Service | Options type | Filter members |
+| --- | --- | --- |
+| `client.users()` | `permit::UserListOptions` | `search` (part of a key, an email, a first name, or a last name), `search_operator`, `role` (a role in a tenant) |
+| `client.tenants()` | `permit::TenantListOptions` | `search` (part of a name or a key), `attributes` |
+| `client.tenants()`, for `list_tenant_users` | `permit::TenantUserListOptions` | `search`, `role` (a role in this tenant) |
+| `client.role_assignments()` | `permit::RoleAssignmentListOptions` | `users`, `roles`, `tenants` (up to 100 keys or IDs each), `resource`, `resource_instance` |
+| `client.resource_instances()` | `permit::ResourceInstanceListOptions` | `tenant`, `resource`, `search` (up to 25 texts, or 100 in a detailed list) |
+| `client.relationship_tuples()` | `permit::RelationshipTupleListOptions` | `tenant`, `subject`, `relation`, `object_key`, `subject_type`, `object_type` |
+| `client.roles()`, `client.resources()` | `permit::RoleListOptions`, `permit::ResourceListOptions` | `search` (part of a name or a key), `attributes`, and for resources `include_built_in` |
+| `client.resource_actions()`, `client.resource_action_groups()` | `permit::ResourceActionListOptions`, `permit::ResourceActionGroupListOptions` | `attributes` |
+| `client.condition_sets()` | `permit::ConditionSetListOptions` | `type`, `search` (part of a name or a key) |
+| `client.condition_set_rules()` | `permit::ConditionSetRuleListOptions` | `user_set`, `permission`, `resource_set` |
+| `client.groups()` | `permit::GroupListOptions` | `tenant`, `resource`, `search` (part of a key) |
+| `client.user_invites()` | `permit::UserInviteListOptions` | `role`, `tenant`, `search` (part of an email, a key, or a name) |
+| `client.api_keys()` | `permit::ApiKeyListOptions` | `object_type`, `project_id` |
+| `client.audit_logs()` | `permit::AuditLogListOptions` | Users, tenant, action, resources, decision, and time range |
+
+If you route calls through a PDP with [`facts_via_pdp`](/sdk/cpp/configuration#facts-via-pdp), use container version 0.9.17 or later for filters with several values. Earlier containers forward only the last value of each filter, such as the last key in `users`, without reporting an error.
+
+### Filter by attribute \{#filter-by-attribute}
+
+`attributes` takes a `permit::JsonObject`. This code finds the tenants that match both values:
+
+```cpp
+permit::TenantListOptions options;
+options.attributes = {{"tier", "gold"}, {"seats", 10}};
+
+for (const permit::TenantRead& tenant : client.tenants().all(options)) {
+  std::cout << tenant.key << '\n';
+}
+```
+
+```text title="Output"
+acme-corp
+```
+
+The Permit API compares the values as texts, and upper and lower case differ. `true` also finds the text `"true"`, and `10` doesn't find a value that was saved as `10.0`. A list, an object, or null as the value throws a `std::invalid_argument`.
+
+### A filter without a value \{#empty-filters}
+
+A filter that you don't set, or that is `std::nullopt`, doesn't filter. A filter that is an empty list or a blank text throws a `std::invalid_argument`, and the SDK sends no request. A lookup in your code that found nothing therefore never turns into a list of everything:
+
+```cpp
+const std::vector<std::string> my_tenants;  // The lookup of your application found none.
+
+permit::RoleAssignmentListOptions options;
+options.tenants = my_tenants;
+try {
+  for (const permit::RoleAssignmentRead& held : client.role_assignments().all(options)) {
+    std::cout << held.user << '\n';
+  }
+} catch (const std::invalid_argument& error) {
+  std::cout << error.what() << '\n';
+}
+```
+
+```text title="Output"
+list_role_assignments: tenant is empty. Leave it out to get everything
+```
+
+Test for the empty case before the call. If the lookup found no tenants, there are no role assignments to show.
+
+Two filters differ:
+
+- **`{}` doesn't filter.** `options.tenants = {}` sets the member to `std::nullopt` and not to an empty list, so the call returns everything.
+- **`role` in `permit::UserListOptions` and `permit::TenantUserListOptions` can be an empty text.** It then lists the users who have no role at all.
+
+## Errors in lists \{#errors}
+
+If a page fails, the step of the loop throws, and the loop ends. The items that the loop has handled before stay handled:
+
+```cpp
+int copied = 0;
+try {
+  for (const permit::UserRead& user : client.users().all()) {
+    ++copied;
+    std::cout << "copied " << user.key << '\n';
+  }
+  std::cout << "copied every user\n";
+} catch (const permit::Error& error) {
+  std::cout << "stopped after " << copied << " users\n" << error.what() << '\n';
+}
+```
+
+If the second page fails after all retries, the code prints:
+
+```text title="Output"
+copied john@permit.io
+copied jane@permit.io
+stopped after 2 users
+list_users: status 503
+```
+
+Don't treat a list that ended with an exception as the complete list. In a job that deletes what is missing from the list, end the job instead.
+
+| Exception | Cause |
+| --- | --- |
+| `permit::ValidationError` | Status 422: `per_page` is above the limit of the list. |
+| `permit::NotFoundError` | Status 404: a filter names an object that doesn't exist, in lists such as role assignments and invites. |
+| `permit::RateLimitError` | Status 429 after the retries. Each page counts toward the [API rate limits](/api/api-with-cli#rate-limiting). |
+| `permit::UnauthorizedError`, `permit::ForbiddenError` | Status 401 or 403: the API key is invalid, or has no access to the list. |
+| `permit::ConnectionError`, `permit::TimeoutError` | No reply came, or not in time. |
+| `std::invalid_argument` | `page` or `per_page` is below 1, or a filter is blank or empty. The SDK sends no request. |
+
+For every exception and the retry rules, see [Handle errors and retries with the C++ SDK](/sdk/cpp/errors-and-retries).
+
+## Lists whose pages can be empty \{#empty-pages}
+
+An `all` loop ends at the first page without items. In two lists, a page can be empty although others follow, because the Permit API leaves some items out of their page:
+
+- **`client.role_assignments().list_detailed()`** leaves out an assignment whose user or role no longer exists. `all_detailed` ends at a page that has only such assignments. This is most likely with small pages, so don't set `per_page`, or use `all`, which has these assignments too.
+- **`client.elements().list_operation_approvals()`** leaves out what the user can't review. It has no `all` method. Read the next page while the number of the page times `per_page` is less than `total_count`.
+
+## Related pages
+
+- [List users with the C++ SDK](/sdk/cpp/user/list)
+- [List tenants with the C++ SDK](/sdk/cpp/tenant/list)
+- [Bulk operations with the C++ SDK](/sdk/cpp/bulk-operations)
+- [Use the AuthZEN API with the C++ SDK](/sdk/cpp/authzen): the search methods return all results in one reply.
+- [Query a container PDP with the C++ SDK](/sdk/cpp/container-pdp-queries)
