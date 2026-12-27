@@ -1,0 +1,435 @@
+---
+sidebar_position: 11
+title: Bulk operations with the Erlang SDK
+sidebar_label: Bulk operations
+description: "Create, replace, or delete users, tenants, resource instances, role assignments, relationship tuples, and roles in bulk with the Erlang SDK, and wait for background tasks."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+The bulk functions of the Erlang SDK create, replace, or delete many objects in one request to the Permit.io API. This reference is for Erlang and Elixir developers who sync application data into Permit, for example during an initial import. It describes version 1 of the `permitio` package. The last section covers background tasks, which the Permit API runs after it answers.
+
+The examples assume a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## Bulk functions and their limits \{#limits}
+
+| Function | Effect | Maximum items per call | Returns |
+|---|---|---|---|
+| `permitio_users:bulk_create/2` | Creates users. | 3,000 | `ok` |
+| `permitio_users:bulk_replace/2` | Creates or updates users. | 3,000 | `ok` |
+| `permitio_users:bulk_delete/2` | Deletes users by key or ID. | 3,000 | `ok` |
+| `permitio_tenants:bulk_create/2` | Creates tenants. | 2,000 | `ok` |
+| `permitio_tenants:bulk_delete/2` | Deletes tenants, and all their data, by key or ID. | 2,000 | `ok` |
+| `permitio_resource_instances:bulk_replace/2` | Creates resource instances or replaces their attributes. | 3,000 | `ok` |
+| `permitio_resource_instances:bulk_delete/2` | Deletes resource instances by `<resource>:<key>`. | 3,000 | `ok` |
+| `permitio_role_assignments:bulk_assign/2`, `bulk_assign/3` | Assigns roles. | 2,000 | `{ok, #{assignments_created := Count}}` |
+| `permitio_role_assignments:bulk_unassign/2` | Unassigns roles. | 2,000 | `{ok, #{assignments_removed := Count}}` |
+| `permitio_relationship_tuples:bulk_create/2` | Creates relationship tuples. | 1,000 | `ok` |
+| `permitio_relationship_tuples:bulk_delete/2` | Deletes relationship tuples. | 1,000 | `ok` |
+| `permitio_roles:bulk_replace/2` | Creates or replaces roles. | 2,000 | `{ok, #{created := Keys, updated := Keys}}` |
+
+The first argument is the client and the second one is a list with at least one item. The SDK sends the whole list in one request and doesn't split it. When the list has more items than the limit, the Permit API rejects the whole request with HTTP 403, and the function returns an error of the kind `forbidden`. The limits come from [Bulk limits](/how-to/bulk-operations#bulk-limits), and bulk calls count toward the [API rate limits](/api/api-with-cli#rate-limiting).
+
+A bulk call succeeds or fails as a whole: when the Permit API refuses it, none of the items is created, changed, or deleted. After an error of the kind `timeout`, `connection`, or `server`, the change can still have happened, because the reply is missing.
+
+## Split a large set into several calls \{#split-a-large-set}
+
+This function creates or updates any number of users in batches of 3,000:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+replace_users(_, []) ->
+    ok;
+replace_users(Permit, Users) ->
+    {Batch, Rest} = lists:split(min(3000, length(Users)), Users),
+    case permitio_users:bulk_replace(Permit, Batch) of
+        ok ->
+            io:format("replaced ~b users~n", [length(Batch)]),
+            replace_users(Permit, Rest);
+        {error, Error} ->
+            {error, Error}
+    end.
+
+main() ->
+    Users = [#{key => <<"user-", (integer_to_binary(N))/binary>>} || N <- lists:seq(1, 10_000)],
+    ok = replace_users(my_permit, Users).
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+def replace_users(permit, users) do
+  users
+  |> Enum.chunk_every(3000)
+  |> Enum.reduce_while(:ok, fn batch, :ok ->
+    case :permitio_users.bulk_replace(permit, batch) do
+      :ok ->
+        IO.puts("replaced #{length(batch)} users")
+        {:cont, :ok}
+
+      {:error, error} ->
+        {:halt, {:error, error}}
+    end
+  end)
+end
+
+def main do
+  users = for n <- 1..10_000, do: %{key: "user-#{n}"}
+  :ok = replace_users(:my_permit, users)
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+replaced 3000 users
+replaced 3000 users
+replaced 3000 users
+replaced 1000 users
+```
+
+When a batch fails, the batches before it stay in place. `bulk_replace/2` gives the same result when you repeat it, so run the function again with all the users after you fix the cause.
+
+A bulk call has the same time limit as every other call, 30 seconds by default. If your batches need more time, make the calls with a view of the client, such as `permitio:with_timeout(my_permit, 120_000)`. See [Set timeouts](/sdk/erlang/configuration#timeouts).
+
+## Bulk users \{#bulk-users}
+
+`permitio_users:bulk_create/2` creates users that don't exist. When one of them exists, the function returns an error of the kind `conflict` and creates none. Only `key` is required in the map of a user, and `role_assignments` gives the user roles in the same request:
+
+```erlang
+Created = permitio_users:bulk_create(my_permit, [
+    #{
+        key => ~"john@permit.io",
+        email => ~"john@permit.io",
+        first_name => ~"John",
+        attributes => #{department => ~"finance"},
+        role_assignments => [#{role => ~"editor", tenant => ~"acme-corp"}]
+    },
+    #{key => ~"jane@permit.io", email => ~"jane@permit.io"}
+]),
+case Created of
+    ok -> io:format("created~n");
+    {error, #{kind := conflict}} -> io:format("a user exists already: use bulk_replace/2~n");
+    {error, #{message := Message}} -> io:format("~ts~n", [Message])
+end.
+```
+
+```text
+created
+```
+
+`permitio_users:bulk_replace/2` creates the users that the environment doesn't have and updates the others. The list has each key once. A user who exists keeps the stored value of each field that the map leaves out, and keeps all roles:
+
+```erlang
+ok = permitio_users:bulk_replace(my_permit, [
+    #{key => ~"john@permit.io", last_name => ~"Smith"},
+    #{key => ~"jane@permit.io", last_name => ~"Miller"}
+]).
+```
+
+`permitio_users:bulk_delete/2` takes the keys or the IDs of the users, and deletes the users with their role assignments. It skips a user who doesn't exist and returns `ok`:
+
+```erlang
+ok = permitio_users:bulk_delete(my_permit, [~"john@permit.io", ~"jane@permit.io"]).
+```
+
+To sync one user, see [Sync a user with the Erlang SDK](/sdk/erlang/user/sync).
+
+## Bulk tenants \{#bulk-tenants}
+
+`permitio_tenants:bulk_create/2` takes a list of maps with the fields of [`permitio_tenants:create/2`](/sdk/erlang/tenant/create). `key` and `name` are required. When one of the tenants exists, the function returns an error of the kind `conflict` and creates none:
+
+```erlang
+ok = permitio_tenants:bulk_create(my_permit, [
+    #{key => ~"acme-corp", name => ~"Acme Corp", attributes => #{tier => ~"gold"}},
+    #{key => ~"example-corp", name => ~"Example Corp"}
+]).
+```
+
+`permitio_tenants:bulk_delete/2` takes the keys or the IDs of tenants, each tenant once. When one of them doesn't exist, the function returns an error of the kind `not_found` and deletes none.
+
+:::warning
+`permitio_tenants:bulk_delete/2` deletes each tenant with all its data. The SDK has no function that restores a deleted tenant.
+:::
+
+```erlang
+ok = permitio_tenants:bulk_delete(my_permit, [~"acme-corp", ~"example-corp"]).
+```
+
+The SDK sends this request again after a server error or a lost connection. The kind `not_found` can then mean that the first request deleted the tenants already. List the tenants to find out.
+
+## Bulk resource instances \{#bulk-resource-instances}
+
+`permitio_resource_instances:bulk_replace/2` creates each instance that the environment doesn't have. For an instance that exists, it replaces the attributes as a whole, so include every attribute that the instance keeps. The instance stays in its tenant, even if the map names another one. `key`, `resource`, and `tenant` are required, and `resource` and `tenant` are keys, not IDs:
+
+```erlang
+ok = permitio_resource_instances:bulk_replace(my_permit, [
+    #{
+        key => ~"2026-report",
+        resource => ~"document",
+        tenant => ~"acme-corp",
+        attributes => #{classification => ~"internal"}
+    },
+    #{key => ~"handbook", resource => ~"document", tenant => ~"acme-corp"}
+]).
+```
+
+`permitio_resource_instances:bulk_delete/2` names each instance as `<resource>:<key>`. An ID doesn't work in this call. The function skips an instance that doesn't exist, and returns an error of the kind `not_found` if there is no such resource:
+
+```erlang
+ok = permitio_resource_instances:bulk_delete(
+    my_permit, [~"document:2026-report", ~"document:handbook"]
+).
+```
+
+## Bulk role assignments \{#bulk-role-assignments}
+
+`permitio_role_assignments:bulk_assign/3` assigns roles in a tenant or on a resource instance, and returns how many role assignments are new. This code assigns one role in a tenant and one role on the document `2026-report`:
+
+```erlang
+{ok, #{assignments_created := Count}} = permitio_role_assignments:bulk_assign(
+    my_permit,
+    [
+        #{user => ~"john@permit.io", role => ~"admin", tenant => ~"acme-corp"},
+        #{
+            user => ~"maria@permit.io",
+            role => ~"editor",
+            tenant => ~"acme-corp",
+            resource_instance => ~"document:2026-report"
+        }
+    ],
+    #{missing_users => ~"create"}
+),
+io:format("created ~b role assignments~n", [Count]).
+```
+
+```text
+created 2 role assignments
+```
+
+The option `missing_users` says what happens to an assignment whose user doesn't exist:
+
+| Value | Effect |
+|---|---|
+| `~"fail"` | Rejects the whole request with an error of the kind `not_found`. This is the default, also for `bulk_assign/2`. |
+| `~"ignore"` | Skips the assignments of the user. The function returns `{ok, _}` and doesn't say which ones it skipped. |
+| `~"create"` | Creates the user, and then assigns the role. |
+
+An assignment that exists already isn't an error, and `assignments_created` doesn't count it.
+
+`permitio_role_assignments:bulk_unassign/2` takes maps in which `user`, `role`, and `tenant` are required. For a role on a resource instance, add `resource_instance`:
+
+```erlang
+{ok, #{assignments_removed := Count}} = permitio_role_assignments:bulk_unassign(my_permit, [
+    #{user => ~"john@permit.io", role => ~"admin", tenant => ~"acme-corp"}
+]),
+io:format("removed ~b role assignments~n", [Count]).
+```
+
+```text
+removed 1 role assignments
+```
+
+The function skips an assignment that doesn't exist. Compare the count with the length of your list to find out whether all of them existed.
+
+## Bulk relationship tuples \{#bulk-relationship-tuples}
+
+`permitio_relationship_tuples:bulk_create/2` links resource instances for relationship-based access control (ReBAC) policies. The object of a tuple is the field `object_key`:
+
+```erlang
+ok = permitio_relationship_tuples:bulk_create(my_permit, [
+    #{
+        subject => ~"folder:finance",
+        relation => ~"parent",
+        object_key => Document,
+        tenant => ~"acme-corp"
+    }
+ || Document <- [~"document:2026-report", ~"document:handbook"]
+]).
+```
+
+A tuple that exists already stays as it is. `tenant` is the key of the tenant. It is required if neither the subject nor the object exists, and the Permit API then creates both. For all the rules, see [Create a relationship tuple](/sdk/erlang/relationship-tuple/relationship-tuples).
+
+`permitio_relationship_tuples:bulk_delete/2` takes the subject, the relation, and the object of each tuple:
+
+```erlang
+ok = permitio_relationship_tuples:bulk_delete(my_permit, [
+    #{subject => ~"folder:finance", relation => ~"parent", object_key => ~"document:handbook"}
+]).
+```
+
+The function skips a tuple that doesn't exist, if its subject and its object exist. Otherwise it returns an error of the kind `not_found` and deletes nothing.
+
+## Bulk roles \{#bulk-roles}
+
+`permitio_roles:bulk_replace/2` creates the roles that the environment doesn't have and replaces the others. One call can hold roles of tenants and, with the field `resource`, roles of resources:
+
+```erlang
+{ok, #{created := Created, updated := Updated}} = permitio_roles:bulk_replace(my_permit, [
+    #{key => ~"viewer", name => ~"Viewer", permissions => [~"document:read"]},
+    #{
+        key => ~"editor",
+        name => ~"Editor",
+        extended_roles => [~"viewer"],
+        permissions => [~"document:update"]
+    },
+    #{key => ~"owner", name => ~"Owner", resource => ~"document", permissions => [~"read", ~"update"]}
+]),
+io:format("created ~p, replaced ~p~n", [Created, Updated]).
+```
+
+```text
+created [<<"viewer">>,<<"editor">>,<<"document#owner">>], replaced []
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `binary()` | Yes | The key of the role. |
+| `name` | `binary()` | Yes | The name of the role. |
+| `resource` | `binary()` | No | The key of the resource that the role belongs to. Without it, the role is a role of tenants. |
+| `permissions` | `[binary()]` | No | `~"document:read"` for a role of tenants, and the key of the action alone, `~"read"`, for a role of a resource. |
+| `description` | `binary()` | No | What the role is for. |
+| `attributes` | `map()` | No | Your own data about the role. |
+| `extended_roles` | `[binary()]` | No | The keys of the roles whose permissions this role inherits. |
+| `granted_to` | `map()` | No | The role derivations of the role. |
+
+A role that exists loses its description, its attributes, and its permissions if the map leaves them out. It keeps the roles that it extends and its role derivations. The key of a role of a resource has the form `document#owner` in the result. To change one field of a role, use [`permitio_roles:update/3`](/sdk/erlang/role/update).
+
+## Results and errors of bulk calls \{#results-and-errors}
+
+Most bulk functions return only `ok`, and none of them reports about each item. To confirm what a call changed, read the objects with a [list function](/sdk/erlang/lists-and-pagination).
+
+| Kind | Cause |
+|---|---|
+| `api`, with the status 400 | The list is empty, or the Permit API refuses an item, such as a relationship tuple between two tenants. |
+| `forbidden` | The list has more items than the limit, or the API key has no access. `detail` in the error says which. |
+| `conflict` | `bulk_create/2` got a user or a tenant that exists, or a role assignment names a resource instance that is in another tenant. |
+| `not_found` | An item names an object that doesn't exist, such as the role of an assignment. |
+| `validation` | The Permit API refuses a field. `fields` names it. |
+| `invalid_argument` | An item has an unknown field, lacks a required one, or has a value of the wrong type. The SDK sends no request. |
+
+This code sends 3,001 users and prints the kind and the detail of the error:
+
+```erlang
+Users = [#{key => <<"user-", (integer_to_binary(N))/binary>>} || N <- lists:seq(1, 3001)],
+{error, #{kind := Kind, detail := Detail}} = permitio_users:bulk_replace(my_permit, Users),
+io:format("~p: ~ts~n", [Kind, Detail]).
+```
+
+```text
+forbidden: Number of requested operations (3001) exceeds maximum allowed (3000)
+```
+
+After a server error or a lost connection, the SDK sends every bulk request again except `bulk_create/2` of users and tenants. A repeated `bulk_create/2` would fail with `conflict` if the first request created the objects. The counts of `bulk_assign/3` and `bulk_unassign/2`, and the lists of `permitio_roles:bulk_replace/2`, are those of the last request. See [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries#retries).
+
+A policy decision point (PDP) gets bulk changes after the call returns, so a permission check right after a bulk call can miss them. A bulk call can't wait for the PDP. With a view of [`permitio:wait_for_sync/2`](/sdk/erlang/configuration#facts-via-pdp), it returns an error of the kind `invalid_argument`.
+
+## Wait for a background task \{#background-tasks}
+
+Some operations take longer than one request, so the Permit API runs them as [background tasks](/api/background-tasks). These functions return a task:
+
+| Function | Task |
+|---|---|
+| [`permitio_environments:start_copy/4`](/sdk/erlang/environment-administration#copy-an-environment), `start_copy/5` | Copies an environment. `permitio_environments:get_copy_result/5` reads the task again. |
+| [`permitio_policy_guards:associate_project/3`](/sdk/erlang/early-access#policy-guards), `associate_project/4` | Applies a Policy Guard to a project. |
+| [`permitio_policy_guards:create_rule/3`](/sdk/erlang/early-access#policy-guards), `create_rule/4` | Applies a Policy Guard rule to the guarded projects. |
+
+A task is a map with these fields:
+
+| Field | Description |
+|---|---|
+| `task_id` | The ID of the task. |
+| `status` | `~"processing"`, `~"success"`, `~"failure"`, or `~"cancelled"`. |
+| `result` | The environment or the guard scope after a success, and otherwise `null`. |
+| `error` | What went wrong after a failure, and otherwise `null`. |
+
+The function with one more argument takes the option `wait`: how long the Permit API holds its answer for the end of the task, in milliseconds, from 0 to 60,000. The default is 0. The SDK adds the wait to the time limit of the call, so you don't have to raise the limit.
+
+This code copies the environment `staging` into a new environment and reads the task until it ends:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+copy(Permit) ->
+    Copy = #{target_environment => #{new_environment => #{key => ~"qa", name => ~"QA"}}},
+    case permitio_environments:start_copy(Permit, ~"my-project", ~"staging", Copy) of
+        {ok, Task} -> wait(Permit, Task, 20);
+        {error, Error} -> {error, Error}
+    end.
+
+wait(_, #{status := ~"processing"}, 0) ->
+    {error, not_done_yet};
+wait(Permit, #{status := ~"processing", task_id := Id}, Attempts) ->
+    case
+        permitio_environments:get_copy_result(
+            Permit, ~"my-project", ~"staging", Id, #{wait => 30_000}
+        )
+    of
+        {ok, Task} -> wait(Permit, Task, Attempts - 1);
+        {error, Error} -> {error, Error}
+    end;
+wait(_, #{status := ~"success", result := Environment}, _) ->
+    {ok, Environment};
+wait(_, #{status := Status, error := Error}, _) ->
+    {error, {Status, Error}}.
+
+main() ->
+    {ok, #{key := Key}} = copy(my_permit),
+    io:format("copied into ~ts~n", [Key]).
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+def copy(permit) do
+  copy = %{target_environment: %{new_environment: %{key: "qa", name: "QA"}}}
+
+  with {:ok, task} <- :permitio_environments.start_copy(permit, "my-project", "staging", copy) do
+    wait(permit, task, 20)
+  end
+end
+
+def wait(_permit, %{status: "processing"}, 0), do: {:error, :not_done_yet}
+
+def wait(permit, %{status: "processing", task_id: id}, attempts) do
+  options = %{wait: 30_000}
+
+  with {:ok, task} <-
+         :permitio_environments.get_copy_result(permit, "my-project", "staging", id, options) do
+    wait(permit, task, attempts - 1)
+  end
+end
+
+def wait(_permit, %{status: "success", result: environment}, _attempts), do: {:ok, environment}
+def wait(_permit, %{status: status, error: error}, _attempts), do: {:error, {status, error}}
+
+def main do
+  {:ok, %{key: key}} = copy(:my_permit)
+  IO.puts("copied into #{key}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+copied into qa
+```
+
+The code sends up to 20 requests that each wait 30 seconds, which is 10 minutes. After that it returns `not_done_yet`, and the copy goes on in Permit.
+
+A task that failed isn't an error of the call: the function returns `{ok, Task}` with the status `~"failure"`. Always check `status`. Copying an environment needs an API key of the project or the organization.
+
+## Related pages
+
+- [Perform bulk operations with the Permit API](/how-to/bulk-operations)
+- [Lists and pagination in the Erlang SDK](/sdk/erlang/lists-and-pagination)
+- [Sync a user with the Erlang SDK](/sdk/erlang/user/sync)
+- [Administer an environment with the Erlang SDK](/sdk/erlang/environment-administration)
