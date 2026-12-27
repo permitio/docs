@@ -6,9 +6,12 @@ description: "Fetch a user, with profile fields, attributes, and roles, by key o
 
 `permit.api.users.get()` fetches one user, identified by key or ID, from the Permit.io environment that your Node.js SDK client is connected to. This reference is for backend developers who read user data from Permit, for example to check whether a user was synced.
 
+The method reads stored data and doesn't decide anything. To find out whether a user may do something, call [`permit.check()`](/how-to/enforce-permissions/check).
+
 ## Prerequisites
 
-- A `permit` client created with an API key for the environment. See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- The `permitio` package, version 3 or later, and the `PERMIT_API_KEY` environment variable with your [environment API key](/overview/get-api-key). See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- An ES module for the examples, because they use `await` outside a function: a `.ts` file with `"type": "module"` in `package.json`, or an `.mjs` file.
 
 ## Method signature
 
@@ -16,7 +19,9 @@ description: "Fetch a user, with profile fields, attributes, and roles, by key o
 |---|---|
 | `permit.api.users.get` | `get<Attributes extends object = object>(userKey: string): Promise<UserRead<Attributes>>` |
 
-In TypeScript, pass a type argument to type the `attributes` of the result, for example `permit.api.users.get<{ department: string }>(userKey)`. The SDK doesn't check the attribute values at run time.
+`permit.api.users.getByKey()` and `permit.api.users.getById()` take the same argument and send the same request.
+
+In TypeScript, pass a type argument to type the `attributes` of the result, for example `permit.api.users.get<{ department?: string }>(userKey)`. The SDK doesn't check the values at run time. See [TypeScript types for attribute values](/sdk/nodejs/user/user-attributes-and-invites#attribute-types).
 
 `permit.api.getUser()` is deprecated in version 2.x, and version 3.0 removes it. Call `permit.api.users.get()` instead. See [Upgrading from 2.x](/sdk/nodejs/quickstart-nodejs#upgrading-from-2x).
 
@@ -24,35 +29,136 @@ In TypeScript, pass a type argument to type the `attributes` of the result, for 
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `userKey` | `string` | Yes | Key or ID of the user to fetch. |
+| `userKey` | `string` | Yes | Key of the user, or the ID that Permit gave the user, a UUID. |
 
 ## Example
 
-```js
-await permit.api.users.get(userKey);
+The example fetches the user `john@permit.io` and prints the roles of the user in each tenant:
+
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit();
+
+const user = await permit.api.users.get("john@permit.io");
+console.log(`${user.first_name} ${user.last_name} <${user.email}>`);
+
+for (const { tenant, roles } of user.associated_tenants ?? []) {
+  console.log(`${tenant}: ${roles.join(", ")}`);
+}
+```
+
+For a user with the role `editor` in the tenant `acme-corp`, the program prints:
+
+```text
+John Doe <john@permit.io>
+acme-corp: editor
+```
+
+The next examples use the same `permit` client.
+
+## Read an attribute \{#read-an-attribute}
+
+A type argument tells TypeScript which attributes you expect. A user can be without an attribute, or without any, so mark each one as optional and read it with `?.`:
+
+```ts
+interface UserAttributes {
+  department?: string;
+  costCenter?: string;
+}
+
+const { attributes } = await permit.api.users.get<UserAttributes>("john@permit.io");
+
+console.log(attributes?.department ?? "none");
+console.log(attributes?.costCenter ?? "none");
+```
+
+```text
+finance
+none
+```
+
+## Get a user by ID \{#get-by-id}
+
+Permit gives each user an ID, which never changes. Replace `<USER_ID>` with the `id` of a user that you created or listed:
+
+```ts
+const user = await permit.api.users.get("<USER_ID>");
+console.log(user.key);
+```
+
+```text
+john@permit.io
+```
+
+## Handle a missing user \{#missing-user}
+
+This example tells a missing user from other failures. Other errors, such as a lost connection, are thrown again:
+
+```ts
+import { ApiErrorCode, PermitApiError } from "permitio";
+
+try {
+  const user = await permit.api.users.get("nobody@permit.io");
+  console.log(user.email);
+} catch (error) {
+  if (error instanceof PermitApiError && error.errorCode === ApiErrorCode.NotFound) {
+    console.log("There is no such user");
+  } else {
+    throw error;
+  }
+}
+```
+
+```text
+There is no such user
 ```
 
 ## Return value
 
-The method resolves to a `UserRead` object with these fields:
+The method resolves to a `UserRead` object.
+
+### Fields of a user \{#user-fields}
 
 | Field | Type | Description |
 |---|---|---|
-| `key` | `string` | Key of the user. |
-| `id` | `string` | Unique ID of the user. |
+| `key` | `string` | Key of the user, which you pass to `permit.check()`. |
+| `id` | `string` | Unique ID of the user, a UUID. |
 | `email`, `first_name`, `last_name` | `string` or `null` | Profile fields of the user. |
 | `attributes` | `object` or `null` | User attributes. |
-| `roles` | `array` | Roles assigned to the user. |
-| `associated_tenants` | `array` | Tenants the user belongs to. |
+| `associated_tenants` | `UserInTenant[]` | Tenants the user belongs to, including those where the user has no role. |
+| `roles` | `UserRole[]` | Roles of the user in tenants, each with `role` and `tenant`. The TypeScript types mark this field as deprecated: read `associated_tenants` instead. |
 | `organization_id`, `project_id`, `environment_id` | `string` | IDs of the organization, project, and environment of the user. |
 | `created_at`, `updated_at` | `string` | ISO 8601 timestamps. |
 
-The profile fields and `attributes` can be `null` when they have no value. Since SDK version 3.0, the TypeScript types include these `null` values. The types also mark these fields, `roles`, and `associated_tenants` as optional, so compare with `== null`.
+The profile fields and `attributes` are `null` when they have no value. The TypeScript types also mark these fields, `roles`, and `associated_tenants` as optional, so compare with `== null`.
 
-If the user doesn't exist or the Permit API returns another error status code, the method throws a `PermitApiError`.
+Each item of `associated_tenants` describes one tenant:
+
+| Field | Type | Description |
+|---|---|---|
+| `tenant` | `string` | Key of the tenant. |
+| `roles` | `string[]` | Keys of the user's roles in the tenant. |
+| `status` | `string` | `active` or `pending`. |
+| `resource_instance_roles` | `array` | Empty in the result of `get()`. To read roles on resource instances, use [`permit.api.users.getAssignedRoles()`](/sdk/nodejs/role/get-assigned-roles), or [`permit.api.users.list()`](/sdk/nodejs/user/list-users#instance-roles) with `includeResourceInstanceRoles: true`. |
+
+## Errors
+
+| Error | Cause |
+|---|---|
+| `PermitApiError` with `status` `404` | No user with that key or ID exists in the environment. |
+| An error with the `name` `RequiredError` | The key is empty, `.`, or `..`, or it holds a `/`. The SDK sends nothing. |
+| `PermitApiError` without a `status` | No answer arrived. `code` holds the reason, such as `ECONNRESET`. |
+| `PermitApiError` with `status` `401` or `403` | The API key has no access to the environment. |
+| `PermitContextError` | The SDK can't read what the API key gives access to, and doesn't send the call. The key is wrong, the Permit API can't be reached, or the key is for a project or an organization and no [environment is selected](/sdk/nodejs/environment-administration#select-an-environment). |
+
+The SDK sends the request once, unless you turn on [retries](/sdk/nodejs/configuration#retries).
+
+The SDK also writes one log line at the `error` level for each request that fails. The outputs on this page leave it out. See [Logging](/sdk/nodejs/configuration#logging) and [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries).
 
 ## Related pages
 
 - [List users with the Node.js SDK](/sdk/nodejs/user/list-users)
 - [Sync a user with the Node.js SDK](/sdk/nodejs/user/sync-user)
+- [Get the roles assigned to a user with the Node.js SDK](/sdk/nodejs/role/get-assigned-roles)
 - [Get user API endpoint](https://api.permit.io/v2/redoc#tag/Users/operation/get_user)
