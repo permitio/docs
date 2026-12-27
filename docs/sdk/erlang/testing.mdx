@@ -51,7 +51,7 @@ may_read(User, Id) ->
 
 ### Write a fake PDP \{#fake-pdp}
 
-The fake PDP runs on the web server of Erlang/OTP, so it needs no other package. It answers `permitio:check/4` and `permitio:bulk_check/2`, and allows only what the test names:
+The fake PDP runs on the web server of Erlang/OTP, so it needs no other package. It answers `permitio:check/4` and `permitio:bulk_check/2`, and allows only what the test names. The tenant is part of each entry, so a check in the wrong tenant is denied:
 
 ```erlang title="test/fake_pdp.erl"
 -module(fake_pdp).
@@ -59,7 +59,7 @@ The fake PDP runs on the web server of Erlang/OTP, so it needs no other package.
 
 -export([start/1, stop/1, url/1, do/1]).
 
-%% Allowed is a list of {User, Action, Type, Key}. Everything else is denied.
+%% Allowed is a list of {User, Action, Type, Key, Tenant}. Everything else is denied.
 start(Allowed) ->
     {ok, _} = application:ensure_all_started(inets),
     {ok, Server} = inets:start(httpd, [
@@ -94,9 +94,9 @@ do(#mod{request_uri = Path, entity_body = Body, config_db = Config}) ->
     {break, [{response, {response, Head, [Json]}}]}.
 
 decide(#{~"user" := #{~"key" := User}, ~"action" := Action, ~"resource" := Resource}, Allowed) ->
-    #{~"type" := Type} = Resource,
+    #{~"type" := Type, ~"tenant" := Tenant} = Resource,
     Key = maps:get(~"key", Resource, none),
-    #{allow => lists:member({User, Action, Type, Key}, Allowed)}.
+    #{allow => lists:member({User, Action, Type, Key, Tenant}, Allowed)}.
 ```
 
 `{port, 0}` takes a free port, so tests that run at the same time don't meet.
@@ -126,7 +126,9 @@ may_read(User) ->
 
 start() ->
     {ok, _} = application:ensure_all_started(permitio),
-    Pdp = fake_pdp:start([{~"john@permit.io", ~"read", ~"document", ~"2026-report"}]),
+    Pdp = fake_pdp:start([
+        {~"john@permit.io", ~"read", ~"document", ~"2026-report", ~"acme-corp"}
+    ]),
     {ok, Permit} = permitio:start_link(#{
         name => my_permit,
         api_key => ~"test",
@@ -194,7 +196,7 @@ defmodule MyApp.FakePdp do
   @behaviour Plug
   import Plug.Conn
 
-  # A list of {user, action, type, key}. Everything else is denied.
+  # A list of {user, action, type, key, tenant}. Everything else is denied.
   @impl true
   def init(allowed), do: allowed
 
@@ -215,7 +217,8 @@ defmodule MyApp.FakePdp do
   end
 
   defp decide(%{"user" => user, "action" => action, "resource" => resource}, allowed) do
-    %{allow: {user["key"], action, resource["type"], resource["key"]} in allowed}
+    %{"type" => type, "tenant" => tenant} = resource
+    %{allow: {user["key"], action, type, resource["key"], tenant} in allowed}
   end
 end
 ```
@@ -227,7 +230,7 @@ defmodule MyAppWeb.DocumentControllerTest do
   use MyAppWeb.ConnCase
   import ExUnit.CaptureLog
 
-  @allowed [{"john@permit.io", "read", "document", "2026-report"}]
+  @allowed [{"john@permit.io", "read", "document", "2026-report", "acme-corp"}]
 
   defp start_pdp(_context) do
     pdp = {Bandit, plug: {MyApp.FakePdp, @allowed}, ip: :loopback, port: 17_766}
@@ -297,7 +300,7 @@ A fake PDP says nothing about your policy, because the test decides who is allow
 
 1. Create an environment for tests, for example as a [copy of your development environment](/sdk/erlang/environment-administration#copy-an-environment).
 2. [Run a container PDP](/overview/run-pdp) with the API key of that environment.
-3. Sync the users of the test, and assign their roles. With the option `facts_via_pdp` and `wait_for_sync`, each write waits until the PDP has it. See [Send facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
+3. Sync the users of the test, and assign their roles. With the options `facts_via_pdp => true` and `wait_for_sync => {5_000, fail}`, the [functions that can wait](/sdk/erlang/reference-of-calls#wait-for-the-pdp) return when the PDP has the change, or with an error after 5 seconds. Without `fail`, such a call can also succeed when the PDP doesn't have the change in time. The other writes don't wait. See [Facts through the PDP](/sdk/erlang/configuration#facts-via-pdp).
 4. Call `permitio:check/4` for each user, and compare the decision.
 
 Keep these tests apart from the quick ones, because they need the network and an API key.
