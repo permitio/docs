@@ -1,0 +1,318 @@
+---
+sidebar_position: 14
+title: Check permissions in a C++ web server
+sidebar_label: Web servers
+description: "Add Permit to a C++ HTTP server with cpp-httplib and CMake: one client for all threads, a check before each route, and a refusal when there is no decision."
+---
+
+This guide adds Permit.io permission checks to an HTTP server in C++. It is for C++ developers who want one place that checks every request before a route runs. The example uses [cpp-httplib](https://github.com/yhirose/cpp-httplib) and CMake. The [last section](#other-libraries) says what stays the same with another HTTP library.
+
+## Prerequisites \{#prerequisites}
+
+- A compiler with C++17, CMake 3.22 or later, and libcurl 7.87.0 or later with its headers.
+- An environment API key in the environment variable `PERMIT_API_KEY`. See [Get your API key](/overview/get-api-key).
+- A running policy decision point (PDP), which answers the checks. See [Run the PDP](/overview/run-pdp).
+- A policy with the resource `document`, its actions `read` and `delete`, and the tenant `acme-corp`. In the example, the role of `john@permit.io` allows `read` and `delete`, and the role of `jane@permit.io` allows only `read`.
+
+## Set up the project with CMake \{#cmake}
+
+This `CMakeLists.txt` downloads the C++ SDK and cpp-httplib, and links both to the server:
+
+```cmake
+cmake_minimum_required(VERSION 3.22...4.0)
+project(documents-server LANGUAGES CXX)
+
+include(FetchContent)
+FetchContent_Declare(
+  Permit
+  URL https://github.com/permitio/permit-cpp/releases/download/v1.0.0/permit-cpp-1.0.0.tar.gz
+  URL_HASH SHA256=<SHA256_OF_THE_ARCHIVE>
+)
+FetchContent_Declare(
+  httplib
+  GIT_REPOSITORY https://github.com/yhirose/cpp-httplib
+  GIT_TAG v0.71.0
+)
+FetchContent_MakeAvailable(Permit httplib)
+
+add_executable(documents-server main.cpp)
+target_link_libraries(documents-server PRIVATE Permit::Permit httplib::httplib)
+```
+
+Replace `<SHA256_OF_THE_ARCHIVE>` with the SHA-256 checksum of the archive. To install the SDK with vcpkg instead, see [Install the SDK with vcpkg](/sdk/cpp/configuration#vcpkg).
+
+## Write a server that checks each request \{#server}
+
+Save this program as `main.cpp`. The function `guard` runs after the server finds the route, and before the route runs:
+
+```cpp
+#include <chrono>
+#include <exception>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+
+#include <httplib.h>
+#include <permit/permit.h>
+
+namespace {
+
+using HandlerResponse = httplib::Server::HandlerResponse;
+
+struct Rule {
+  std::string action;
+  std::string resource;
+};
+
+// What each route needs. A route that is not here is refused.
+const std::map<std::string, Rule> rules = {
+    {"GET /documents/:id", {"read", "document"}},
+    {"DELETE /documents/:id", {"delete", "document"}},
+};
+
+// Replace this with the authentication of your application.
+const std::map<std::string, std::string> sessions = {
+    {"Bearer johns-session", "john@permit.io"},
+    {"Bearer janes-session", "jane@permit.io"},
+};
+
+HandlerResponse refuse(httplib::Response& response, int status, const std::string& text) {
+  response.status = status;
+  response.set_content(text + '\n', "text/plain");
+  return HandlerResponse::Handled;
+}
+
+HandlerResponse guard(const permit::Client& client, const httplib::Request& request,
+                      httplib::Response& response) {
+  const auto session = sessions.find(request.get_header_value("Authorization"));
+  if (session == sessions.end()) return refuse(response, 401, "log in first");
+  const auto rule = rules.find(request.method + ' ' + request.matched_route);
+  if (rule == rules.end()) return refuse(response, 403, "no access");
+
+  permit::Resource resource(rule->second.resource);
+  const auto id = request.path_params.find("id");
+  if (id != request.path_params.end()) resource.key = id->second;
+  resource.tenant = "acme-corp";
+  if (!client.check(session->second, rule->second.action, resource)) {
+    return refuse(response, 403, "no access");
+  }
+  response.user_data.set("user", session->second);
+  return HandlerResponse::Unhandled;  // goes on to the route
+}
+
+// Runs when the guard or a route throws. The request ends here, without access.
+void answer_error(const httplib::Request&, httplib::Response& response,
+                  std::exception_ptr problem) {
+  try {
+    std::rethrow_exception(problem);
+  } catch (const permit::Error& error) {
+    std::cerr << error.what() << '\n';
+    refuse(response, 503, "no decision, try again later");
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    refuse(response, 500, "server error");
+  }
+}
+
+}  // namespace
+
+int main() {
+  try {
+    permit::ClientOptions options;  // reads PERMIT_API_KEY
+    options.pdp_timeout = std::chrono::seconds(2);
+    const permit::Client client(options);
+
+    httplib::Server server;
+    server.set_pre_request_handler(
+        [&client](const httplib::Request& request, httplib::Response& response) {
+          return guard(client, request, response);
+        });
+    server.set_exception_handler(answer_error);
+
+    server.Get("/documents/:id", [](const httplib::Request& request, httplib::Response& response) {
+      const std::string user = *response.user_data.get<std::string>("user");
+      response.set_content(request.path_params.at("id") + " for " + user + '\n', "text/plain");
+    });
+    server.Delete("/documents/:id", [](const httplib::Request&, httplib::Response& response) {
+      response.set_content("deleted\n", "text/plain");
+    });
+
+    if (!server.listen("localhost", 8080)) throw std::runtime_error("can't listen on port 8080");
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+| Part | Why it is there |
+| --- | --- |
+| `rules` | A route without a rule is refused with status 403, so a new route that you forget to add is closed and not open. |
+| `sessions` | The user comes from the session, which the server verified. Never take the user from the body or the query of a request. |
+| `resource.tenant` | The PDP counts the roles that the user has in this tenant. Take the tenant from your own data about the document. |
+| `answer_error` | A check that fails throws a `permit::Error`. The route doesn't run, and the browser gets status 503. The log has the cause, and the browser doesn't. |
+| `pdp_timeout` | A PDP that accepts the request and doesn't answer holds a thread of the server for at most two seconds. |
+
+## Build and try the server \{#try}
+
+1. Build the server, and start it:
+
+   ```bash
+   cmake -B build
+   cmake --build build
+   ./build/documents-server
+   ```
+
+2. In another terminal, read a document as John. The policy allows it:
+
+   ```bash title="Allowed"
+   curl -s -w "%{http_code}\n" -H "Authorization: Bearer johns-session" http://localhost:8080/documents/budget
+   ```
+
+   ```text title="Output"
+   budget for john@permit.io
+   200
+   ```
+
+3. Delete the document as Jane. The policy denies it, and the route doesn't run:
+
+   ```bash title="Denied"
+   curl -s -w "%{http_code}\n" -X DELETE -H "Authorization: Bearer janes-session" http://localhost:8080/documents/budget
+   ```
+
+   ```text title="Output"
+   no access
+   403
+   ```
+
+4. Send a request without a session. The server sends no check for it:
+
+   ```bash title="No session"
+   curl -s -w "%{http_code}\n" http://localhost:8080/documents/budget
+   ```
+
+   ```text title="Output"
+   log in first
+   401
+   ```
+
+5. Stop the PDP, and read the document as John again. Without a decision there is no access:
+
+   ```bash title="No PDP"
+   curl -s -w "%{http_code}\n" -H "Authorization: Bearer johns-session" http://localhost:8080/documents/budget
+   ```
+
+   ```text title="Output"
+   no decision, try again later
+   503
+   ```
+
+   The log of the server has the cause:
+
+   ```text title="Log"
+   check: no reply from the PDP at http://localhost:7766 (Couldn't connect to server). Check that the PDP is running, and that the PDP URL is right. Inside a container, localhost is that container and not its host
+   ```
+
+If step 2 prints `no access`, John has no role in the tenant `acme-corp` that allows `read` on `document`. See [When the check says no](/sdk/cpp/quickstart-cpp#denied).
+
+cpp-httplib runs a `GET` route for a `HEAD` request too. The example refuses `HEAD` with status 403, because `rules` has no entry `HEAD /documents/:id`.
+
+:::warning The guard doesn't cover static files
+cpp-httplib serves the files of `server.set_mount_point()` before it looks for a route, so the pre-request handler doesn't run for them. Serve files that need a check from a route.
+:::
+
+The example serves HTTP. In production, put the server behind a proxy that serves HTTPS, because each request holds the session.
+
+## Return only the objects that a user may read \{#lists}
+
+For a list, one check of the route isn't enough, because the user may read some of the objects. This route sends one request to the PDP with a check for each document, and returns the documents that John may read. Add it to `main`:
+
+```cpp
+server.Get("/documents", [&client](const httplib::Request&, httplib::Response& response) {
+  const std::vector<std::string> documents = {"budget", "roadmap", "salaries"};
+  const auto resource_of = [](const std::string& id) {
+    permit::Resource document("document", id);
+    document.tenant = "acme-corp";
+    return document;
+  };
+  const std::string user = *response.user_data.get<std::string>("user");
+  std::string found;
+  for (const std::string& id : client.filter_objects(user, "read", documents, resource_of)) {
+    found += id + '\n';
+  }
+  response.set_content(found, "text/plain");
+});
+```
+
+The route needs its own entry in `rules`, such as `{"GET /documents", {"list", "document"}}`, with an action `list` in your policy. If the PDP can't answer, `filter_objects` throws, and `answer_error` sends status 503 without a part of the list.
+
+```bash title="List"
+curl -s -H "Authorization: Bearer johns-session" http://localhost:8080/documents
+```
+
+```text title="Output"
+budget
+roadmap
+```
+
+## Keep one client for the life of the server \{#client-life}
+
+- **Create the client in `main`, before the server.** The client keeps its connections open for the next check. A client for each request opens a connection for each check.
+- **Share it.** All threads of the server can use one client at the same time. Capture it by reference, as in the example, or by value: a copy is another name for the same client.
+- **Destroy the server first.** The routes of the example hold a reference to the client. Local variables end in the reverse order, so declare the client before the server.
+- **Check the API key at the start.** The constructor sends no request. `client.get_scope()` asks the Permit API, and throws a `permit::UnauthorizedError` for a wrong key. If the server only checks permissions, leave this call out, so that the server also starts when the Permit API can't be reached.
+- **Don't create the client as a global object**, because an exception before `main` ends the program.
+
+## Threads and the load of checks \{#threads}
+
+cpp-httplib runs each request in a thread of its pool. The pool starts with eight threads, or one fewer than the number of processors if that is more, and grows up to four times this size. A check blocks its thread until the PDP answers, so the number of threads limits the number of checks at the same time. To set the size of the pool:
+
+```cpp
+server.new_task_queue = [] { return new httplib::ThreadPool(16, 64); };
+```
+
+Each check that runs has a connection of its own, and the client keeps up to 256 idle connections to the PDP for the next checks. An idle connection is used again for 30 seconds.
+
+`pdp_timeout` covers the whole check with its retries. The default is 30 seconds. With that value, a PDP that hangs can hold every thread of the server for 30 seconds, so set a shorter time.
+
+## Processes and signals \{#processes}
+
+- **Fork.** A client doesn't work in the child after a `fork()`. If your server starts worker processes, create the client in each worker, after the fork.
+- **SIGPIPE.** On Linux, a server process that uses the SDK should ignore the signal `SIGPIPE`. The constructor of `httplib::Server` does this for the process. With another library, call `std::signal(SIGPIPE, SIG_IGN)`.
+
+To stop the server when the system sends `SIGTERM`, call `server.stop()` in a signal handler. `listen` then returns after the requests that are running:
+
+```cpp
+httplib::Server* running = nullptr;
+
+void stop_server(int) {
+  if (running != nullptr) running->stop();
+}
+```
+
+In `main`, before `server.listen`, set the pointer and the handler:
+
+```cpp
+running = &server;
+std::signal(SIGTERM, stop_server);
+std::signal(SIGINT, stop_server);
+```
+
+The running requests can wait for the PDP as long as `pdp_timeout`. When `main` returns, the connections of the client close.
+
+## Use another HTTP library \{#other-libraries}
+
+The parts of the example that belong to Permit are the same in each HTTP library:
+
+1. Create one `permit::Client` for the process, and share it between the threads.
+2. Check the permission after the library found the route, and before the code of the route runs. Refuse a route that has no rule.
+3. Treat only `true` from `client.check()` as access. For an exception, send status 503 or 403, and don't run the route.
+4. In a server with an event loop, run the check in a thread of a worker pool. A check blocks its thread, and in the thread of the loop it stops all other requests.
+
+## Related pages
+
+- [Permission checks with the C++ SDK](/sdk/cpp/permission-checks)
+- [Handle errors and retries with the C++ SDK](/sdk/cpp/errors-and-retries)
+- [Test code that uses the C++ SDK](/sdk/cpp/testing)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)
