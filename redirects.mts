@@ -44,6 +44,10 @@ const redirects: PluginOptions["redirects"] = [
     to: "/sdk/dotnet/user/SyncUser",
   },
   {
+    from: "/sdk/ruby/user/sync_user",
+    to: "/sdk/ruby/user/sync",
+  },
+  {
     from: [
       "/getting-started/create-your-account",
       "/tutorials/connect_your_app/",
