@@ -5,7 +5,7 @@ sidebar_label: Upgrade to version 1
 description: "Move a C++ application from the Qt client to version 1 of permit-cpp: the build files, the changes the compiler doesn't report, and a table of the common calls."
 ---
 
-Version 1.0.0 is the first release of the Permit.io C++ SDK. This page is for C++ developers whose application uses the generated client for Qt 6 in the `permit-cpp` repository, with classes such as `OpenAPI::OAIUsersApi`. It covers the steps of the upgrade, the changes that the compiler doesn't report, and the replacement of the common calls. The [migration guide](https://github.com/permitio/permit-cpp/blob/main/MIGRATION.md) in the SDK repository describes each change with code before and after, and lists every call.
+Version 1.0.0 is the first release of the Permit.io C++ SDK. This page is for C++ developers whose application uses the client for Qt 6 from the `permit-cpp` repository, with classes such as `OpenAPI::OAIUsersApi`, or sends its own HTTP requests to Permit. It covers the steps of the upgrade, the changes that the compiler doesn't report, and the replacement of the common calls. The [migration guide](https://github.com/permitio/permit-cpp/blob/main/MIGRATION.md) in the SDK repository describes each change with code before and after, and lists every call.
 
 | | Qt client before version 1 | Version 1 |
 |---|---|---|
@@ -19,15 +19,36 @@ Version 1.0.0 is the first release of the Permit.io C++ SDK. This page is for C+
 
 ## Upgrade an application \{#upgrade}
 
-1. Build your application as C++17 or later, with exceptions and with CMake 3.22 or later. Make sure that a test covers each call to Permit.
-2. Read [Changes that the compiler doesn't report](#silent-changes).
+1. Build your application as C++17 or later, with exceptions and with CMake 3.22 or later. Make sure that a test covers each call to Permit: what your code does with the result, and what it does when the call fails.
+2. Read [Changes that the compiler doesn't report](#silent-changes), and search your code for each of them.
 3. Replace the installation of the Qt client with the [installation of version 1](/sdk/cpp/quickstart-cpp#install-the-cpp-sdk). Both have the CMake package name `Permit`, so change the build files and all calls in one step.
-4. Replace the target `Permit::client` with `Permit::Permit`, and the headers `OAI*.h` with `permit/permit.h`. If you use `find_package`, name the version: `find_package(Permit 1.0 REQUIRED)`.
+4. Replace the target `Permit::client` with `Permit::Permit`, and the headers `OAI*.h` with `permit/permit.h`. See [Build files](#build-files).
 5. If your own code uses Qt or zlib, find them with `find_package` in your build files.
 6. Change the calls with [Earlier calls and their version 1 replacements](#calls). The compiler reports each old name.
-7. Run your tests with a user who is allowed, a user who is denied, and a PDP that can't be reached. The last one must not give access.
+7. Run your tests with a user who is allowed, a user who is denied, and a PDP that can't be reached. The last one must not give access. See [Verify the upgrade](#verify).
 
 To let a coding agent do the upgrade, give it the [migration skill](https://github.com/permitio/permit-cpp/tree/main/.agents/skills/permit-cpp-migrate) from the SDK repository.
+
+### Build files \{#build-files}
+
+Before version 1:
+
+```cmake
+find_package(Permit CONFIG REQUIRED)
+target_link_libraries(my-app PRIVATE Permit::client)
+```
+
+Version 1:
+
+```cmake
+find_package(Permit 1.0 REQUIRED)
+target_link_libraries(my-app PRIVATE Permit::Permit)
+```
+
+- **Name the version in `find_package`.** The Qt client has the same package name and no version, so CMake doesn't take it by mistake.
+- **With `FetchContent`**, you don't need `find_package`. See the [quickstart](/sdk/cpp/quickstart-cpp#install-the-cpp-sdk).
+- **Remove the Qt client** from the folder where you installed it: the headers `OAI*.h` and the library `client`.
+- **With qmake**, version 1 has no file in place of `client/client.pri`. Install the SDK with CMake, and give qmake the folder of its headers, the library `permit`, and libcurl.
 
 ## Changes that the compiler doesn't report \{#silent-changes}
 
@@ -36,17 +57,49 @@ Code that you move correctly from an old call to a new call can still behave dif
 | Subject | Version 1 | What to change |
 |---|---|---|
 | Failed calls | Throw a `permit::Error`. An exception that nothing catches ends the program. | Catch `permit::Error`, also in a thread and in a slot of Qt. If the block is around a permission check, it must not allow the action. |
-| Blocking | A call blocks its thread until the reply is there. | Don't call the SDK in the thread of an event loop. Use `std::async` or Qt Concurrent. |
-| Incomplete replies | Throw a `permit::UnexpectedResponseError`. | Remove the code that looks for an empty model. |
+| Blocking | A call blocks its thread until the reply is there. | Don't call the SDK in the thread of an event loop. See [Keep an event loop free](#event-loop). |
+| Incomplete replies | Throw a `permit::UnexpectedResponseError`. | Remove the code that looks for an empty model. A fake server in a test must send complete objects. |
 | Timeout and retries | A call takes at most 30 seconds, including up to 3 retries. | If your own code repeats a failed call, set `options.retry.max_retries = 0` or remove your retries. |
 | Empty lists in an update | Are sent, and clear the stored list. | Assign a field only if the value is what you want to store. |
-| Enum values | An enum keeps a value that the SDK doesn't know, and `is_known()` is `false`. | Replace each comparison with `INVALID_VALUE_OPENAPI_GENERATED`. |
+| Enum values | An enum keeps a value that the SDK doesn't know, and `is_known()` is `false`. | Replace each comparison with `INVALID_VALUE_OPENAPI_GENERATED`. See [Enum values](#enums). |
 | Environment variables | The client reads `PERMIT_API_KEY`, `PERMIT_PDP_URL`, and `PERMIT_API_URL` for options that you leave out. | Check that the variables hold the right values where the application runs. |
 | Redirects | Throw a `permit::UnexpectedResponseError`. | Set `api_url` and `pdp_url` to the final address. |
 | Proxies | The client doesn't know the proxy settings of Qt. | Set `proxy`. See [Proxies and certificates](/sdk/cpp/configuration#proxies). |
 | Keys | These throw a `std::invalid_argument`, which isn't a `permit::Error`: a blank user, action, or key in a check, a blank key or a key with a slash as an argument, such as in `client.users().get()`, and a blank tenant or resource instance of a role. | Check the values that come from a request before the call. For an object whose key has a slash, use its ID. |
+| Text | A text that isn't valid UTF-8 throws a `std::invalid_argument`. | Convert a `QString` with `toStdString()`, and not with `toLocal8Bit()`. |
 | Filters | A blank text or an empty list throws a `std::invalid_argument`. Only the filter `role` of users can be an empty text, which finds the users without a role. | Leave the filter out to read everything. |
 | Length of a list | `list()` returns one page with 30 items. | To read every item, use `all()`. |
+
+### Update a list only when you mean it \{#empty-lists}
+
+In an update, an empty list removes what is stored. If the list comes from a form, a file, or a query, test it before you assign it:
+
+```cpp
+const std::vector<std::string> permissions;  // the file has none
+permit::RoleUpdate changes;
+changes.name = "Editor";
+if (!permissions.empty()) changes.permissions = permissions;
+client.roles().update("editor", changes);
+```
+
+This update changes the name, and the role keeps its permissions. The same is true for `extended_roles` of a role, for `actions` and `attributes` of a resource, and for `settings` of an Elements configuration.
+
+### Keep an event loop free \{#event-loop}
+
+A call can take as long as its timeout. If your application has an event loop, such as a user interface, make the call in another thread:
+
+```cpp
+std::future<permit::UserRead> pending = std::async(
+    std::launch::async, [client] { return client.users().get("john@permit.io"); });
+// other work
+std::cout << pending.get().key << '\n';
+```
+
+```text title="Output"
+john@permit.io
+```
+
+`get()` of the future waits for the reply, and throws what the call has thrown. In a Qt application, `QtConcurrent::run` does the same. For its exceptions, see [the migration guide](https://github.com/permitio/permit-cpp/blob/main/MIGRATION.md#cpp-1-06--a-call-blocks-its-thread).
 
 ## Earlier calls and their version 1 replacements \{#calls}
 
@@ -54,23 +107,247 @@ Each class `OpenAPI::OAI*Api` is a method of the client. The client looks up the
 
 | Qt client before version 1 | Version 1 |
 |---|---|
-| `setBearerToken(key)`, `setNewServerForAllOperations(url)`, `setTimeOut(ms)` | `api_key`, `api_url`, and `timeout` of `permit::ClientOptions` |
 | `OAIUsersApi::createUser(project, environment, user)` | `client.users().create(user)` |
 | `OAIUsersApi::replaceUser(project, environment, key, user)` | `client.users().sync(user)`. The result has `user` and `created`. |
 | `OAIUsersApi::listUsers(...)` | `client.users().list(options)` for one page, or a loop over `client.users().all(options)` for every page |
 | `OAIUsersApi::deleteUser(project, environment, key)` | `client.users().remove(key)` |
 | `OAIUsersApi::assignRoleToUser(...)` | `client.users().assign_role(key, role)` with a `permit::UserRoleCreate` |
+| `OAIUsersApi::unassignRoleFromUser(...)` | `client.users().unassign_role(key, role)` with a `permit::UserRoleRemove`. It returns nothing. |
 | `OAIRolesApi::assignPermissionsToRole(...)` | `client.roles().assign_permissions(role, permissions)` |
+| `OAIRolesApi::addParentRole(...)`, `removeParentRole(...)` | `extended_roles` of a `permit::RoleUpdate` in `client.roles().update()`. The list replaces the stored one. |
 | `OAITenantsApi::createTenant(...)` | `client.tenants().create(permit::TenantCreate(key, name))` |
+| `OAITenantsApi::listTenantUsers(...)` | `client.tenants().list_tenant_users(tenant)`, or `all_tenant_users(tenant)` |
+| `OAIRoleAssignmentsApi::assignRole(...)` | `client.role_assignments().assign(assignment)` |
+| `OAIConditionSetRulesApi::assignSetPermissions(...)` | `client.condition_set_rules().create(rule)` |
 | `OAIAuthenticationApi::elementsLoginAs(input)` | `client.elements().login_as(user, tenant)` |
-| `getUserSignalE` | A `permit::ApiError` for an error reply, or a `permit::ConnectionError` without a reply |
-| `user.getEmail()`, `user.setEmail(email)` | `user.email` |
-| `QString`, `QList<T>`, `QDateTime` | `std::string`, `std::vector<T>`, `permit::Timestamp` |
+| `OAIAPIKeysApi::getApiKeyScope()` | `client.get_scope()` |
 | `POST /allowed` with an HTTP library | `client.check(user, action, resource)` |
 
-For another project or environment, use [`client.with_scope()`](/sdk/cpp/configuration#scope).
+In the other classes, the names follow one pattern:
 
-The migration guide also lists the calls without a replacement, such as the calls for organization members and policy repositories, and says what to use in place of each.
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `createProject`, `getProject`, `updateProject`, `deleteProject` | `create`, `get`, `update`, `remove` of `client.projects()` |
+| `listProjects` | `list` for one page, and `all` for every page |
+| `OAIResourceRolesApi`, `OAIAuditLogsApi`, and so on | `client.resource_roles()`, `client.audit_logs()`, and so on |
+
+For another project or environment, use [`client.with_scope()`](/sdk/cpp/configuration#scope). For every call of version 1, see the [reference of calls](/sdk/cpp/reference-of-calls).
+
+### Settings of the client \{#client-settings}
+
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `setBearerToken(key)` | `api_key` of `permit::ClientOptions` |
+| `setNewServerForAllOperations(url)` | `api_url`. Leave it out for `https://api.permit.io`. |
+| `setTimeOut(ms)` | `timeout`, a `std::chrono` duration that covers the whole call. A value of 0 throws. |
+| `setNetworkAccessManager(manager)` | `proxy`, if you used it for a proxy |
+| `OAIHttpRequestWorker::sslDefaultConfiguration` | `ca_file`, for other certificates to trust |
+| `abortRequests()` | `client.close()`, which ends all calls. To end some of them, close a client from [`client.with_timeout()`](/sdk/cpp/errors-and-retries#timeouts). |
+| `setApiKey`, `setUsername`, `setPassword` | None. The API key is the only credential. |
+| `addHeaders`, `setServerIndex`, `enableRequestCompression`, `enableResponseCompression`, `setWorkingDirectory` | None |
+
+One `permit::Client` serves all calls. Create it once, and share it between the threads of your application.
+
+### Signals and errors \{#signals}
+
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `getUserSignal`, `getUserSignalFull` | The result of `client.users().get()` |
+| `getUserSignalE`, `getUserSignalEFull` | A `permit::ApiError` for an error reply, or a `permit::ConnectionError` without a reply |
+| `worker->getHttpResponseCode()` | `status()` of the `permit::ApiError` |
+| The text of the error, `worker->error_str` | `what()`. The text can change in any version, so don't compare it. |
+| `worker->response` | `details()`, with `code`, `detail`, and `errors`. The body itself isn't available. |
+| `worker->getResponseHeaders()` | `request_id()`, and `details().retry_after` |
+| `allPendingRequestsCompleted` | None. A call is complete when it returns. |
+
+For the class of each status, see [Exceptions](/sdk/cpp/errors-and-retries#exceptions).
+
+### Types and models \{#types}
+
+A model is a struct in the namespace `permit`, without the `OAI` at the start of its name. The constructor of a request takes the required values, and the other values are members:
+
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `QString` | `std::string` in UTF-8. Convert with `toStdString()` and `QString::fromStdString()`. |
+| `QList<T>`, `QMap<QString, T>` | `std::vector<T>`, `std::map<std::string, T>` |
+| `QDateTime` | `permit::Timestamp`, a `std::chrono::time_point` in UTC |
+| `OAIObject` for attributes and settings | `permit::JsonObject` |
+| `qint32` in a result | `std::int64_t` |
+| `user.getEmail()` | `user.email`, a `std::optional` in a result |
+| `user.setEmail(email)` | `user.email = email` |
+| `user.is_email_Set()` | `user.email.has_value()` in a result, and `user.email.is_set()` in a request |
+| `user.isValid()`, `user.is_email_Valid()` | None. A call throws if a reply isn't valid. |
+| `user.asJson()`, `user.fromJson(text)` | None. Read the members. |
+
+This code writes and reads attributes, which were an `OAIObject`, and a time:
+
+```cpp
+permit::UserCreate user("john@permit.io");
+user.attributes = {{"level", 3}, {"tags", permit::JsonArray{"a", "b"}}};
+const permit::UserRead stored = client.users().sync(user).user;
+
+const auto level = stored.attributes.find("level");
+if (level != stored.attributes.end()) {
+  std::cout << "level " << level->second.as_int64() << '\n';
+}
+const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+    stored.created_at.time_since_epoch());
+std::cout << "created at " << milliseconds.count() << '\n';
+```
+
+```text title="Output"
+level 3
+created at 1767323045000
+```
+
+`QDateTime::fromMSecsSinceEpoch()` makes a `QDateTime` of these milliseconds. In an update, `nullptr` clears a value. See [Update, clear, or keep a value](/sdk/cpp/users-and-roles#clear-a-value).
+
+These models have another name:
+
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `OAIAPIKeyCreate`, `OAIAPIKeyRead` | `permit::ApiKeyCreate`, `permit::ApiKeyRead` |
+| `OAIAPIKeyScopeRead` | `permit::Scope` |
+| `OAIAuditLog`, `OAIDetailedAuditLog` | `permit::AuditLogRead`, `permit::AuditLogDetailedRead` |
+| `OAIEmbeddedLoginRequestOutput` | `permit::ElementsLogin` |
+| `OAIEnvironmentStats`, `OAIStatistics` | `permit::EnvironmentWithStatistics`, `permit::EnvironmentStatistics` |
+| `OAIPDPConfigRead` | `permit::PdpConfigRead` |
+| `OAIWebhookCreate` | `permit::WebhookCreateWithElements` |
+| `OAIPaginatedResult_UserRead_`, and the others with this start | `permit::Page` |
+| `OAIAddRolePermissions`, `OAIRemoveRolePermissions` | `std::vector<std::string>` |
+
+These fields have another name:
+
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `extends` of a role | `extended_roles` |
+| `env_id`, `org_id` of an audit log | `environment_id`, `organization_id` |
+| `resource_id` of a condition set, an `OAIResource_Id` | `resource_id`, a text with the key or the ID of the resource |
+
+A credential, such as the secret of an API key, is a `permit::Secret`. Read it with `reveal()`.
+
+### Enum values \{#enums}
+
+An enum is a class with a constant for each known value. The API can add a value, so compare with the constants, and decide what your code does with another value. A `switch` over the class doesn't compile:
+
+```cpp
+const permit::ResourceAttributeRead attribute = client.user_attributes().get("level");
+if (!attribute.type.is_known()) {
+  std::cout << "another type: " << attribute.type.value() << '\n';
+} else if (attribute.type == permit::AttributeType::number) {
+  std::cout << "a number\n";
+}
+```
+
+```text title="Output"
+a number
+```
+
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `OAIAttributeType`: `BOOL`, `NUMBER`, `STRING`, `TIME`, `ARRAY`, `JSON` | `permit::AttributeType`: `bool_`, `number`, `string`, `time`, `array`, `json` |
+| `OAIConditionSetType`: `USERSET`, `RESOURCESET` | `permit::ConditionSetType`: `userset`, `resourceset` |
+| `OAIElementsType`: `USER_MANAGEMENT`, `AUDIT_LOG`, `APPROVAL_FLOW` | `permit::ElementsType`: `user_management`, `audit_log`, `approval_flow` |
+| `OAIMemberAccessLevel`: `ADMIN`, `WRITE`, `READ` | `permit::MemberAccessLevel`: `admin`, `write`, `read` |
+| `OAIMemberAccessObj`: `ORG`, `PROJECT`, `ENV` | `permit::ApiKeyObjectType`: `org`, `project`, `env` |
+
+### Lists and filters \{#lists}
+
+The filters of a list are the members of a struct, such as `permit::UserListOptions`. `list()` returns a `permit::Page`, and `all()` reads the pages as your loop needs them:
+
+```cpp
+permit::UserListOptions options;
+options.search = "permit.io";
+for (const permit::UserRead& user : client.users().all(options)) {
+  std::cout << user.key << '\n';
+}
+```
+
+```text title="Output"
+john@permit.io
+jane@permit.io
+```
+
+| Qt client before version 1 | Version 1 |
+|---|---|
+| `result.getData()` | `page.items` |
+| `result.getTotalCount()`, `result.getPageCount()` | `page.total_count`, `page.page_count`, each a `std::optional` |
+| A loop that counts up the page | A loop over `all()`. Each step can send a request, and can throw. |
+| `user`, `role`, `tenant` of `listRoleAssignments` | `users`, `roles`, `tenants` of `permit::RoleAssignmentListOptions`, each a list |
+| `timestamp_from`, `timestamp_to` of `listAuditLogs`, in seconds | `from`, `to` of `permit::AuditLogListOptions`, each a `permit::Timestamp` |
+
+See [Lists and pagination in the C++ SDK](/sdk/cpp/lists-and-pagination).
+
+### Calls without a replacement \{#no-replacement}
+
+| Calls of the Qt client | What to use |
+|---|---|
+| The login and session calls of `OAIAuthenticationApi`, such as `login` and `me` | For Permit Elements, `client.elements().login_as()`. The others are for the session of a browser. |
+| `OAIUsersElementsDataApi`, `OAIAuditElementsDataApi` | `client.users()`, `client.roles()`, `client.role_assignments()`, and `client.audit_logs()` on your server |
+| `OAIDecisionLogsApi` | `client.audit_logs()` |
+| `OAIOrganizationsApi`, `OAIMembersApi`, `OAIPolicyGitRepositoriesApi` | The Permit dashboard, or the [REST API](/api/api-with-cli) |
+| `getPdpConfigValues` and `rotatePdpApiKey` of `OAIPolicyDecisionPointsApi` | The Permit dashboard |
+| `OAIOPALDataApi`, `OAIPolicyApi` | None, because the PDP makes these calls. To make a PDP read its data again, use `client.pdps().refresh()`. |
+
+## Replace your own HTTP requests \{#http-calls}
+
+If your application sends its own requests to the PDP, replace each of them with a method of the client. The client adds the headers and reads the reply. Before, with Qt Network:
+
+```cpp
+QNetworkRequest request(QUrl("http://localhost:7766/allowed"));
+request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+request.setRawHeader("Authorization", "Bearer " + key.toUtf8());
+const QJsonObject body{
+    {"user", QJsonObject{{"key", "john@permit.io"}}},
+    {"action", "read"},
+    {"resource", QJsonObject{{"type", "document"}, {"tenant", "acme-corp"}}}};
+QNetworkReply *reply = manager.post(request, QJsonDocument(body).toJson());
+```
+
+Version 1:
+
+```cpp
+permit::Resource document("document");
+document.tenant = "acme-corp";
+
+bool allowed = false;
+try {
+  allowed = client.check("john@permit.io", "read", document);
+} catch (const permit::Error& error) {
+  std::cerr << error.what() << '\n';
+}
+std::cout << (allowed ? "allowed" : "denied") << '\n';
+```
+
+```text title="Output"
+allowed
+```
+
+| Request to the PDP | Version 1 |
+|---|---|
+| `POST /allowed` | `client.check()` |
+| `POST /allowed/bulk` | `client.bulk_check()` or `client.filter_objects()` |
+| `POST /allowed/all-tenants` | `client.check_in_all_tenants()` |
+| `POST /allowed_url` | `client.check_url()` |
+| `POST /user-permissions` | `client.get_user_permissions()` |
+| `POST /user-tenants` | `client.get_user_tenants()` |
+| `POST /authorized_users` | `client.get_authorized_users()` |
+| `GET /local/role_assignments` | `client.get_local_role_assignments()` or `client.get_all_local_role_assignments()` |
+| `/access/v1/*` | The methods of `client.auth_zen()` |
+| `/facts/*` | The methods for the Permit API, with [`facts_via_pdp`](/sdk/cpp/configuration#facts-via-pdp) |
+
+For requests to the Permit API, the HTTP method says which call it is:
+
+| Request to the Permit API | Version 1 |
+|---|---|
+| `GET` of a collection, such as `/v2/facts/{project}/{environment}/users` | `list()` for one page, and `all()` for every page |
+| `POST` to a collection | `create()`, and `assign()` for a role assignment |
+| `GET` of one object | `get()` |
+| `PATCH` of one object | `update()` |
+| `PUT` of one object | `sync()` for a user, and `replace()` for a resource |
+| `DELETE` of one object | `remove()`, and `unassign()` for a role assignment |
+
+The migration guide has [a table of the routes](https://github.com/permitio/permit-cpp/blob/main/MIGRATION.md#from-raw-http-calls) with the service of each.
 
 ## Before and after \{#before-and-after}
 
@@ -95,6 +372,20 @@ try {
   std::cerr << error.what() << '\n';
 }
 ```
+
+## Verify the upgrade \{#verify}
+
+1. Search the code and the build files for the old names. The command must find nothing:
+
+   ```bash
+   grep -rnE "OpenAPI::|OAI[A-Z]|Permit::client" --include="*.cpp" --include="*.h" --include="CMakeLists.txt" .
+   ```
+
+2. Run the tests of your application. For tests without a PDP, see [Test code that uses the C++ SDK](/sdk/cpp/testing).
+3. Test three cases of a permission check: a user who is allowed, a user who is denied, and a PDP that can't be reached. For the last one, set `PERMIT_PDP_URL` to an address where nothing listens, such as `http://localhost:9`. The user must not get access.
+4. Test one call that fails, such as a `get()` of a user who doesn't exist, and check that your application goes on.
+
+If the build or a call fails, see [Troubleshoot the C++ SDK](/sdk/cpp/troubleshooting).
 
 ## Next steps
 
