@@ -5,7 +5,10 @@ sidebar_label: Errors and retries
 description: "Tell a failed check from a denial in the Erlang SDK, deny access when a check returns an error, read the kinds of errors, and control retries."
 ---
 
-Every call of the Permit.io Erlang SDK that fails returns `{error, Error}`. This page is for Erlang and Elixir developers who decide what their application does when a permission check or a write fails. It describes version 1 of the `permitio` package.
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Every call of the Permit.io Erlang SDK that fails returns `{error, Error}`, and none raises an exception for a failed request. This page is for Erlang and Elixir developers who decide what their application does when a permission check or a write fails. It describes version 1 of the `permitio` package.
 
 The examples assume a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
 
@@ -19,7 +22,10 @@ The examples assume a client with the name `my_permit`, as set up in [Use the cl
 | `{ok, false}` | The PDP denies the action. | Deny the action, for example with HTTP status 403. |
 | `{error, Error}` | There is no decision, because the check failed. | Don't allow the action. Log the error, and answer with a server error, for example HTTP status 503. |
 
-This module treats a failed check as a denial:
+This module treats a failed check as a denial. The rest of the application calls it, and not `permitio:check/4`, so the rule is in one place:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
 
 ```erlang
 -module(report_access).
@@ -40,6 +46,36 @@ may_read(UserId, ReportId) ->
     end.
 ```
 
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+defmodule ReportAccess do
+  require Logger
+
+  def may_read?(user_id, report_id) do
+    report = %{type: "document", key: report_id, tenant: "acme-corp"}
+
+    case :permitio.check(:my_permit, user_id, "read", report) do
+      {:ok, true} ->
+        true
+
+      {:ok, false} ->
+        false
+
+      {:error, %{message: message}} ->
+        Logger.error("Access denied, because the check failed: #{message}")
+        false
+    end
+  end
+end
+```
+
+</TabItem>
+</Tabs>
+
+Test all three outcomes: a user who is allowed, a user who is denied, and a PDP that can't be reached. See [Test code that uses the Erlang SDK](/sdk/erlang/testing). To answer a web request with a status for each outcome, see [Check permissions in Cowboy and Phoenix](/sdk/erlang/web-frameworks).
+
 :::warning Don't match `{ok, _}`
 `{ok, _} = permitio:check(...)` also succeeds when the PDP denies the action. Match `{ok, true}`, or use the value.
 :::
@@ -50,30 +86,86 @@ may_read(UserId, ReportId) ->
 
 An error is a map. Use `kind` in a `case`, and `message` in a log. The message starts with the name of the operation, and never holds the API key. It quotes the text of the server, which can repeat a value that you sent, such as an email.
 
-| Kind | HTTP status | What failed |
-|---|---|---|
-| `unauthorized` | 401 | The Permit API or the PDP doesn't accept the API key. |
-| `forbidden` | 403 | The API key isn't allowed to do what the request asks, or the PDP runs with another API key than the client. |
-| `not_found` | 404 | The object doesn't exist, or the call needs a container PDP and the client uses the Cloud PDP. |
-| `conflict` | 409 | The object exists already, or the request conflicts with another object. |
-| `validation` | 422 | A field of the request isn't valid. `fields` lists the fields. |
-| `rate_limited` | 429 | Too many requests, after the retries. `retry_after` holds the milliseconds to wait, when the reply says so. |
-| `server` | 500 to 599 | The Permit API or the PDP failed. |
-| `api` | Any other error status | The Permit API or the PDP answered with an error. |
-| `connection` | No reply | The server can't be reached, or the connection was lost. The server may still have carried out the request. |
-| `timeout` | No reply in time | The call took longer than its timeout. The server may still have carried out the request. |
-| `unexpected_response` | 200 to 399 | The SDK can't use the reply, for example because it holds no decision or is a redirect. |
-| `invalid_argument` | No request | A mistake in the call, such as a blank key, a blank filter, or a name that the SDK doesn't know. |
-| `invalid_config` | No request | A wrong option of the client. |
-| `closed` | No reply, or no request | The client isn't running, or was stopped during the call. |
+The name of the operation is the one in the Permit API, so it can differ from the function: `permitio_users:sync/2` is `replace_user`. If the client can't read the scope of its API key, the operation is `get_api_key_scope`, also for your first call of another function.
+
+| Kind | HTTP status | What failed | What to do |
+|---|---|---|---|
+| `unauthorized` | 401 | The Permit API or the PDP doesn't accept the API key. | Correct the API key. |
+| `forbidden` | 403 | The API key isn't allowed to do what the request asks, or the PDP runs with another API key than the client. | Use an API key of the right [level](/sdk/erlang/configuration#scope), and the same one for the client and the PDP. |
+| `not_found` | 404 | The object doesn't exist, or the call needs a container PDP and the client uses the Cloud PDP. | Treat a missing object as a normal result where it can happen. |
+| `conflict` | 409 | The object exists already, or the request conflicts with another object. | Read or update the object that exists. |
+| `validation` | 422 | A field of the request isn't valid. `fields` lists the fields. | Correct the value. |
+| `rate_limited` | 429 | Too many requests, after the retries. `retry_after` holds the milliseconds to wait, when the reply says so. | Wait, and send fewer requests, for example with [bulk calls](/sdk/erlang/bulk-operations). |
+| `server` | 500 to 599 | The Permit API or the PDP failed. | Try again later. After a create or an update, [read the object first](#unclear-result). |
+| `api` | Any other error status | The Permit API or the PDP answered with an error. | Read `status` and `detail`. |
+| `connection` | No reply | The server can't be reached, or the connection was lost. The server may still have carried out the request. | Check the URL and the network. After a create or an update, [read the object first](#unclear-result). |
+| `timeout` | No reply in time | The call took longer than its timeout. The server may still have carried out the request. | The same as for `connection`. |
+| `unexpected_response` | 200 to 399 | The SDK can't use the reply, for example because it holds no decision or is a redirect. | Check that the URL belongs to a PDP or to the Permit API. |
+| `invalid_argument` | No request | A mistake in the call, such as a blank key, a blank filter, or a name that the SDK doesn't know. | Correct your code, or check the value that came from a request. |
+| `invalid_config` | No request | A wrong option of the client. | Correct the option that the message names. |
+| `closed` | No reply, or no request | The client isn't running, or was stopped during the call. | Start the client in a supervisor. |
 
 A later version can add a kind, so end each `case` with a clause for every other error.
 
 A create, such as `permitio_users:create/2`, doesn't refuse a blank key of the new object. Check the values that come from a request, such as a key, before you use them.
 
+For the text of the messages and their causes, see [Troubleshoot the Erlang SDK](/sdk/erlang/troubleshooting).
+
+### Fields of an error \{#error-fields}
+
+| Field | Type | When it is there |
+|---|---|---|
+| `kind` | An atom from the table above | Always |
+| `operation` | `binary()` | Always |
+| `message` | `binary()` | Always |
+| `status` | `integer()` | When the server sent a status |
+| `code` | `binary()` | When the server sent an error code, such as `~"NOT_FOUND"` |
+| `detail` | `binary()` | When the server sent a description |
+| `request_id` | `binary()` | When the server sent an ID for the request |
+| `fields` | A list of maps with `location`, `message`, and sometimes `type` | When the server names the fields that it didn't accept |
+| `additional_info` | A JSON value | When the server sent more data about the error |
+| `retry_after` | `non_neg_integer()`, in milliseconds | For `rate_limited`, when the reply has a `Retry-After` header |
+
+A field without a value isn't in the map, so read an optional field with `maps:get/3` or in a pattern of its own. A later version can add fields.
+
 ### Read an error of the Permit API \{#permit-api-exception}
 
 An error with an HTTP status has the status in `status`. When the server sends them, the error also has the error code of the Permit API in `code`, the description in `detail`, and the ID of the request in `request_id`. Quote the request ID to Permit support. Don't compare the text of the message in your code, because it can change.
+
+This code reads a user who doesn't exist, and a page that is too long:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+{error, Missing} = permitio_users:get(my_permit, ~"unknown@permit.io"),
+#{kind := Kind, status := Status, code := Code, message := Message} = Missing,
+io:format("~p, ~b, ~ts~n~ts~n", [Kind, Status, Code, Message]),
+
+{error, #{fields := Fields}} = permitio_users:list(my_permit, #{per_page => 1000}),
+[io:format("~ts: ~ts~n", [Where, Why]) || #{location := Where, message := Why} <- Fields].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:error, missing} = :permitio_users.get(:my_permit, "unknown@permit.io")
+IO.puts("#{missing.kind}, #{missing.status}, #{missing.code}")
+IO.puts(missing.message)
+
+{:error, %{fields: fields}} = :permitio_users.list(:my_permit, %{per_page: 1000})
+for field <- fields, do: IO.puts("#{field.location}: #{field.message}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+not_found, 404, NOT_FOUND
+get_user: status 404 NOT_FOUND: The requested data could not be found. (request 5f0c6d1e8d0f4a6c9a1e0b7c2d3e4f50)
+query.per_page: ensure this value is less than or equal to 100
+```
 
 If the API refuses `permitio_user_invites:approve/3` with status 400, its reply can have personal data. The message leaves the text of the reply out, and `detail`, `fields`, and `additional_info` are [hidden values](/sdk/erlang/users-and-roles#hidden-values). Call the function in `detail` to read the description.
 
@@ -103,19 +195,96 @@ The client sends a failed request again, up to 3 times by default. What the clie
 | Status 409 (conflict) | `permitio_users:sync/2`, and the calls of the previous row after a failure of the same call |
 | Any other status, such as 400, 401, 403, or 404 | None |
 
-After a server error or a lost connection, the client doesn't send any other create, or an update, again, because the server may have carried it out. Read the object to find out.
+These functions also send a `POST` or a `PATCH`, and the client repeats them after a server error or a lost connection, because a second request does no harm:
+
+- `permitio_users:assign_role/3`, `permitio_role_assignments:assign/2`, and `permitio_role_assignments:bulk_assign/2`
+- `permitio_relationship_tuples:create/2` and `permitio_relationship_tuples:bulk_create/2`
+- `permitio_groups:assign_role_to_group/3`
+- `permitio_pdps:refresh/1` and `permitio_pdps:refresh_pdp/2`
+
+After a server error or a lost connection, the client doesn't send any other create, or an update, again, because the server may have carried it out. [Read the object](#unclear-result) to find out.
 
 With a `Retry-After` header in the reply, the client waits as long as the header says. If the header asks for more than a minute, the client doesn't retry. Without the header, the client waits a random time, up to 0.2 seconds before the first retry. The limit doubles with each retry, up to 5 seconds.
 
 The waits count toward the [timeout](/sdk/erlang/configuration#timeouts) of the call. If the next wait doesn't fit into the time that is left, the call returns the error of the last attempt. A call that ran out of time isn't sent again.
 
+With the default options, a check returns its error after this time:
+
+| Problem | Time until the error |
+|---|---|
+| The PDP refuses each connection | The three waits together, at most 1.4 seconds |
+| The PDP accepts the connection and doesn't answer | The whole timeout, 30 seconds |
+| The address of the PDP doesn't answer at all | The whole timeout, 30 seconds |
+
+If a person waits for the answer, set [`pdp_timeout`](/sdk/erlang/configuration#timeouts) to a few seconds. If a `gen_server` of your application makes the check, its callers stop waiting after 5 seconds, unless they give `gen_server:call/3` another time.
+
 ### Change the retries \{#retry-policy}
 
-`max_retries` is the number of retries, and `max_backoff` is the longest wait without a `Retry-After` header, in milliseconds. `max_retries => 0` sends each request once:
+`max_retries` is the number of retries, and `max_backoff` is the longest wait without a `Retry-After` header, in milliseconds. `max_retries => 0` sends each request once. If your own code repeats a failed call, use that, because the two numbers multiply:
 
 ```erlang
 {ok, _} = permitio:start_link(#{name => my_permit, max_retries => 1, max_backoff => 1_000}).
 ```
+
+The options apply to every call of the client. For other retries in one part of your application, start a second client with another name.
+
+## Find out whether a create worked \{#unclear-result}
+
+After an error of the kind `connection`, `timeout`, or `server`, a create can have worked. Create the object again only if it isn't there. This module does that for a tenant, and also accepts a tenant that existed before:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+-module(tenant_setup).
+-export([ensure/2]).
+
+ensure(Key, Name) ->
+    case permitio_tenants:create(my_permit, #{key => Key, name => Name}) of
+        {ok, _Tenant} ->
+            ok;
+        {error, #{kind := Kind} = Error} when
+            Kind =:= conflict; Kind =:= connection; Kind =:= timeout; Kind =:= server
+        ->
+            case permitio_tenants:get(my_permit, Key) of
+                {ok, _Tenant} -> ok;
+                {error, #{kind := not_found}} -> {error, Error};
+                {error, Second} -> {error, Second}
+            end;
+        {error, Error} ->
+            {error, Error}
+    end.
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+defmodule TenantSetup do
+  @unclear [:conflict, :connection, :timeout, :server]
+
+  def ensure(key, name) do
+    case :permitio_tenants.create(:my_permit, %{key: key, name: name}) do
+      {:ok, _tenant} -> :ok
+      {:error, %{kind: kind} = error} when kind in @unclear -> find(key, error)
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp find(key, error) do
+    case :permitio_tenants.get(:my_permit, key) do
+      {:ok, _tenant} -> :ok
+      {:error, %{kind: :not_found}} -> {:error, error}
+      {:error, second} -> {:error, second}
+    end
+  end
+end
+```
+
+</TabItem>
+</Tabs>
+
+If `ensure` returns an error, the tenant isn't there or couldn't be read. It is safe to call again. For a user, call [`permitio_users:sync/2`](/sdk/erlang/user/sync), which creates or updates and is safe to repeat.
 
 ## Delete an object that doesn't exist \{#delete-missing}
 
@@ -125,6 +294,8 @@ A function that deletes an object by its key, such as `permitio_users:delete/2`,
 
 ## Next steps
 
+- [Troubleshoot the Erlang SDK](/sdk/erlang/troubleshooting): the messages, their causes, and their fixes.
+- [Test code that uses the Erlang SDK](/sdk/erlang/testing) with a user who is denied and a PDP that can't be reached.
 - [Configure the Erlang SDK](/sdk/erlang/configuration): timeouts, proxies, certificates, and logging.
 - [Permission checks with the Erlang SDK](/sdk/erlang/permission-checks).
 - [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
