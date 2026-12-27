@@ -6,6 +6,10 @@ sidebar_class_name: hidden
 
 Connect a C++ application to Permit.io, sync a user, and call `client.check()` to allow or deny an action. This quickstart is for backend developers who have a Permit.io policy and want to enforce the policy from C++ code. At the end, a C++ program reports an allow or deny result for a user, and the check appears in the Permit audit log.
 
+You also need a compiler for C++17, CMake 3.22 or later, and libcurl 7.87.0 or later. For the systems that the SDK is tested on, see [Systems and libcurl](/sdk/cpp/configuration#systems).
+
+The examples use a resource `document` with the action `create`, and a role `admin` that can create documents. If your environment doesn't have them, install the SDK in step 3, and then run the program in [Create the policy from code](#create-the-policy).
+
 import IntroContent from "@site/docs/getting-started/_quickstart-parts/_quickstart_intro.mdx";
 import CppExample from "@site/docs/getting-started/_quickstart-parts/_quickstart_cpp.mdx";
 
@@ -13,7 +17,127 @@ import CppExample from "@site/docs/getting-started/_quickstart-parts/_quickstart
 
 ## 3. Install the C++ SDK and check permissions
 
+The SDK reads the API key from the environment variable `PERMIT_API_KEY`. Set it in the terminal in which you run the programs of this page. Replace `<YOUR_API_KEY>` with the key from step 1:
+
+```bash
+export PERMIT_API_KEY=<YOUR_API_KEY>
+```
+
+In PowerShell on Windows, use `$env:PERMIT_API_KEY = "<YOUR_API_KEY>"`.
+
 <CppExample />
+
+### Create the policy from code \{#create-the-policy}
+
+You can create the resource and the role in the [Policy Editor](https://app.permit.io/policy-editor) of the Permit dashboard, or with this program. Save it as `setup.cpp` next to `main.cpp`:
+
+```cpp
+#include <exception>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+    const std::map<std::string, permit::ActionBlockEditable> actions = {{"create", {}},
+                                                                        {"read", {}}};
+    try {
+      client.resources().create(permit::ResourceCreate("document", "Document", actions));
+      std::cout << "Created the resource document\n";
+    } catch (const permit::ConflictError&) {
+      std::cout << "The resource document exists already\n";
+    }
+
+    const std::vector<std::string> permissions = {"document:create"};
+    permit::RoleCreate admin("admin", "Admin");
+    admin.permissions = permissions;
+    try {
+      client.roles().create(admin);
+      std::cout << "Created the role admin\n";
+    } catch (const permit::ConflictError&) {
+      client.roles().assign_permissions("admin", permissions);
+      std::cout << "The role admin exists already, and can create documents\n";
+    }
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+Add the program to the end of `CMakeLists.txt`:
+
+```cmake
+add_executable(setup setup.cpp)
+target_link_libraries(setup PRIVATE Permit::Permit)
+```
+
+Build it, and run it once:
+
+```bash
+cmake -S . -B build
+cmake --build build
+./build/setup
+```
+
+In an environment without the resource and the role, the program prints:
+
+```text
+Created the resource document
+Created the role admin
+```
+
+If `document` exists without the action `create`, the program ends with an error of the Permit API. Add the action in the Policy Editor, and run the program again.
+
+### Run the whole path in one program \{#whole-program}
+
+This program does every step of the quickstart. It syncs two users, assigns the role `admin` to John only, and checks both users. Replace the contents of `main.cpp`:
+
+```cpp
+#include <exception>
+#include <iostream>
+#include <string>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    permit::ClientOptions options;  // reads the API key from PERMIT_API_KEY
+    options.pdp_url = "http://localhost:7766";
+    const permit::Client client(options);
+
+    for (const std::string user : {"john@permit.io", "jane@permit.io"}) {
+      client.users().sync(permit::UserCreate(user));
+    }
+    permit::UserRoleCreate admin("admin");
+    admin.tenant = "default";
+    client.users().assign_role("john@permit.io", admin);
+
+    permit::Resource document("document");
+    document.tenant = "default";
+    for (const std::string user : {"john@permit.io", "jane@permit.io"}) {
+      const bool allowed = client.check(user, "create", document);
+      std::cout << user << (allowed ? " can" : " can't") << " create a document\n";
+    }
+  } catch (const std::exception& error) {
+    std::cerr << "The program failed: " << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+Build it with `cmake --build build`, and run `./build/permit-quickstart`:
+
+```text title="Output"
+john@permit.io can create a document
+jane@permit.io can't create a document
+```
+
+The PDP gets the role a moment after `assign_role()` returns. If the first run says that John can't create a document, run the program again after a few seconds. To let the program wait for the change, use a container PDP and [Facts through the PDP](/sdk/cpp/configuration#facts-via-pdp).
 
 ## 4. Confirm the check in the audit log
 
@@ -25,14 +149,52 @@ If the check doesn't appear in the audit log, see [Troubleshoot audit logs](/how
 The SDK sends your API key with each request. Don't put the API key into a desktop or mobile application that you give to users, because anyone who extracts the key can use its permissions.
 :::
 
+## When the check says no \{#denied}
+
+The result `false` is a decision: the PDP answered, and the policy doesn't allow the action. In your application, stop the action and tell the user, for example with HTTP status 403.
+
+If you expected an allow, check these points in this order:
+
+1. **The change has arrived.** Run the program again a few seconds after you assigned the role or changed the policy.
+2. **The environment.** The PDP decides with the policy and the data of the environment of its own API key. Start the container PDP with the same API key that the SDK uses.
+3. **The role of the user.** Open the user in the **Directory** screen of the dashboard, and check that the user has the role in the tenant that the check names. The user key in the check must be the key that you synced.
+4. **The permission of the role.** In the Policy Editor, check that the role can do the action on the resource.
+5. **The kind of rule.** The Cloud PDP ignores attribute-based access control (ABAC) rules. Use a container PDP for them.
+
+The audit log entry of the check says why the PDP denied it. For the reasons, and for a program that prints what a user can do, see [A check denies a user who should have access](/sdk/cpp/troubleshooting#denied).
+
+## When the check throws \{#check-fails}
+
+An exception means that there is no decision. Deny the action, and look at the message:
+
+| The message has | What to do |
+|---|---|
+| `There is no API key` | Set `PERMIT_API_KEY` in the terminal or the service that starts the program. |
+| `no reply from the PDP` | Start the PDP, and check that `pdp_url` has its address and port. |
+| `status 401` or `status 403` | Copy the environment API key again. A container PDP must run with the same key. |
+| `status 404. Only the PDP container has this operation` | The call needs a container PDP. See [Container PDP queries](/sdk/cpp/container-pdp-queries). |
+
+For all messages, see [Troubleshoot the C++ SDK](/sdk/cpp/troubleshooting). For the code that turns an exception into a denial, see [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries#deny-on-failure).
+
 ## C++ SDK pages by task \{#cpp-sdk-pages}
 
 | Task | Page |
 |---|---|
 | Set URLs, timeouts, the API key scope, certificates, and logging, or install the SDK with vcpkg | [Configure the C++ SDK](/sdk/cpp/configuration) |
 | Check many objects, list a user's permissions, or find who has access | [Permission checks with the C++ SDK](/sdk/cpp/permission-checks) |
+| Check each request of an HTTP server | [Check permissions in a C++ web server](/sdk/cpp/web-frameworks) |
 | Tell a failed check from a denial, and control retries | [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries) |
 | Create users, tenants, roles, and resources from code | [Manage users and roles with the C++ SDK](/sdk/cpp/users-and-roles) |
+| Give a whole group of users a role | [Manage user groups with the C++ SDK](/sdk/cpp/groups) |
+| Read long lists page by page, and filter them | [Lists and pagination in the C++ SDK](/sdk/cpp/lists-and-pagination) |
+| Create, change, or delete many objects in one request | [Bulk operations with the C++ SDK](/sdk/cpp/bulk-operations) |
+| Check a URL or all tenants, or read the data of a container PDP | [Query a container PDP with the C++ SDK](/sdk/cpp/container-pdp-queries) |
+| Send AuthZEN evaluations and searches | [Use the AuthZEN API with the C++ SDK](/sdk/cpp/authzen) |
+| Manage projects, environments, API keys, and PDPs | [Administer an environment with the C++ SDK](/sdk/cpp/environment-administration) |
+| Use access requests, approvals, and Policy Guards | [Early access APIs in the C++ SDK](/sdk/cpp/early-access) |
+| Test your code without a PDP | [Test code that uses the C++ SDK](/sdk/cpp/testing) |
+| Find the cause of a message or an unexpected denial | [Troubleshoot the C++ SDK](/sdk/cpp/troubleshooting) |
+| Find a call by name | [Reference of calls](/sdk/cpp/reference-of-calls) |
 | Move an application from the Qt client | [Upgrade the C++ SDK to version 1](/sdk/cpp/upgrade-to-v1) |
 
 ## Next steps
