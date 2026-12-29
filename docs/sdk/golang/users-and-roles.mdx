@@ -1,0 +1,332 @@
+---
+sidebar_position: 1.6
+title: Manage users and roles with the Go SDK
+sidebar_label: Users and roles
+description: "Create tenants, users, roles, and resources from Go code, assign roles, run a setup more than once, and clear or keep a stored value."
+---
+
+The Permit.io Go SDK has a service for each part of the Permit API, such as `client.Users` and `client.Roles`. This page is for Go developers who create users, tenants, roles, and resources from code. It describes version 2 of the SDK, `github.com/permitio/permit-golang/v2`.
+
+The examples use a `client` from `permit.New()` and a `ctx` of type `context.Context`, and run inside a function that returns an `error`. See [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+
+| Service | Holds | Pages |
+|---|---|---|
+| `client.Users` | The users of your application | [Sync](/sdk/golang/user/SyncUser), [create](/sdk/golang/user/Create), [get](/sdk/golang/user/Get), [list](/sdk/golang/user/List), [update](/sdk/golang/user/Update), [delete](/sdk/golang/user/Delete) |
+| `client.Tenants` | The customers or teams that users belong to | [Create](/sdk/golang/tenant/Create), [get](/sdk/golang/tenant/Get), [list](/sdk/golang/tenant/List), [update](/sdk/golang/tenant/Update), [list users](/sdk/golang/tenant/ListUsers), [add a user](/sdk/golang/tenant/AddUser), [remove a user](/sdk/golang/tenant/RemoveUser), [delete](/sdk/golang/tenant/Delete) |
+| `client.Roles` | The roles that apply in a tenant | [Create](/sdk/golang/role/Create), [get](/sdk/golang/role/Get), [list](/sdk/golang/role/List), [update](/sdk/golang/role/Update), [assign permissions](/sdk/golang/role/AssignPermissions), [delete](/sdk/golang/role/Delete) |
+| `client.Users`, `client.RoleAssignments` | Which user has which role, and where | [Assign](/sdk/golang/user/AssignRole), [unassign](/sdk/golang/user/UnassignRole), [read](/sdk/golang/user/GetAssignedRoles) |
+| `client.Resources` | The types of objects that you protect, with their actions | [Create](/sdk/golang/resource/Create), [get](/sdk/golang/resource/Get), [list](/sdk/golang/resource/List), [update](/sdk/golang/resource/Update), [replace](/sdk/golang/resource/Replace), [delete](/sdk/golang/resource/Delete) |
+| `client.ResourceInstances`, `client.RelationshipTuples` | Single objects, and how they belong together | [Resource instances](/sdk/golang/resource-instance/resource-instances), [relationship tuples](/sdk/golang/relationship-tuple/relationship-tuples) |
+| `client.Groups` | Groups of users that share roles | [Groups](/sdk/golang/groups) |
+
+For every service and method, see the [reference of calls](/sdk/golang/reference-of-calls).
+
+## Add a customer and its first user \{#roles-in-a-tenant}
+
+Create a tenant when a customer signs up. Then sync the user, and assign a role in the tenant:
+
+```go
+_, err := client.Tenants.Create(ctx, models.TenantCreate{Key: "acme-corp", Name: "Acme Corp"})
+if err != nil && !errors.Is(err, permit.ErrConflict) {
+	return err
+}
+_, err = client.Users.Sync(ctx, models.UserCreate{Key: "john@permit.io", Email: "john@permit.io"})
+if err != nil {
+	return err
+}
+assignment, err := client.Users.AssignRole(ctx, "john@permit.io",
+	models.UserRoleCreate{Role: "viewer", Tenant: "acme-corp"})
+if err != nil {
+	return err
+}
+fmt.Println(assignment.User, "is", assignment.Role, "in", assignment.Tenant)
+```
+
+In an environment with the role `viewer`, the code prints:
+
+```text
+john@permit.io is viewer in acme-corp
+```
+
+You can run the code again, because each step accepts an object that exists:
+
+- **`Tenants.Create`** returns an error that matches `permit.ErrConflict` when the tenant exists. The code treats that error as a success.
+- **`Users.Sync`** creates the user, or updates the user with this key. Call it at each sign-in. If the key is an email, as in this example, confirm the email first. Otherwise a visitor can sign up with the email of somebody else, and gets that person's access.
+- **`Users.AssignRole`** succeeds also when the user has the role. The role, the user, and the tenant must exist. Otherwise the call returns an error that matches `permit.ErrNotFound`.
+
+:::warning Take the tenant key from your own database
+If a visitor can choose the tenant key, the visitor can enter the key of another customer. That tenant exists already, so this code goes on and gives the visitor a role in it.
+:::
+
+The policy decision point (PDP) gets the role from Permit a moment after `Users.AssignRole` returns. If your program checks at once, see [Facts through the PDP](/sdk/golang/configuration#facts-via-pdp).
+
+`Users.Sync` can also assign the role in the same request, with the field [`RoleAssignments`](/sdk/golang/user/SyncUser#payload).
+
+### Remove a user \{#remove-a-user}
+
+Choose the call by what the user loses:
+
+| Call | What the user loses |
+|---|---|
+| [`client.Users.UnassignRole`](/sdk/golang/user/UnassignRole) | One role in one tenant or on one object. After the last role in the tenant, also counting the roles on its objects, the user is no longer a member of the tenant. |
+| [`client.Tenants.RemoveUser`](/sdk/golang/tenant/RemoveUser) | The membership in one tenant, with all roles there. A user who is in no other tenant is deleted. |
+| [`client.Users.Delete`](/sdk/golang/user/Delete) | Everything. The user no longer exists in Permit. |
+
+This code removes the user from the tenant, with all roles there. It reads the user and the tenant first, because `Tenants.RemoveUser` returns `nil` for a mistyped key:
+
+```go
+if _, err := client.Users.Get(ctx, "john@permit.io"); err != nil {
+	return err
+}
+if _, err := client.Tenants.Get(ctx, "acme-corp"); err != nil {
+	return err
+}
+if err := client.Tenants.RemoveUser(ctx, "acme-corp", "john@permit.io"); err != nil {
+	return err
+}
+for assignment, err := range client.RoleAssignments.All(ctx, &permit.RoleAssignmentsListOptions{
+	Users: []string{"john@permit.io"}, Tenants: []string{"acme-corp"},
+}) {
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("the user still has the role %s", assignment.Role)
+}
+fmt.Println("no roles left in acme-corp")
+```
+
+```text
+no roles left in acme-corp
+```
+
+When a key doesn't exist, `Get` returns an error that matches `permit.ErrNotFound`, and the code removes nothing. `Users.Delete` also returns `nil` for a mistyped key, so call `Users.Get` before it too. The loop over the role assignments confirms that no role in the tenant is left.
+
+The PDP can still allow the user for a moment after each of these calls, until the change reaches it. `Users.UnassignRole` can wait for a container PDP. See [Facts through the PDP](/sdk/golang/configuration#facts-via-pdp).
+
+To assign or remove many roles in one request, see [Bulk role assignments](/sdk/golang/bulk-operations#bulk-role-assignments).
+
+## Assign a role on one object \{#roles-on-objects}
+
+A resource role applies to one resource instance, such as one document, and not to the whole tenant. The resource `document` and its role `editor` must exist:
+
+```go
+_, err := client.ResourceInstances.Create(ctx, models.ResourceInstanceCreate{
+	Resource: "document", Key: "report-7", Tenant: "acme-corp",
+})
+if err != nil && !errors.Is(err, permit.ErrConflict) {
+	return err
+}
+assignment, err := client.Users.AssignRole(ctx, "john@permit.io", models.UserRoleCreate{
+	Role: "editor", Tenant: "acme-corp", ResourceInstance: "document:report-7",
+})
+if err != nil {
+	return err
+}
+fmt.Println(assignment.User, "is", assignment.Role, "of", assignment.ResourceInstance)
+```
+
+```text
+john@permit.io is editor of document:report-7
+```
+
+This code also goes on when the object exists. Take its key from your own database, so that a visitor can't get a role on somebody else's object.
+
+A check has to name the object and its tenant, so that the role counts: `permit.Resource{Type: "document", Key: "report-7", Tenant: "acme-corp"}`. See [Assign a resource role to a user](/sdk/golang/user/AssignResourceRole).
+
+To give one role to many users, put them in a [group](/sdk/golang/groups). To let a role on a folder reach the documents in it, connect them with [relationship tuples](/sdk/golang/relationship-tuple/relationship-tuples).
+
+## Create resources and roles \{#resources-and-roles}
+
+You can create resources and roles in the Policy Editor of the Permit dashboard or in code. A permission of a role is a resource and one of its actions:
+
+```go
+_, err := client.Resources.Create(ctx, models.ResourceCreate{
+	Key: "invoice", Name: "Invoice",
+	Actions: map[string]models.ActionBlockEditable{"read": {}, "pay": {}},
+})
+if err != nil {
+	return err
+}
+_, err = client.Roles.Create(ctx, models.RoleCreate{
+	Key: "accountant", Name: "Accountant", Permissions: []string{"invoice:read"},
+})
+if err != nil {
+	return err
+}
+role, err := client.Roles.AssignPermissions(ctx, "accountant", []string{"invoice:pay"})
+if err != nil {
+	return err
+}
+fmt.Println(role.Permissions)
+```
+
+```text
+[invoice:read invoice:pay]
+```
+
+| Call | Effect on the permissions of the role |
+|---|---|
+| [`client.Roles.AssignPermissions`](/sdk/golang/role/AssignPermissions) | Adds permissions, and keeps the others. |
+| [`client.Roles.RemovePermissions`](/sdk/golang/role/AssignPermissions#remove-permissions) | Removes permissions, and keeps the others. |
+| [`client.Roles.Update`](/sdk/golang/role/Update) with `Permissions` | Replaces all permissions. |
+
+The resource must exist before a role names it.
+
+### Run the setup more than once \{#setup-as-code}
+
+`Create` returns an error that matches `permit.ErrConflict` in the second run. For a program that sets up each environment, use the calls that create or replace:
+
+```go
+_, err := client.Resources.Replace(ctx, "invoice", models.ResourceReplace{
+	Name:    "Invoice",
+	Actions: map[string]models.ActionBlockEditable{"read": {}, "pay": {}},
+})
+if err != nil {
+	return err
+}
+result, err := client.Roles.BulkReplace(ctx, []models.RoleCreateBulk{
+	{Key: "accountant", Name: "Accountant", Permissions: []string{"invoice:read", "invoice:pay"}},
+	{Key: "auditor", Name: "Auditor", Permissions: []string{"invoice:read"}},
+})
+if err != nil {
+	return err
+}
+fmt.Println("created:", result.Created, "replaced:", result.Updated)
+```
+
+In an environment that has only the role `accountant`, the code prints:
+
+```text
+created: [auditor] replaced: [accountant]
+```
+
+:::warning Replace removes what you leave out
+`Resources.Replace` deletes every action that the definition doesn't name, together with the permissions that use it. `Roles.BulkReplace` removes the permissions that the item of a role doesn't name. See [Replace a resource](/sdk/golang/resource/Replace).
+:::
+
+For roles on resource instances, relationships, and condition sets, see [Create a resource](/sdk/golang/resource/Create#roles-and-relations) and [Policy objects as code](/sdk/golang/environment-administration#policy-as-code).
+
+## Set, keep, or clear a value \{#clear-a-value}
+
+The models of the package `models` are plain structs. What an empty field does depends on the call:
+
+| Call | A field that you don't set |
+|---|---|
+| `Create` | The SDK leaves an optional field out of the request. |
+| `Users.Sync` | Permit keeps the stored value of a user who exists. |
+| `Update` | Permit keeps the stored value. |
+| `Replace` | See [Replace a resource](/sdk/golang/resource/Replace). |
+
+The fields of an update that Permit can clear have the type `models.Optional`. `models.Some()` sets a value, also an empty one, and `models.Null()` clears it:
+
+```go
+user, err := client.Users.Update(ctx, "john@permit.io", models.UserUpdate{
+	FirstName: models.Some("Johnny"),
+	LastName:  models.Null[string](),
+	// Email isn't set, so Permit keeps it.
+})
+if err != nil {
+	return err
+}
+fmt.Printf("%q %q %q\n", user.FirstName, user.LastName, user.Email)
+```
+
+```text
+"Johnny" "" "john@permit.io"
+```
+
+When your code builds an update from a form, set a field only when the form has it. This function takes a pointer, where `nil` means "no change":
+
+```go
+func optional(value *string) models.Optional[string] {
+	if value == nil {
+		return models.Optional[string]{}
+	}
+	return models.Some(*value)
+}
+```
+
+## Read and change attributes \{#attributes}
+
+`models.Attributes` is a `map[string]any` of JSON values. A number in a reply is a `json.Number`, so a large integer keeps every digit. Read it with `Int64()` or `Float64()`:
+
+```go
+_, err := client.Users.Sync(ctx, models.UserCreate{
+	Key:        "john@permit.io",
+	Attributes: models.Attributes{"level": 3, "teams": []string{"finance", "audit"}},
+})
+if err != nil {
+	return err
+}
+user, err := client.Users.Get(ctx, "john@permit.io")
+if err != nil {
+	return err
+}
+number, ok := user.Attributes["level"].(json.Number)
+if !ok {
+	return errors.New("the user has no level")
+}
+level, err := number.Int64()
+if err != nil {
+	return err
+}
+fmt.Println(level, user.Attributes["teams"])
+```
+
+```text
+3 [finance audit]
+```
+
+- **All or nothing.** Attributes in `Users.Sync` or `Users.Update` replace all stored attributes, so send every attribute that has to stay. To change one, see [Change one attribute of a user](/sdk/golang/user/Update#change-one-attribute).
+- **Types.** A `.(float64)` or `.(int)` assertion fails for a number from a reply. An array is an `[]any`.
+- **Definitions.** Attributes that attribute-based access control (ABAC) rules read need a definition. See [Manage user attributes and invites](/sdk/golang/user/user-attributes-and-invites).
+
+## Read lists \{#lists}
+
+`List` returns one page, and `All` returns an iterator over the items of every page. `All` asks for the next page when your loop gets there, so any step of the loop can yield an error:
+
+```go
+for user, err := range client.Users.All(ctx, &permit.UsersListOptions{Role: "viewer"}) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(user.Key)
+}
+```
+
+The code prints the key of each user who has the role `viewer` in a tenant.
+
+:::warning An empty filter lists everything
+The SDK doesn't send a filter whose field is empty. When the value of a filter comes from a variable, check that it isn't empty before you use the list, for example before you delete what the list returns.
+:::
+
+For counts, page sizes, and filters by attribute, see [Lists and pagination in the Go SDK](/sdk/golang/lists-and-pagination).
+
+## Keep secrets and personal data out of logs \{#secrets}
+
+A credential in a result, such as the secret of an API key, has the type `models.Secret`. The packages `fmt`, `log/slog`, and `encoding/json` write `[REDACTED]` in its place, and `Value()` returns it. This code needs a project or an organization API key:
+
+```go
+key, err := client.APIKeys.GetEnvironmentKey(ctx, "my-project", "dev")
+if err != nil {
+	return err
+}
+fmt.Println("the secret in a log:", key.Secret)
+fmt.Println("the secret has", len(key.Secret.Value()), "characters")
+```
+
+For an API key with 40 characters, the code prints:
+
+```text
+the secret in a log: [REDACTED]
+the secret has 40 characters
+```
+
+Other fields print as they are. Log `user.Key`, and not a whole `models.UserRead`, because the struct holds the name, the email, and the attributes of the user.
+
+## Next steps
+
+- [Sync a user with the Go SDK](/sdk/golang/user/SyncUser).
+- [Bulk operations with the Go SDK](/sdk/golang/bulk-operations).
+- [Permission checks with the Go SDK](/sdk/golang/permission-checks).
+- [Facts through the PDP](/sdk/golang/configuration#facts-via-pdp), to see a change in the next check.

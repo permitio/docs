@@ -1,0 +1,356 @@
+---
+sidebar_position: 1.12
+title: Early access APIs in the PHP SDK
+sidebar_label: Early access APIs
+description: "Use the early access APIs of Permit from PHP: access requests, operation approvals, Permit Elements configurations and sessions, and Policy Guards."
+---
+
+The PHP SDK has typed methods for the parts of the Permit.io API that are in early access: access requests, operation approvals, the configurations of Permit Elements, Policy Guards, and the lists of a group. This reference is for PHP developers who build approval flows, set up Permit Elements (embeddable UI components) from code, or lock permissions across projects. It describes version 1 of the `permitio/permit-php` package.
+
+The examples assume an initialized `Permit` client in `$permit`, as set up in [Check permissions with the PHP SDK](/sdk/php/quickstart-php). No call on this page needs a policy decision point (PDP).
+
+## What early access means for the PHP SDK \{#what-early-access-means}
+
+Permit can change an early access API before it is generally available, and a minor release of the PHP SDK can change the methods that call it. The other public classes and methods of the SDK keep their names within a major version. Before you depend on an early access method in production:
+
+- Pin the version of the SDK that you tested. Composer records it in `composer.lock`, so commit that file.
+- Read the changelog before you update the SDK.
+- Handle the errors of each call. If an endpoint no longer accepts a call of your SDK version, the call throws an exception.
+
+The doc comment of each early access method and class starts its note with "Early access", so your editor shows it.
+
+| Part | What it does | API key and identity |
+|---|---|---|
+| [`$permit->accessRequests()`](#access-requests) | Creates, lists, and reviews access requests. | An environment API key. Each call names the user that it acts as. |
+| [`$permit->elements()`](#elements-session), except `loginAs()` | Creates, lists, and reviews access requests and operation approvals as a logged-in user. | The token of the user's login replaces the API key. |
+| [`$permit->elementsConfigs()`](#elements-configs) | Manages the configurations of Permit Elements. | An environment API key. |
+| [`$permit->policyGuards()`](#policy-guards) | Manages Policy Guards. | An organization API key with admin access. |
+| [The list methods of `$permit->groups()`](/sdk/php/groups#list-groups) | List the users, roles, children, and parents of a group. | An environment API key. |
+
+The calls that need an environment API key act on one environment. With a project or organization API key, [select the environment](/sdk/php/environment-administration#select-an-environment) with `$permit->withScope()`. `$permit->elements()->loginAs()` is generally available, and accepts only an environment API key.
+
+## Access requests \{#access-requests}
+
+A user who lacks a role can request it. When a reviewer approves the request, Permit assigns the role to the user. The requests belong to an Elements configuration of the type `ElementsType::ApprovalFlow`, which you create in the Permit dashboard or with [`$permit->elementsConfigs()`](#elements-configs). For the flow in an application, see [Access Request element](/embeddable-uis/element/access-request).
+
+Each method of `$permit->accessRequests()` starts with the same three arguments:
+
+| Argument | Type | Description |
+|---|---|---|
+| `config` | `string` | The key or ID of the Elements configuration. |
+| `user` | `string` | The key or ID of the user that the call acts as. The user must have a role in the tenant. |
+| `tenant` | `string` | The key or ID of the tenant. |
+
+In this code, Jane requests the role `editor`, and John approves the request. Replace `document-access` with the key of your configuration:
+
+```php
+use Permit\Exception\ForbiddenException;
+use Permit\Model\{AccessRequestCreateDetails, AccessRequestReview, AccessRequestUserCreate};
+
+$requests = $permit->accessRequests();
+[$config, $tenant] = ['document-access', 'acme-corp'];
+
+$request = $requests->create($config, 'jane@permit.io', $tenant, new AccessRequestUserCreate(
+    new AccessRequestCreateDetails($tenant, 'editor'),
+    reason: 'I edit the product pages',
+));
+echo "The request of Jane is {$request->status}\n";
+
+try {
+    $review = new AccessRequestReview('Approved for the launch');
+    $approved = $requests->approve($config, 'john@permit.io', $tenant, $request->id, $review);
+    echo "The request of Jane is {$approved->status}\n";
+} catch (ForbiddenException) {
+    echo "John can't review the request, or it isn't pending\n";
+}
+```
+
+```text
+The request of Jane is pending
+The request of Jane is approved
+```
+
+When the permission level of John is too low, the code prints this instead:
+
+```text
+The request of Jane is pending
+John can't review the request, or it isn't pending
+```
+
+:::warning
+`$permit->accessRequests()` uses your API key and trusts the user that you pass. Take the user from the authenticated session of your application, never from the body or the query of a request. Otherwise a user can act as a reviewer.
+:::
+
+To request a role on one resource instance, add `resource:` and `resourceInstance:` to `AccessRequestCreateDetails`. The [permission level](/embeddable-uis/permission-levels) of a user's role in the configuration decides what the user can do:
+
+| Method | Acts as | Who can call it |
+|---|---|---|
+| `create($config, $user, $tenant, AccessRequestUserCreate $request)` | The user who asks | A user with a role in the tenant. |
+| `approve($config, $user, $tenant, string $request, AccessRequestReview $review)` | The reviewer | A user with Level 1, or with Level 2 when the requested role isn't a Level 1 role. Nobody can review their own request. |
+| `deny($config, $user, $tenant, string $request, AccessRequestReviewDeny $review)` | The reviewer | The same users as `approve()`. |
+| `cancel($config, $user, $tenant, string $request)` | The user who asked | The user who made the request, while it is pending, if that user can also manage users in the configuration. For other users, call `$permit->elements()->cancelAccessRequest()`. |
+| `get($config, $user, $tenant, string $request)` | The reviewer | A user who can review the request. |
+| `list($config, $user, $tenant, ?AccessRequestFilter $filter = null, int $page = 1, ?int $perPage = null)` and `all(…)` | Any user | Users with Level 1 or 2 also see the requests of other users. Users with Level 3 see only their own. |
+
+`create()`, `approve()`, `deny()`, `cancel()`, and `get()` return an `AccessRequestRead`, whose `$status` is `pending`, `approved`, `denied`, or `canceled`. This code prints the pending requests that John can see:
+
+```php
+use Permit\Filter\AccessRequestFilter;
+use Permit\Model\RequestStatus;
+
+$pending = new AccessRequestFilter(status: RequestStatus::Pending);
+$requests = $permit->accessRequests()->all(
+    'document-access',
+    'john@permit.io',
+    'acme-corp',
+    $pending,
+);
+foreach ($requests as $request) {
+    echo "{$request->requestingUserEmail} asks for {$request->details->role}: {$request->reason}\n";
+}
+```
+
+```text
+jane@permit.io asks for editor: I edit the product pages
+```
+
+- **An approval gives the requested role.** An `AccessRequestReview` with a `role` makes `approve()` throw an `\InvalidArgumentException`. To give another role, a reviewer first changes the request with `$permit->elements()->updateAccessRequestReviewer()`, which needs a [session](#elements-session). Don't use `$permit->accessRequests()->updateReviewer()` for this, because the Permit API refuses it with status 403. After the change, `$permit->accessRequests()->list()` leaves the request out, and `$permit->elements()->listAccessRequests()` still returns it. The approval then doesn't call the webhook of the configuration.
+- **A review isn't sent twice.** After a `ConnectionException` or a `ServerException`, Permit can have saved the review. Read the status of the request before you try again.
+
+## Get the session of an Elements user \{#elements-session}
+
+The methods of `$permit->elements()` act as a user who is logged in to Permit Elements. Call `loginAs()` with the user and the tenant, and pass the token of the login to the other methods:
+
+```php
+use Permit\Filter\ElementsAccessRequestFilter;
+
+$login = $permit->elements()->loginAs('john@permit.io', 'acme-corp');
+if ($login->error !== null || $login->elementsToken === null) {
+    echo "Permit refused the login: {$login->error} (code {$login->errorCode})\n";
+    exit(1);
+}
+$token = $login->elementsToken->reveal();
+
+$ofTenant = new ElementsAccessRequestFilter(tenant: 'acme-corp');
+$requests = $permit->elements()->allAccessRequests('document-access', $token, $ofTenant);
+foreach ($requests as $request) {
+    echo "{$request->requestingUserEmail} {$request->details->role} {$request->status}\n";
+}
+```
+
+```text
+jane@permit.io editor pending
+```
+
+- **Check `$login->error`.** A login that Permit refuses doesn't throw an exception. The reply has `$error` and `$errorCode`, such as for a user who has no role in the tenant, and no token.
+- **Use an environment API key with write or admin access.** Permit refuses the login for another API key.
+- **Pass the tenant to each list of access requests.** The list doesn't use the tenant of the login, so set `tenant` in the filter.
+- **Log in again when the token expires.** A call with an expired token throws an `UnauthorizedException`.
+
+The token replaces your API key in each call, so Permit enforces what the user can do. The client doesn't keep it. `$redirectUrl`, `$token`, and `$elementsToken` are `Permit\Secret` values, which print `[REDACTED]`. Each of them logs the user in, so send it only to the browser of that user, and don't write it to a log.
+
+When your backend has the login route of an element, its reply depends on the login method:
+
+| `loginMethod` in the browser | Reply of the route |
+|---|---|
+| `cookie` | A redirect to `$login->redirectUrl->reveal()`. |
+| `bearer`, `header` | The JSON object `{"url": "…"}` with the text of `$login->redirectUrl`. |
+| `supportsPrivateBrowser` | The JSON object `{"url": "…"}` with the text of `$login->elementsToken`. |
+
+See [Log users in to Permit Elements](/embeddable-uis/element-login).
+
+## Operation approvals \{#operation-approvals}
+
+An operation approval lets a user perform one sensitive operation on a resource instance after a reviewer approves it. When the reviewer approves, Permit assigns the role `_Approved_` on the instance to the user. The user keeps the role until you unassign it. For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+
+The methods need a [session token](#elements-session) and a configuration of the type `ElementsType::OperationApproval`. When you create the first configuration of that type, Permit adds the roles `_Reviewer_` and `_Approved_` to its resource. For another resource in the same environment, create both roles yourself: `_Reviewer_` with the actions `review`, `approve`, and `deny`, and `_Approved_` with the action `operate`. A reviewer needs the role `_Reviewer_` on the resource instance.
+
+This code requests an approval for `document:report-7` as Jane, makes John a reviewer of the document, and approves the request as John:
+
+```php
+use Permit\Model\{OperationApprovalCreateDetails, OperationApprovalReview};
+use Permit\Model\{OperationApprovalUserCreate, RoleAssignmentCreate};
+
+$tokenOf = static fn(string $user): string => $permit->elements()
+    ->loginAs($user, 'acme-corp')->elementsToken?->reveal()
+    ?? throw new \RuntimeException("Permit refused the login of {$user}.");
+
+$approval = $permit->elements()->createOperationApproval(
+    'publish-approval',
+    $tokenOf('jane@permit.io'),
+    new OperationApprovalUserCreate(
+        new OperationApprovalCreateDetails('acme-corp', 'document', 'report-7'),
+        reason: 'Publish the report',
+    ),
+);
+$permit->roleAssignments()->assign(new RoleAssignmentCreate('_Reviewer_', 'john@permit.io',
+    resourceInstance: 'document:report-7', tenant: 'acme-corp'));
+
+$review = new OperationApprovalReview('Checked the numbers');
+$approved = $permit->elements()->approveOperationApproval(
+    'publish-approval', $tokenOf('john@permit.io'), $approval->id, $review);
+echo "The approval is {$approved->status}\n";
+```
+
+```text
+The approval is approved
+```
+
+:::warning The approval stays until you remove it
+Jane keeps the role `_Approved_` after the operation, and can do it again without another approval. Your application has to take the role away.
+:::
+
+This code checks the permission `operate`, removes the role, and only then publishes the report:
+
+```php
+use Permit\CheckResource;
+use Permit\Model\RoleAssignmentRemove;
+
+$report = new CheckResource('document', 'report-7', tenant: 'acme-corp');
+if (!$permit->check('jane@permit.io', 'operate', $report)) {
+    echo "Jane needs an approval\n";
+    exit(1);
+}
+$permit->roleAssignments()->unassign(new RoleAssignmentRemove(
+    '_Approved_', 'jane@permit.io', 'acme-corp', 'document:report-7'));
+echo "Publish the report\n";
+```
+
+```text
+Publish the report
+```
+
+If the removal fails, `unassign()` throws an exception, and the code doesn't publish the report. It also throws a `NotFoundException` when Jane doesn't have the role anymore.
+
+| Method | What it does |
+|---|---|
+| `createOperationApproval(string $config, string $elementsToken, OperationApprovalUserCreate $approval)` | Requests an approval. If the resource instance doesn't exist, Permit creates it. |
+| `approveOperationApproval(…, string $approval, OperationApprovalReview $review)` | Approves a pending request. Nobody can review their own request. |
+| `denyOperationApproval(…, string $approval, OperationApprovalReview $review)` | Denies a pending request. |
+| `cancelOperationApproval(…, string $approval)` | Withdraws a pending request, for the user who made it. |
+| `getOperationApproval(…, string $approval)` | Reads one request, for the user who made it or a reviewer. |
+| `updateOperationApprovalReviewer(…, string $approval, OperationApprovalReview $review)` | Changes the comment of a pending request, for a reviewer. |
+| `listOperationApprovals(…, ?OperationApprovalFilter $filter = null, int $page = 1, ?int $perPage = null)` | Reads one page of the requests that the user can review. |
+
+A page of `listOperationApprovals()` can be empty although a later page has requests, so there is no method that reads all pages. See [Special lists](/sdk/php/lists-and-pagination#special-lists).
+
+## Elements configurations \{#elements-configs}
+
+An Elements configuration holds the settings of one element: its type, the [permission level](/embeddable-uis/permission-levels) of each role, and its webhook. This code creates a User Management element in which the role `admin` has Level 1:
+
+```php
+use Permit\Model\ElementsConfigCreate;
+use Permit\Model\ElementsType;
+
+$permit->elementsConfigs()->create(new ElementsConfigCreate(
+    'team-members',
+    'Team members',
+    ElementsType::UserManagement,
+    settings: [],
+    rolesToLevels: ['LEVEL_1' => ['admin'], 'LEVEL_4' => ['viewer']],
+));
+
+$config = $permit->elementsConfigs()->get('team-members');
+foreach ($config->rolesToLevels as $level => $roles) {
+    foreach ($roles as $role) {
+        echo "{$role->key} has {$level} in {$config->name}\n";
+    }
+}
+```
+
+```text
+admin has LEVEL_1 in Team members
+viewer has LEVEL_4 in Team members
+```
+
+| Argument | Type | Description |
+|---|---|---|
+| `key`, `name` | `string` | Required. A taken key throws a `ConflictException`. |
+| `elementsType` | `ElementsType` | Required. `UserManagement`, `AuditLog`, `ApprovalFlow`, `ApprovalManagement`, or `OperationApproval`. |
+| `settings` | `array` | Required. The display options of the element. `[]` sets none. |
+| `rolesToLevels` | `array<string, list<string>>` | Required. The keys are `LEVEL_1`, `LEVEL_2`, `LEVEL_3`, `LEVEL_4`, `HIDDEN`, and `UNCONFIGURED`, and the values are lists of role keys. The roles must exist. |
+| `emailNotifications` | `bool` | Whether Permit sends emails to users through your email provider. The default is `false`. |
+| `webhook` | `WebhookCreateWithElements` | The HTTPS URL of your endpoint, and a bearer token as a `new Permit\Secret($token)`. See [Element webhooks](/embeddable-uis/webhooks). |
+
+- **Read the levels with `get()`.** The reply of `create()` leaves out the roles of the new configuration.
+- **An update keeps what it leaves out.** In `ElementsConfigUpdate`, a role that `rolesToLevels` doesn't name keeps its level. To take the level away, list the role under `HIDDEN`.
+- **A new webhook replaces the old one.** An update whose webhook has no token removes the token.
+
+`$permit->elementsConfigs()` also has `list()`, `all()`, `update()`, and `delete()`.
+
+## Policy Guards \{#policy-guards}
+
+A Policy Guard applies the same permission rules to every environment of several projects and locks those permissions. A scope names the projects, and its rules name the permissions. An organization has at most one scope.
+
+:::warning
+While a project is in a scope, a change to a permission that a rule covers fails with HTTP 403, and you can't delete the project or its environments. For the full list of what Permit locks, see [How Permit applies a Policy Guard](/how-to/policy-guard/policy_guard#how-permit-applies-a-policy-guard).
+:::
+
+`$permit->policyGuards()` needs an organization API key with admin access. This code creates a scope for the project `my-project`, and lets the role `viewer` read documents in every environment of the project:
+
+```php
+use Permit\Exception\ConflictException;
+use Permit\Model\{PolicyGuardRuleCreate, PolicyGuardScopeCreate, PolicyGuardScopeDetailCreate};
+
+$guards = $permit->policyGuards();
+try {
+    $guards->createScope(new PolicyGuardScopeCreate(
+        'baseline',
+        [new PolicyGuardScopeDetailCreate('my-project')],
+    ));
+} catch (ConflictException) {
+    echo "The organization has a scope already\n";
+    exit(1);
+}
+
+$rule = new PolicyGuardRuleCreate('document', 'read', isAllowed: true, roleKey: 'viewer');
+$task = $guards->createRule('baseline', $rule, wait: 10.0);
+echo "The task that applies the rule: {$task->status}\n";
+
+foreach ($guards->allRules('baseline') as $rule) {
+    $verb = $rule->isAllowed ? 'can' : "can't";
+    echo "{$rule->roleKey} {$verb} {$rule->actionKey} {$rule->resourceKey}\n";
+}
+```
+
+```text
+The task that applies the rule: success
+viewer can read document
+```
+
+Permit applies a rule in a background task. `$wait` is the longest time in seconds, from 0 to 60, that the call waits for the task. A task that failed or that still runs doesn't throw an exception, so check `$task->status`. The PHP SDK has no method that reads the result of a Policy Guard task later. Before you rely on a rule, check the permission in each guarded environment, for example with [`$permit->roles()->get('viewer')`](/sdk/php/role/get).
+
+| Method | What it does |
+|---|---|
+| `createScope(PolicyGuardScopeCreate $scope)` | Creates the scope of the organization. |
+| `getScope(string $scope)`, `listScopes()`, `allScopes()` | Read the scope with its projects. With a project or environment API key, the lists are empty and don't throw an exception, also when the organization has a scope. |
+| `associateProject(string $scope, PolicyGuardScopeAssociate $project, float $wait = 0.0)` | Adds a project, in a background task. |
+| `disassociateProject(string $scope, PolicyGuardScopeAssociate $project)` | Removes a project. |
+| `createRule(string $scope, PolicyGuardRuleCreate $rule, float $wait = 0.0)` | Creates a rule, in a background task. |
+| `listRules(string $scope)`, `allRules(string $scope)` | Read the rules. |
+| `deleteRule(string $scope, PolicyGuardRuleItem $rule)` | Deletes a rule. Name its role, or its user set and its resource set. If you leave out a set that the rule has, Permit can delete another rule with the same resource and action. |
+| `deleteScope(string $scope)` | Deletes the scope and its rules. |
+
+- **A rule names a role or a user set, not both.** For a user set, pass `userSet:` with a `PolicyGuardConditionSet`. Write its attribute without `user.` in front, such as `team`.
+- **A deleted rule doesn't take the permission away.** A permission that a rule gave stays in the projects after you delete the rule or the scope, or remove the project. To remove it, call [`$permit->roles()->removePermissions()`](/sdk/php/role/assign-permissions) or `$permit->conditionSetRules()->delete()` in each environment.
+
+## Errors of early access calls \{#errors}
+
+Each exception is in the namespace `Permit\Exception`:
+
+| Exception | HTTP status | Cause |
+|---|---|---|
+| `UnauthorizedException` | 401 | For `$permit->accessRequests()`, the user or the tenant doesn't exist, or the user has no role in the tenant. For `$permit->elements()`, the token expired or isn't a login token. |
+| `ForbiddenException` | 403 | The permission level or the role of the user doesn't allow the action, the request isn't pending, or the API key has the wrong level. |
+| `NotFoundException` | 404 | The configuration, role, request, scope, or rule doesn't exist. |
+| `ConflictException` | 409 | The key of the configuration is taken, the rule exists, or the organization has a scope. |
+| `\InvalidArgumentException` | No request | An argument isn't valid, such as a key with a slash or a `$wait` above 60. |
+
+For all exceptions and the retry rules, see [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries).
+
+## Related pages
+
+- [Permit Elements overview](/embeddable-uis/overview)
+- [Policy Guard API guide](/how-to/policy-guard/policy_guard_api)
+- [Administer an environment with the PHP SDK](/sdk/php/environment-administration)
+- [Manage groups with the PHP SDK](/sdk/php/groups)

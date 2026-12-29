@@ -1,0 +1,344 @@
+---
+sidebar_position: 1.06
+title: Manage user groups with the Java SDK
+sidebar_label: Groups
+description: "Create groups with the Java SDK, add users, give a group a role on a resource instance, nest groups, and list groups and their members."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+`permit.groups()` gives a set of users the same access in Permit.io: give a role to a group, and every member of the group has that role, including users you add later. This page is for Java and Kotlin developers who manage relationship-based access control (ReBAC) groups from backend code.
+
+A group is a resource instance of a group resource type, in one tenant. Members get the roles of the group through role derivation. [How groups work](/api/rebac/groups#key-features) describes the objects that Permit creates for a group.
+
+## Prerequisites
+
+- Version 3 of the SDK, `io.permit:permit-java`, and an environment API key. See [Configure the Java SDK](/sdk/java/configuration).
+- A tenant for the group. The examples use the tenant `acme-corp`.
+- The users to add to the group. See [Sync a user with the Java SDK](/sdk/java/user/sync).
+- A resource with a resource role, and an instance of the resource in the tenant of the group. The examples use the resource `document` with the actions `read` and `update`, its role `editor`, which grants both, and the instance `plan`. See [Create a resource with the Java SDK](/sdk/java/resource/create) and [Manage resource instances with the Java SDK](/sdk/java/resource-instance/resource-instances).
+
+## Create a group, give it a role, and add a user \{#create-group}
+
+This program creates the group `engineering`, gives it the role `editor` on the document `plan`, and adds the user `sam@permit.io`:
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.model.GroupAddRole;
+import io.permit.client.model.GroupAssignUser;
+import io.permit.client.model.GroupCreate;
+import io.permit.client.model.GroupWithMembers;
+
+public class Main {
+    public static void main(String[] args) {
+        try (Permit permit = Permit.builder().apiKey("<YOUR_API_KEY>").build()) {
+            permit.groups().create(GroupCreate.builder("engineering", "acme-corp").build());
+
+            // The role, the key of the instance, its resource, and the tenant.
+            permit.groups().assignRoleToGroup("engineering",
+                GroupAddRole.builder("editor", "plan", "document", "acme-corp").build());
+
+            GroupWithMembers group = permit.groups().assignUserToGroup(
+                "sam@permit.io", "engineering", GroupAssignUser.builder("acme-corp").build());
+            System.out.println(group.groupInstanceKey() + " has the user sam@permit.io");
+        }
+    }
+}
+```
+
+Replace `<YOUR_API_KEY>` with your [environment API key](/overview/get-api-key). The program prints:
+
+```text
+engineering has the user sam@permit.io
+```
+
+`GroupCreate` has these fields:
+
+| Field | Set with | Required | Description |
+|---|---|---|---|
+| Key | `GroupCreate.builder(key, tenant)` | Yes | The key of the group, without a resource type, such as `engineering`. |
+| Tenant | `GroupCreate.builder(key, tenant)` | Yes | The key or ID of the tenant that the group belongs to. The tenant must exist. |
+| Resource type | `groupResourceTypeKey(type)` | No | The key of the resource type of the group. The default is `group`. |
+
+If the environment doesn't have the resource type yet, the Permit API creates it. If the type has no role `member`, the API creates that role too, without permissions.
+
+### Check a permission that a group grants \{#check-group-permission}
+
+After the policy decision point (PDP) has the change, a check for the user `sam@permit.io`, the action `update`, and the document `plan` returns `true`:
+
+```java
+import io.permit.client.Resource;
+import io.permit.client.User;
+
+Resource plan = Resource.of("document", "plan").inTenant("acme-corp");
+
+if (permit.check(User.of("sam@permit.io"), "update", plan)) {
+    System.out.println("Sam can update the document");
+} else {
+    System.out.println("Sam can't update the document");
+}
+```
+
+```text
+Sam can update the document
+```
+
+The check has to name the document, because the group has the role on that document only. A check of the type `document` alone doesn't use the role of the group.
+
+A user who is in no group with the role gets `false`. When no PDP answers, `permit.check()` throws a `PermitConnectionException` and never returns `true`. See [Deny access when a check fails](/sdk/java/errors-and-retries#deny-on-failure).
+
+## Name a group in a call \{#group-identifiers}
+
+`GroupCreate` takes the key alone, and the resource type in a field of its own. The other methods name an existing group with one of these values:
+
+| Value | Example | Finds |
+|---|---|---|
+| Key | `engineering` | A group of the default resource type `group` |
+| Resource type and key | `team:marketing` | A group of any resource type |
+| ID | The `id()` that `get()` or `list()` of `permit.groups()` returns | A group of any resource type |
+
+This code creates the group `marketing` with the resource type `team`, and reads it again:
+
+```java
+import io.permit.client.model.GroupCreate;
+import io.permit.client.model.GroupRead;
+
+permit.groups().create(
+    GroupCreate.builder("marketing", "acme-corp").groupResourceTypeKey("team").build());
+
+GroupRead group = permit.groups().get("team:marketing");
+System.out.println(group.groupResourceTypeKey() + ":" + group.groupInstanceKey()
+    + " in " + group.groupTenant());
+```
+
+```text
+team:marketing in acme-corp
+```
+
+Four cases need more care:
+
+- **Lists of a group.** The methods for the users, roles, children, and parents of a group take the key, not the ID.
+- **Joining a group.** The `GroupAssignment` of `joinGroup()` and `leaveGroup()` takes the key alone or the ID, without a resource type.
+- **The key `direct`.** Name such a group as `group:direct` in the four lists.
+- **A key in the form of a UUID.** The API reads it as an ID, so put `group:` in front of it.
+
+## Add and remove users \{#group-users}
+
+`assignUserToGroup()` adds a user to a group, and `removeUserFromGroup()` removes the user. In both, the user comes first and the group second:
+
+```java
+import io.permit.client.model.GroupAssignUser;
+
+GroupAssignUser tenant = GroupAssignUser.builder("acme-corp").build();
+
+permit.groups().assignUserToGroup("jane@permit.io", "engineering", tenant);
+permit.groups().removeUserFromGroup("jane@permit.io", "engineering", tenant);
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `user` | `String` | The key or ID of the user. The user must exist. |
+| `group` | `String` | The group, as in [Name a group in a call](#group-identifiers). |
+| `assignment` | `GroupAssignUser` | The key or ID of the tenant of the group. |
+
+A user who leaves the group loses the roles that come from the group. A user or a group that doesn't exist throws a `NotFoundException`. Removing a user who isn't a member succeeds, so a call with the key of another user or another group removes nothing and throws nothing. To notice such a mistake, look for the user in [`permit.groups().allUsers()`](#list-groups) before the call.
+
+The PDP gets each change of a group a moment after the call returns. Until then, it can still allow what `removeUserFromGroup()`, `removeRoleFromGroup()`, `leaveGroup()`, or `delete()` took away. The methods of `permit.groups()` can't wait for the PDP.
+
+The Permit API requires the tenant but doesn't use it: a membership always applies in the tenant of the group.
+
+:::danger Check the tenants of the group and the user in your app
+Permit doesn't check which tenants the user already belongs to. If the admins of a tenant can add users to groups in your app, an admin can add a user of another tenant, or add a user to the group of another tenant. The user then gets every role that the group has. Before you call `assignUserToGroup()`, check in your app that the group and the user both belong to the tenant of the admin.
+:::
+
+## Give a group a role and take it away \{#group-roles}
+
+`assignRoleToGroup()` gives a group a role on one resource instance, and `removeRoleFromGroup()` takes the role away. Both take a `GroupAddRole`. The arguments of its `builder()` have this order:
+
+| Argument | Description |
+|---|---|
+| `role` | The key or ID of the role. It has to be a role of the resource in the third argument. |
+| `resourceInstance` | The key of the resource instance alone, such as `plan`, not its ID. |
+| `resource` | The key or ID of the resource, such as `document`. |
+| `tenant` | The key or ID of the tenant of the group. The role always applies in the tenant of the group. |
+
+```java
+import io.permit.client.model.GroupAddRole;
+
+permit.groups().removeRoleFromGroup("engineering",
+    GroupAddRole.builder("editor", "plan", "document", "acme-corp").build());
+```
+
+The four arguments are strings, so the compiler doesn't notice when you swap two of them.
+
+- **A misspelled instance.** If the resource instance doesn't exist, `assignRoleToGroup()` creates it in the tenant of the group and throws nothing. Check the key if a group has a role that no check finds.
+- **Another tenant.** If the instance belongs to another tenant than the group, the call throws a `ConflictException`.
+- **A role that the group doesn't have.** `removeRoleFromGroup()` then succeeds or throws a `NotFoundException`, depending on the roles of other groups. Read the roles of the group when you need to know the result.
+
+## Nest groups \{#nest-groups}
+
+`joinGroup()` gives the members of one group the roles of another group. The first argument is the group that joins, and the `GroupAssignment` names the group that it joins. In this example, the members of `backend` get the roles of `engineering`:
+
+```java
+import io.permit.client.model.GroupAssignment;
+import io.permit.client.model.GroupCreate;
+
+permit.groups().create(GroupCreate.builder("backend", "acme-corp").build());
+permit.groups().joinGroup("backend", GroupAssignment.builder("engineering").build());
+```
+
+The members of `engineering` get nothing from `backend`. If you swap the two groups, the members of `engineering` get the roles of `backend` instead.
+
+- **Resource type.** Both groups need the same resource type.
+- **Children and parents.** The Permit API calls `engineering` a child of `backend`, and `backend` a parent of `engineering`.
+- **Joining twice.** The second call throws a `ConflictException`.
+
+`leaveGroup()` takes the same arguments and ends the relationship. Leaving a group that `backend` hasn't joined also succeeds, and changes nothing:
+
+```java
+import io.permit.client.model.GroupAssignment;
+
+permit.groups().leaveGroup("backend", GroupAssignment.builder("engineering").build());
+```
+
+The call throws a `NotFoundException` if one of the two groups doesn't exist, or if no group of this resource type has ever joined another one. To see which groups `backend` has joined, call [`permit.groups().allChildren("backend")`](#list-groups).
+
+## List groups, members, and roles \{#list-groups}
+
+Each list has a method that returns one page and a method that reads every page:
+
+| Returns | One page | Every page | Type of an item |
+|---|---|---|---|
+| The groups of the environment | `list()` | `all()` | `GroupRead`: `id()`, `groupInstanceKey()`, `groupResourceTypeKey()`, `groupTenant()` |
+| The users of a group | `listUsers()` | `allUsers()` | `GroupUserRead`: `id()`, `key()` |
+| The roles of a group | `listRoles()` | `allRoles()` | `GroupRoleRead`: `key()`, `resource()`, `resourceInstance()` |
+| The groups that a group joined | `listChildren()` | `allChildren()` | `GroupRead` |
+| The groups that joined a group | `listParents()` | `allParents()` | `GroupRead` |
+
+The [Groups API](/api/rebac/groups#groups-api-endpoints) marks the endpoints for the users, roles, children, and parents of a group as early access. These endpoints can change, and the methods of the SDK with them, also in a minor release.
+
+This code prints the groups of the tenant `acme-corp`, and then the users and the roles of the group `engineering`:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.GroupListOptions;
+import io.permit.client.model.GroupRead;
+import io.permit.client.model.GroupRoleRead;
+
+GroupListOptions inTenant = GroupListOptions.builder().tenant("acme-corp").build();
+for (GroupRead group : permit.groups().all(inTenant)) {
+    System.out.println("Group "
+        + group.groupResourceTypeKey() + ":" + group.groupInstanceKey());
+}
+
+permit.groups().allUsers("engineering")
+    .forEach(user -> System.out.println("User " + user.key()));
+
+for (GroupRoleRead role : permit.groups().allRoles("engineering")) {
+    System.out.println("Role " + role.key() + " on "
+        + role.resource().key() + ":" + role.resourceInstance().key());
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.GroupListOptions
+
+val inTenant = GroupListOptions.builder().tenant("acme-corp").build()
+for (group in permit.groups().all(inTenant)) {
+    println("Group ${group.groupResourceTypeKey()}:${group.groupInstanceKey()}")
+}
+
+for (user in permit.groups().allUsers("engineering")) {
+    println("User ${user.key()}")
+}
+
+for (role in permit.groups().allRoles("engineering")) {
+    println("Role ${role.key()} on ${role.resource().key()}:${role.resourceInstance().key()}")
+}
+```
+
+</TabItem>
+</Tabs>
+
+```text
+Group group:engineering
+User sam@permit.io
+Role editor on document:plan
+```
+
+- **Filters.** `GroupListOptions` has `tenant()`, `search()` (a part of the key), and `resource()` (a resource type of groups). With `resource()`, the API answers with status 400 when the type has no role `member`, for example after its last group was deleted.
+- **A group that doesn't exist.** `listUsers()` and `allUsers()` then return an empty list and throw nothing. The other three lists throw a `NotFoundException`.
+- **IDs in the lists of children and parents.** `id()` is the ID of the relationship between the two groups. Name a group from these lists by its type and key.
+
+### Review everything that a group can reach \{#review-group-access}
+
+`allRoles()` doesn't include the roles of the groups that the group joined, and those roles count for its members too. The relationship tuples of the group show both: each object on which the group has a role, and each group that it joined:
+
+```java
+import io.permit.client.RelationshipTupleListOptions;
+import io.permit.client.model.RelationshipTupleRead;
+
+RelationshipTupleListOptions ofGroup =
+    RelationshipTupleListOptions.builder().subject("group:engineering").build();
+
+for (RelationshipTupleRead tuple : permit.relationshipTuples().all(ofGroup)) {
+    System.out.println(tuple.subject() + " " + tuple.relation() + " " + tuple.objectKey());
+}
+```
+
+## Delete a group \{#delete-group}
+
+`permit.groups().delete()` deletes a group, and its members lose the roles that they had through the group. The method returns nothing, and throws a `NotFoundException` when there is no such group:
+
+```java
+import io.permit.client.NotFoundException;
+
+try {
+    permit.groups().delete("backend");
+    System.out.println("Deleted the group");
+} catch (NotFoundException e) {
+    System.out.println("There is no such group");
+}
+```
+
+:::warning Deleting the last group of a type also deletes the role member
+When no other object of the resource type is left, the Permit API also deletes the role `member` of the type, with every permission that you gave to that role. The next `permit.groups().create()` makes the role again, but without permissions.
+:::
+
+## Return values and exceptions of the group methods \{#return-values-and-errors}
+
+`create()`, `assignUserToGroup()`, `assignRoleToGroup()`, and `joinGroup()` return a `GroupWithMembers`:
+
+| Method | Type | Description |
+|---|---|---|
+| `groupInstanceKey()` | `String` | The key of the group, without its resource type. |
+| `groupResourceTypeKey()` | `String` or null | The key of the resource type of the group. |
+| `groupTenant()` | `String` | The tenant of the group. |
+| `users()` | `List<String>` or null | The IDs of the users, not their keys. |
+| `assignedRoles()` | `List<String>` or null | The roles of the group. |
+
+`get()` returns a `GroupRead`, which has the `id()` of the group and no users or roles. `removeUserFromGroup()`, `removeRoleFromGroup()`, `leaveGroup()`, and `delete()` return nothing.
+
+| Exception | Cause |
+|---|---|
+| `IllegalArgumentException` | The name of the group or the user is blank or holds a `/`. The SDK sends no request. |
+| `NotFoundException` | The group, user, role, resource, or tenant doesn't exist. |
+| `ConflictException` | The group exists already, a group joins another one twice, or the resource instance is in another tenant. |
+| `ValidationException` | The Permit API doesn't accept a field. `errors()` names the field. |
+| `UnauthorizedException`, `ForbiddenException` | The API key is wrong, or it has no access to the environment. |
+
+After a server error or a lost connection, the SDK doesn't repeat `create()` and `joinGroup()`, because the first request may have worked. Read the group before you call the method again. See [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries#retries).
+
+## Related pages
+
+- [Groups API](/api/rebac/groups)
+- [Assign a resource role to a user with the Java SDK](/sdk/java/user/assign-resource-role)
+- [Manage resource instances with the Java SDK](/sdk/java/resource-instance/resource-instances)
+- [Role derivation in ReBAC](/how-to/build-policies/rebac/overview#role-derivation)
+- [Lists and pagination in the Java SDK](/sdk/java/lists-and-pagination)

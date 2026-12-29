@@ -1,14 +1,17 @@
 ---
 title: Assign a role to a user with the Node.js SDK
 sidebar_label: Assign a role
-description: "Assign a role to a user in a tenant with the Node.js SDK."
+description: "Assign a role to a user in a tenant with the Node.js SDK, and check the permission after the assignment."
 ---
 
-`permit.api.users.assignRole()` assigns a role to a user in a tenant of the Permit.io environment that your Node.js SDK client is connected to. This reference is for backend developers who grant roles from code, for example after a user signs up.
+`permit.api.users.assignRole()` assigns a role to a user in a tenant of the Permit.io environment that your Node.js SDK client is connected to. The role applies only in that tenant. This reference is for backend developers who grant roles from code, for example after a user signs up.
+
+The same method assigns a role on one resource instance, such as a single document. See [Assign a resource role to a user with the Node.js SDK](/sdk/nodejs/role/assign-resource-role).
 
 ## Prerequisites
 
-- A `permit` client created with an API key for the environment. See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- The `permitio` package, version 3 or later, and the `PERMIT_API_KEY` environment variable with your [environment API key](/overview/get-api-key). See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- An ES module for the examples, because they use `await` outside a function: a `.ts` file with `"type": "module"` in `package.json`, or an `.mjs` file.
 - The user, the role, and the tenant exist in the environment. See [Sync a user with the Node.js SDK](/sdk/nodejs/user/sync-user), [Create a role with the Node.js SDK](/sdk/nodejs/role/create-role), and [Create a tenant with the Node.js SDK](/sdk/nodejs/tenant/create-tenant).
 
 ## Method signature
@@ -16,6 +19,8 @@ description: "Assign a role to a user in a tenant with the Node.js SDK."
 | Method | Signature |
 |---|---|
 | `permit.api.users.assignRole` | `assignRole(assignment: RoleAssignmentCreate): Promise<RoleAssignmentRead>` |
+
+`permit.api.roleAssignments.assign()` takes the same object and sends the same request.
 
 `permit.api.assignRole()` is deprecated in version 2.x, and version 3.0 removes it. Call `permit.api.users.assignRole()` instead. See [Upgrading from 2.x](/sdk/nodejs/quickstart-nodejs#upgrading-from-2x).
 
@@ -27,30 +32,109 @@ The method takes one argument: a `RoleAssignmentCreate` object. Pass the object 
 |---|---|---|---|
 | `user` | `string` | Yes | Key or ID of the user who receives the role. |
 | `role` | `string` | Yes | Key or ID of the role to assign. |
-| `tenant` | `string` | No | Key or ID of the tenant in which the user gets the role. |
-| `resource_instance` | `string` | No | Resource instance for an instance-level role, as an ID or in the format `resource_type:resource_instance_key`. |
+| `tenant` | `string` | For a role in a tenant | Key or ID of the tenant in which the user gets the role. Use `default` for the default tenant. |
+| `resource_instance` | `string` | For a resource role | Resource instance for an instance-level role, as an ID or in the format `resource_type:resource_instance_key`. Leave it out for a role in a tenant. |
+
+The first role of a user in a tenant also makes the user a member of the tenant.
 
 ## Example
 
-Assign the `editor` role to `john@permit.io` in the `acme` tenant.
+The example assigns the `editor` role to `sam@permit.io` in the `acme-corp` tenant:
 
-```js
-const response = await permit.api.users.assignRole({
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit();
+
+const assignment = await permit.api.users.assignRole({
+  user: "sam@permit.io",
   role: "editor",
-  tenant: "acme",
-  user: "john@permit.io",
+  tenant: "acme-corp",
 });
+
+console.log(`${assignment.user} is ${assignment.role} in ${assignment.tenant}`);
 ```
+
+```text
+sam@permit.io is editor in acme-corp
+```
+
+Assigning a role that the user already has also succeeds, and resolves to the assignment that exists.
+
+## Check the permission after the assignment \{#check-after-assign}
+
+The policy decision point (PDP) gets the role from Permit a moment after `assignRole()` resolves, and a check in that moment can deny. With a container PDP, send the call through the PDP and wait until it has the role. The example asks before and after the assignment, for an action that the role doesn't allow, and in another tenant:
+
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit({ proxyFactsViaPdp: true });
+const user = "sam@permit.io";
+const document = { type: "document", tenant: "acme-corp" };
+
+console.log("update, before:", await permit.check(user, "update", document));
+
+const users = permit.api.users.waitForSync(5, "fail");
+await users.assignRole({ user, role: "editor", tenant: "acme-corp" });
+
+console.log("update, after:", await permit.check(user, "update", document));
+console.log("delete, after:", await permit.check(user, "delete", document));
+
+const elsewhere = { type: "document", tenant: "globex" };
+console.log("update in globex:", await permit.check(user, "update", elsewhere));
+```
+
+```text
+update, before: false
+update, after: true
+delete, after: false
+update in globex: false
+```
+
+If the PDP can't be reached, the first check throws a `PermitConnectionError`, and the example assigns nothing. If the role doesn't reach the PDP within the 5 seconds, `assignRole()` throws a `PermitApiError` with `status` `424`. Permit has the assignment all the same. The Cloud PDP doesn't serve these calls. See [Local facts uploader](/how-to/manage-data/local-facts-uploader).
 
 ## Return value
 
-The method resolves to a `RoleAssignmentRead` object with `id`, `user`, `role`, `tenant`, `resource_instance` (for instance-level roles), `user_id`, `role_id`, `tenant_id`, and `created_at`. The `tenant` and `resource_instance` fields can be `null`.
+The method resolves to a `RoleAssignmentRead` object.
 
-If the Permit API returns an error status code, `permit.api.users.assignRole()` throws a `PermitApiError`.
+### Fields of a role assignment \{#role-assignment-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `user`, `role` | `string` | Keys of the user and the role. |
+| `tenant` | `string` or `null` | Key of the tenant. |
+| `resource_instance` | `string` or `null` | Resource instance on which the role applies, such as `document:budget`. `null` for a role in a tenant. |
+| `id` | `string` | Unique ID of the role assignment, a UUID. |
+| `user_id`, `role_id`, `tenant_id` | `string` | IDs of the user, the role, and the tenant. |
+| `resource_instance_id` | `string` or `null` | ID of the resource instance. `null` for a role in a tenant. |
+| `organization_id`, `project_id`, `environment_id` | `string` | IDs of the organization, project, and environment. |
+| `created_at` | `string` | ISO 8601 timestamp of the assignment. |
+
+## Errors
+
+| Error | Cause |
+|---|---|
+| `PermitApiError` with `status` `404` | The user, the role, or the tenant doesn't exist. |
+| `PermitApiError` with `status` `422` | The object has neither `tenant` nor `resource_instance`, or another field failed the validation of the Permit API. |
+| `PermitApiError` with `status` `409` | Another call for the same assignment ran at the same moment. |
+| `PermitApiError` without a `status` | No answer arrived, and the change can be made all the same. `code` holds the reason, such as `ECONNRESET`. |
+| `PermitApiError` with `status` `401` or `403` | The API key has no access to the environment. |
+| `PermitContextError` | The SDK can't read what the API key gives access to, and doesn't send the call. The key is wrong, the Permit API can't be reached, or the key is for a project or an organization and no [environment is selected](/sdk/nodejs/environment-administration#select-an-environment). |
+
+The most frequent causes of a `404` are:
+
+- **The user isn't in Permit yet.** Call [`permit.api.users.sync()`](/sdk/nodejs/user/sync-user) before the first `assignRole()` for a user.
+- **The name of the role in place of its key.** A role named `Editor` has a key such as `editor`. [`permit.api.roles.list()`](/sdk/nodejs/role/list-roles) shows the keys.
+
+You can repeat `assignRole()` after any failure, because a second call for the same role changes nothing.
+
+The SDK also writes one log line at the `error` level for each request that fails. The outputs on this page leave it out. See [Logging](/sdk/nodejs/configuration#logging) and [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries).
 
 ## Related pages
 
 - [Unassign a role from a user with the Node.js SDK](/sdk/nodejs/role/unassign-role)
 - [Get the roles assigned to a user with the Node.js SDK](/sdk/nodejs/role/get-assigned-roles)
+- [Assign a resource role to a user with the Node.js SDK](/sdk/nodejs/role/assign-resource-role)
+- [Bulk assign roles to users that don't exist](/sdk/nodejs/bulk-requests-examples#missing-user-policy)
 - [Sync users](/how-to/sync-users)
 - [Assign role API endpoint](https://api.permit.io/v2/redoc#tag/Role-Assignments/operation/assign_role)

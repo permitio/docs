@@ -1,0 +1,368 @@
+---
+sidebar_position: 1.07
+title: Lists and pagination in the Erlang SDK
+sidebar_label: Lists and pagination
+description: "Read one page or every page of a list with the Erlang SDK, stop early, continue after an error, filter the list, and read its counts."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Every list in the Erlang SDK has two functions: a `list` function returns one page with its counts, and an `all` function returns an iterator over every page. This reference is for Erlang and Elixir developers who read users, tenants, role assignments, or other Permit.io objects from backend code. It describes version 1 of the `permitio` package.
+
+Use `all` when you process every item, for example in a sync job. Use `list` when you show one page at a time, for example in an admin screen.
+
+| Module | One page | Every page |
+|---|---|---|
+| `permitio_users`, `permitio_tenants`, `permitio_roles`, `permitio_resources`, and most others | `list` | `all` |
+| `permitio_tenants`, for the users of a tenant | `list_tenant_users` | `all_tenant_users` |
+| `permitio_resource_instances`, `permitio_relationship_tuples`, and `permitio_role_assignments`, with the details of related objects | `list_detailed` | `all_detailed` |
+| `permitio_groups`, for the users, roles, children, and parents of a group | `list_users`, `list_roles`, `list_children`, `list_parents` | `all_users`, `all_roles`, `all_children`, `all_parents` |
+
+The examples assume a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## Read every item with an iterator \{#read-every-item}
+
+An `all` function returns an iterator and sends nothing yet. The module `permitio_pages` reads it. This code reads every tenant of the environment into one list and prints it:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+{ok, Tenants} = permitio_pages:to_list(permitio_tenants:all(my_permit)),
+[io:format("~ts: ~ts~n", [Key, Name]) || #{key := Key, name := Name} <- Tenants].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:ok, tenants} = :permitio_pages.to_list(:permitio_tenants.all(:my_permit))
+
+for %{key: key, name: name} <- tenants do
+  IO.puts("#{key}: #{name}")
+end
+```
+
+</TabItem>
+</Tabs>
+
+In an environment with two tenants, the code prints:
+
+```text
+default: Default Tenant
+acme-corp: Acme Corp
+```
+
+`permitio_pages` has three functions:
+
+| Function | Returns | Use it for |
+|---|---|---|
+| `permitio_pages:to_list(Iterator)` | `{ok, Items}` or `{error, Error}` | A list that fits into memory |
+| `permitio_pages:fold(Fun, Acc, Iterator)` | `{ok, Acc}` or `{error, Error}` | A long list. It holds one page at a time. `Fun` takes an item and the accumulator, as in `lists:foldl/3`. |
+| `permitio_pages:next(Iterator)` | `{ok, Items, Rest}`, `done`, or `{error, Error}` | A loop that stops early, or that keeps the pages it has read when a later page fails |
+
+### Go through a long list \{#fold}
+
+`permitio_pages:fold/3` calls a function with each item and with the result so far. This code counts the users whose key ends with `@permit.io`:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+Count = fun(#{key := Key}, Sum) ->
+    case string:find(Key, ~"@permit.io") of
+        nomatch -> Sum;
+        _ -> Sum + 1
+    end
+end,
+{ok, Found} = permitio_pages:fold(Count, 0, permitio_users:all(my_permit)),
+io:format("users: ~b~n", [Found]).
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+count = fn %{key: key}, sum ->
+  if String.ends_with?(key, "@permit.io"), do: sum + 1, else: sum
+end
+
+{:ok, found} = :permitio_pages.fold(count, 0, :permitio_users.all(:my_permit))
+IO.puts("users: #{found}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+users: 3
+```
+
+After an error, `fold/3` and `to_list/1` return only the error and drop what they read before it.
+
+### Stop early, or continue after an error \{#next}
+
+`permitio_pages:next/1` reads one page, and returns its items with an iterator for the rest. This function prints one page after the other. When a page fails, it returns the iterator, so that the caller can ask for the same page again later:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+print_users(Iterator) ->
+    case permitio_pages:next(Iterator) of
+        {ok, Users, Rest} ->
+            io:format("page: ~ts~n", [lists:join(", ", [Key || #{key := Key} <- Users])]),
+            print_users(Rest);
+        done ->
+            ok;
+        {error, #{message := Message}} ->
+            {retry, Iterator, Message}
+    end.
+
+main() ->
+    print_users(permitio_users:all(my_permit, #{per_page => 2})).
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+def print_users(iterator) do
+  case :permitio_pages.next(iterator) do
+    {:ok, users, rest} ->
+      IO.puts("page: " <> Enum.map_join(users, ", ", & &1.key))
+      print_users(rest)
+
+    :done ->
+      :ok
+
+    {:error, %{message: message}} ->
+      {:retry, iterator, message}
+  end
+end
+
+def main do
+  print_users(:permitio_users.all(:my_permit, %{per_page: 2}))
+end
+```
+
+</TabItem>
+</Tabs>
+
+With three users, `main` prints two pages:
+
+```text
+page: john@permit.io, jane@permit.io
+page: maria@permit.io
+```
+
+To stop early, don't call `next/1` again. An iterator holds no connection and no process, so there is nothing to close.
+
+### How an iterator behaves \{#iterator-rules}
+
+- **The last request finds an empty page.** An iterator reads until a page has no items, so a list of one page takes two requests.
+- **Each page is a call of its own**, with its own timeout and its own retries.
+- **Changes during the loop.** An item that someone creates or deletes while you read can move other items to another page, so you can miss an item or get one twice.
+- **An iterator is a value.** If you read the same iterator again, it sends the requests again from its first page. The option `page` sets the page that it starts from.
+- **A wrong option is an error of the first page.** `all` itself doesn't fail. For example, `permitio_users:all(my_permit, #{rol => ~"editor"})` returns an iterator, and the first `next/1` returns an error of the kind `invalid_argument`.
+
+## Read one page \{#read-one-page}
+
+A `list` function takes a page number and a page size. This code reads the second page of a list with two users on each page:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+{ok, #{items := Users, total_count := Total, page_count := Pages}} =
+    permitio_users:list(my_permit, #{page => 2, per_page => 2}),
+io:format("page 2 of ~p, ~p users in total~n", [Pages, Total]),
+[io:format("~ts~n", [Key]) || #{key := Key} <- Users].
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+{:ok, %{items: users, total_count: total, page_count: pages}} =
+  :permitio_users.list(:my_permit, %{page: 2, per_page: 2})
+
+IO.puts("page 2 of #{pages}, #{total} users in total")
+Enum.each(users, &IO.puts(&1.key))
+```
+
+</TabItem>
+</Tabs>
+
+```text
+page 2 of 2, 3 users in total
+maria@permit.io
+```
+
+Leave out the options, as in `permitio_users:list(my_permit)`, to read the first page with 30 items.
+
+### Options for every list \{#list-options}
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `page` | `pos_integer()` | `1` | The number of the page, starting at 1. An `all` function starts at this page. |
+| `per_page` | `pos_integer()` | `30` for `list`, the largest page for `all` | The number of items on a page. See [Page size limits](#limits). |
+
+The names are atoms. An option that the list doesn't have is an error of the kind `invalid_argument`, and the SDK sends no request.
+
+### Fields of a page \{#counts}
+
+| Field | Type | Description |
+|---|---|---|
+| `items` | List of maps | The items of the page. The list is empty for a page after the last one. |
+| `total_count` | Integer or `null` | The number of items on all pages, or `null` if the reply doesn't have it. |
+| `page_count` | Integer or `null` | The number of pages, or `null` if the reply doesn't have it. |
+
+Not every list has counts, so check for `null` before you calculate with one:
+
+| List | `total_count` |
+|---|---|
+| Users, users of a tenant, user invites, groups, API keys, audit logs, access requests, relations of a resource | A number |
+| Role assignments, resource instances, and relationship tuples from a `list_detailed` function | A number |
+| Tenants, roles, resources, condition sets, and role assignments from `list/2` | `null`, or a number with the option `include_total_count => true`. The Permit API marks this parameter as deprecated. |
+| Resource instances and relationship tuples from `list/2` | `null` |
+| Projects, environments, proxy configs, PDP configurations, condition set rules, user attributes, policy guards, and the actions, action groups, attributes, and roles of a resource | `null` |
+
+To count resource instances, ask for a detailed page with one item. This code counts the instances of the resource type `document`:
+
+```erlang
+{ok, #{total_count := Count}} =
+    permitio_resource_instances:list_detailed(
+        my_permit, #{resource => ~"document", per_page => 1}
+    ),
+io:format("documents: ~p~n", [Count]).
+```
+
+```text
+documents: 2
+```
+
+`permitio_relationship_tuples:list_detailed/2` counts relationship tuples in the same way.
+
+:::note Detailed role assignments can end early
+The Permit API leaves an assignment out of a page of `permitio_role_assignments:all_detailed/2` if its user or role no longer exists. A page that has only such assignments is empty and ends the iterator, although others can follow. Keep the default `per_page` of 1,000, or use `permitio_role_assignments:all/2`, which has these assignments too.
+:::
+
+## Page size limits \{#limits}
+
+A `list` function sends `per_page` as you give it. Above the limit of the list, the Permit API answers with HTTP 422, and the function returns an error of the kind `validation`. An `all` function lowers a larger `per_page` to the limit, and gives no error.
+
+| List | Largest `per_page` |
+|---|---|
+| Role assignments: `permitio_role_assignments` and `permitio_users:get_assigned_roles` | 1,000 |
+| All other lists | 100 |
+
+This code asks for more users than one page can have, and prints the kind and the HTTP status of the error:
+
+```erlang
+{error, #{kind := Kind, status := Status}} =
+    permitio_users:list(my_permit, #{per_page => 500}),
+io:format("~p ~p~n", [Kind, Status]).
+```
+
+```text
+validation 422
+```
+
+Audit logs have a second limit: the Permit API serves only the first 10,000 logs of a list. A page that would end after them is an error of the kind `api` with the status 400. `permitio_pages:to_list/1` then returns only the error, without the logs that it read. Narrow the list with a time range. See [Read audit logs](/sdk/erlang/environment-administration#audit-logs).
+
+## Filter a list \{#filters}
+
+Filters are options too, next to `page` and `per_page`. This code prints the users who have the role `editor` in a tenant:
+
+```erlang
+Editors = permitio_users:all(my_permit, #{role => ~"editor"}),
+{ok, Users} = permitio_pages:to_list(Editors),
+[io:format("~ts~n", [Key]) || #{key := Key} <- Users].
+```
+
+```text
+john@permit.io
+```
+
+These lists have filters:
+
+| List | Filters |
+|---|---|
+| `permitio_users` | `search` finds a text in the key, the email, the first name, or the last name, in upper or lower case. `search_operator` says where the text has to be: `~"contains"` (default), `~"startswith"`, or `~"endswith"`. `role` is a key or an ID of a role in a tenant, and `~""` finds the users without any role. `include_resource_instance_roles` adds the roles on resource instances to each user. |
+| `permitio_tenants` | `search`, [`attributes`](#filter-by-attribute) |
+| `permitio_tenants:list_tenant_users` | `search`, `role` (a role in this tenant), `include_resource_instance_roles` |
+| `permitio_role_assignments` | `user`, `role`, and `tenant` (one key or ID, or a list of up to 100), `resource`, `resource_instance`. Name at most one tenant together with `resource_instance`, because the Permit API looks for the instance only in the last one. |
+| `permitio_roles` | `search`, [`attributes`](#filter-by-attribute) |
+| `permitio_resources` | `search`, `attributes`, which compares the `type_attributes` of a resource, `include_built_in` |
+| `permitio_resource_actions`, `permitio_resource_action_groups` | [`attributes`](#filter-by-attribute) |
+| `permitio_resource_instances` | `tenant`, `resource`, `search` (one text or a list: `list` and `all` find up to 25 texts anywhere in the key, `list_detailed` and `all_detailed` find up to 100 whole keys) |
+| `permitio_relationship_tuples` | `tenant`, `subject`, `subject_type`, `relation`, `object`, `object_type` |
+| `permitio_groups` | `tenant`, `resource`, `search` |
+| `permitio_condition_sets` | `search`, `type` (`~"userset"` or `~"resourceset"`) |
+| `permitio_condition_set_rules` | `user_set`, `permission` (an action key alone, such as `~"read"`), `resource_set` |
+| `permitio_user_invites` | `role`, `tenant`, `search` |
+| `permitio_api_keys` | `object_type` (`~"org"`, `~"project"`, or `~"env"`), `proj_id` (the ID of a project, and not its key) |
+| `permitio_access_requests` | `status`, `role`, `resource`, `resource_instance_id` |
+| `permitio_elements:list_access_requests`, `all_access_requests` | `status`, `role`, `resource`, `resource_instance_id`, `tenant` |
+| `permitio_elements:list_operation_approvals` | `status`, `resource`, `resource_instance` |
+| `permitio_audit_logs` | See [Read audit logs](/sdk/erlang/environment-administration#audit-logs) |
+| `permitio:get_local_role_assignments`, `get_all_local_role_assignments` | See [List the role assignments of the PDP](/sdk/erlang/container-pdp-queries#local-role-assignments) |
+
+A filter with a list of values finds the items that match one of them:
+
+```erlang
+{ok, #{items := Assignments}} = permitio_role_assignments:list(
+    my_permit, #{user => [~"john@permit.io", ~"maria@permit.io"], tenant => ~"acme-corp"}
+),
+[io:format("~ts: ~ts~n", [User, Role]) || #{user := User, role := Role} <- Assignments].
+```
+
+```text
+john@permit.io: viewer
+john@permit.io: editor
+maria@permit.io: viewer
+```
+
+:::warning An empty filter is an error
+A filter without a value never becomes a list of everything. `null`, `nil`, `undefined`, a blank text, and an empty list return an error of the kind `invalid_argument`, and the SDK sends no request. Leave out the option if you don't want to filter. The only exception is `role => ~""` of `permitio_users`, which finds the users without a role.
+:::
+
+If you send calls through a PDP with [`facts_via_pdp`](/sdk/erlang/configuration#facts-via-pdp), use container version 0.9.17 or later for filters with several values. An earlier container uses only the last value of a filter, without an error, so the list has too few items. Update the container, or make one call for each value.
+
+### Filter by attribute \{#filter-by-attribute}
+
+`attributes` takes a map with the names and the values to look for. A tenant has to match all of them:
+
+```erlang
+Gold = permitio_tenants:all(my_permit, #{attributes => #{tier => ~"gold", active => true}}),
+{ok, Tenants} = permitio_pages:to_list(Gold),
+[io:format("~ts~n", [Key]) || #{key := Key} <- Tenants].
+```
+
+```text
+acme-corp
+```
+
+A value is a text, a number, or a boolean. The Permit API compares the texts of the values, in the same case. So `true` also finds the text `~"true"`, and `10` doesn't find a value that was saved as `10.0`.
+
+## Errors in lists \{#errors}
+
+| Kind | Cause |
+|---|---|
+| `invalid_argument` | An option is misspelled, blank, or of the wrong type, for example `page => 0`. The SDK sends no request. |
+| `validation` | `per_page` of a `list` function is above the limit of the list. |
+| `not_found` | The list belongs to an object that doesn't exist, such as the actions of a resource, or a filter of `permitio_role_assignments` names a resource or a resource instance that doesn't exist. Most other filters with an unknown key give an empty list, and so does `permitio_tenants:list_tenant_users/3` for a tenant that doesn't exist. |
+| `rate_limited` | The Permit API still answers 429 after the retries. A loop over many pages counts toward the [API rate limits](/api/api-with-cli#rate-limiting). |
+
+For every kind of error and the retry rules, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Related pages
+
+- [List users with the Erlang SDK](/sdk/erlang/user/list)
+- [List tenants with the Erlang SDK](/sdk/erlang/tenant/list)
+- [Bulk operations with the Erlang SDK](/sdk/erlang/bulk-operations)
+- [AuthZEN requests with the Erlang SDK](/sdk/erlang/authzen): the searches read every page for you.
+- [Queries that need a container PDP](/sdk/erlang/container-pdp-queries)
+- [`permitio_pages` in the API reference](https://permitio.hexdocs.pm/permitio_pages.html)

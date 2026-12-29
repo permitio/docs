@@ -1,0 +1,139 @@
+---
+title: Add a user to a tenant with the Erlang SDK
+sidebar_label: Add user
+sidebar_position: 7
+description: "Reference for permitio_tenants:add_user/3 in the Erlang SDK, which creates a user as a member of a tenant."
+---
+
+`permitio_tenants:add_user/3` creates a user in a Permit.io environment, and makes the user a member of a tenant. This reference is for Erlang and Elixir developers who create users for a customer account from backend code. The function is for users who don't exist yet. To add a user who exists, assign a role in the tenant with [`permitio_users:assign_role/3`](/sdk/erlang/user/assign-role).
+
+The shorter examples use a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client).
+
+## `permitio_tenants:add_user/3` specification \{#signature}
+
+```erlang
+-spec add_user(permitio:client(), Tenant :: binary(), permitio_models:user_create()) ->
+    {ok, permitio_models:user_read()} | {error, permitio:error()}.
+```
+
+## `permitio_tenants:add_user/3` parameters \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `Client` | `permitio:client()` | Yes | The name of the client, such as `my_permit`, its process identifier, or a view that `permitio:with_timeout/2` or `permitio:with_scope/3` returns. |
+| `Tenant` | `binary()` | Yes | The key or the ID of the tenant. |
+| `User` | `permitio_models:user_create()` | Yes | A map with the data of the user. |
+
+## `user_create()` fields \{#payload}
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `binary()` | Yes | The unique key of the user in the environment, not only in the tenant. |
+| `email` | `binary()` | No | The email of the user. It doesn't have to be unique, because the key identifies the user. |
+| `first_name`, `last_name` | `binary()` | No | The names of the user. |
+| `attributes` | A map | No | Attributes that attribute-based access control (ABAC) policies evaluate. |
+| `role_assignments` | List of maps | No | Roles that the user gets. Each map names its own tenant, which can be another one than `Tenant`. The user then becomes a member of that tenant too. See [the fields of a role assignment](/sdk/erlang/user/create#role-assignments). |
+
+## Example: create a member of a tenant \{#implementation}
+
+This module creates `alex@permit.io` as a member of `acme-corp`, without a role:
+
+```erlang
+-module(add_user).
+-export([run/0]).
+
+run() ->
+    {ok, _} = application:ensure_all_started(permitio),
+    {ok, Permit} = permitio:start_link(#{}),
+    User = #{key => ~"alex@permit.io", email => ~"alex@permit.io"},
+    case permitio_tenants:add_user(Permit, ~"acme-corp", User) of
+        {ok, #{key := Key, associated_tenants := Tenants}} ->
+            io:format("~ts is in ~p~n", [Key, [Tenant || #{tenant := Tenant} <- Tenants]]);
+        {error, #{kind := conflict}} ->
+            io:format("alex@permit.io exists already~n");
+        {error, #{kind := not_found}} ->
+            io:format("there is no tenant acme-corp~n");
+        {error, #{message := Message}} ->
+            io:format("the user was not added: ~ts~n", [Message])
+    end.
+```
+
+To run the example, save it as `src/add_user.erl` in an application that has the `permitio` package, such as the one of the [quickstart](/sdk/erlang/quickstart-erlang). Set the `PERMIT_API_KEY` environment variable to your environment API key, and run this command in the folder of the application:
+
+```bash
+rebar3 shell --eval "add_user:run()."
+```
+
+```text
+alex@permit.io is in [<<"acme-corp">>]
+```
+
+When you run the module again, it prints `alex@permit.io exists already`.
+
+A member without a role has no permissions from roles. The policy decision point (PDP) denies this check:
+
+```erlang
+Document = #{type => ~"document", tenant => ~"acme-corp"},
+case permitio:check(my_permit, ~"alex@permit.io", ~"read", Document) of
+    {ok, true} -> io:format("alex may read~n");
+    {ok, false} -> io:format("alex may not read~n");
+    {error, #{message := Message}} -> io:format("alex may not read: ~ts~n", [Message])
+end.
+```
+
+```text
+alex may not read
+```
+
+## Example: add a new or an existing user \{#new-or-existing}
+
+This function works for both. It syncs the user, and gives the user a role in the tenant, which also makes the user a member:
+
+```erlang
+add_member(Client, UserId, Tenant, Role) ->
+    maybe
+        {ok, _} ?= permitio_users:sync(Client, #{key => UserId}),
+        {ok, _} ?= permitio_users:assign_role(
+            Client, UserId, #{role => Role, tenant => Tenant}
+        ),
+        ok
+    end.
+```
+
+`add_member(my_permit, ~"sam@permit.io", ~"acme-corp", ~"viewer")` returns `ok`, or the error of the call that failed. You can call it again with the same arguments.
+
+## `permitio_tenants:add_user/3` return value \{#return-value}
+
+On success, `permitio_tenants:add_user/3` returns `{ok, User}`. `User` is a `user_read()` map, as Permit stored the user. [Get a user](/sdk/erlang/user/get#user-read-fields) lists its fields.
+
+The call can't wait until the PDP has the user. To wait, call the function `add_member` of [the example for new and existing users](#new-or-existing), and pass as `Client` a view of [`permitio:wait_for_sync/2`](/sdk/erlang/user/assign-role#wait-for-the-pdp).
+
+## `permitio_tenants:add_user/3` errors \{#errors}
+
+If the call fails, it returns `{error, Error}`. `Error` is a map with the `kind` of the error and a `message` for your log:
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `conflict` | 409 | The environment has a user with this key, in this tenant or not, or a role assignment names a resource instance of another tenant. |
+| `api` | 400 | A role assignment names a resource instance that doesn't exist, and no `tenant`. |
+| `not_found` | 404 | The environment has no such tenant, or a role assignment names a role, a tenant, or a resource that doesn't exist. |
+| `validation` | 422 | The Permit API refused a field. `fields` in the error lists each field with a message. |
+| `invalid_argument` | None | `Tenant` is blank or has a character such as `/`, or `User` has a field with an unknown name or a value of another type. The SDK sends no request. |
+| `unauthorized`, `forbidden` | 401, 403 | The API key is not valid, or has no access to the environment. |
+| `rate_limited`, `server` | 429, 500 and higher | The Permit API is over its rate limit, or fails. |
+| `connection`, `timeout` | None | The client got no reply, or not in time. |
+
+The client repeats the request only after status 429. After another failure, the first request may have done its work, so read the user before you send it again. For the other fields of an error and the settings of the retries, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Common mistakes with `permitio_tenants:add_user/3` \{#common-mistakes}
+
+- **A user of another tenant.** A key exists once in an environment. For a user who is in the tenant `default`, the call returns `conflict`, although the user isn't in `acme-corp`. Assign a role instead.
+- **An assignment without a tenant.** `role_assignments` don't take over the tenant of the call. Write `tenant` into each one.
+- **A membership as a permission.** A member without a role can do nothing that a role allows. Assign a role too.
+
+## Related tenant functions \{#related}
+
+- [Assign a role to a user with the Erlang SDK](/sdk/erlang/user/assign-role)
+- [Remove a user from a tenant with the Erlang SDK](/sdk/erlang/tenant/remove-user)
+- [List the users of a tenant with the Erlang SDK](/sdk/erlang/tenant/list-users)
+- [Create an invite for a user with the Erlang SDK](/sdk/erlang/user/user-attributes-and-invites#user-invites)

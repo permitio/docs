@@ -1,0 +1,539 @@
+---
+sidebar_position: 1.03
+title: Check permissions in Express, Fastify, NestJS, and Next.js
+sidebar_label: Web frameworks
+description: "Guard the routes of an Express, Fastify, NestJS, or Next.js app with the Node.js SDK, and deny the request when the user has no permission or no PDP answers."
+---
+
+A web app asks Permit.io before it answers a request, and it has to deny the request when there is no answer. This guide is for Node.js and TypeScript developers who add permission checks to an Express, Fastify, NestJS, or Next.js app. It shows where to keep the client, where to put the check, and which HTTP status to send. The examples run with `permitio` 3.2.0, Express 5, Fastify 5, NestJS 12, and Next.js 16.
+
+To build an app step by step, from the policy to the first check, see the tutorials for [Express](/quick-start/express), [NestJS](/quick-start/nest), and [Next.js](/quick-start/nextjs).
+
+## Prerequisites
+
+- Node.js 24, and a project with `"type": "module"` in `package.json` and `strict` in `tsconfig.json`.
+- The `permitio` package, and a running policy decision point (PDP). See [Check permissions with the Node.js SDK](/sdk/nodejs/quickstart-nodejs).
+- The environment variables `PERMIT_API_KEY` and `PERMIT_PDP_URL`.
+- A login that tells your app who the user is. Permit doesn't authenticate users.
+
+## Set up the shared files \{#shared-files}
+
+All four examples use the same three files.
+
+### Create one client for the app \{#client}
+
+Create the client in a module of its own, and import it wherever you check. The module runs once, so all requests share the client:
+
+```ts title="src/permit.ts"
+import { Permit } from "permitio";
+
+export const permit = new Permit({ timeout: 2000 });
+```
+
+The client reads `PERMIT_API_KEY` and `PERMIT_PDP_URL`. `timeout: 2000` ends a check after two seconds. Without `timeout`, the SDK sets no limit, and a request of your app can wait for a PDP that doesn't answer. See [Timeouts](/sdk/nodejs/configuration#timeouts).
+
+Without `PERMIT_API_KEY`, the constructor throws a `TypeError`, and the module doesn't load. If a build or a test loads the module, set the variable to any value there. The constructor sends no request.
+
+### Tell who the user is \{#session}
+
+This module stands for your login. It knows two test sessions, so use it only on your own machine:
+
+```ts title="src/session.ts"
+const sessions = new Map([
+  ["session-of-john", "john@permit.io"],
+  ["session-of-jane", "jane@permit.io"],
+]);
+
+export function currentUser(authorization: string | null | undefined): string | undefined {
+  return sessions.get(authorization?.replace("Bearer ", "") ?? "");
+}
+```
+
+In your app, return the user of the verified session or token, and `undefined` when nobody is logged in.
+
+### Load a report with its tenant \{#reports}
+
+This module stands for your database. Each report has the tenant that it belongs to. Report 9 has lost its tenant, so nobody may open it:
+
+```ts title="src/reports.ts"
+export type Report = { id: string; title: string; tenant: string };
+
+const reports = new Map<string, Report>([
+  ["7", { id: "7", title: "Budget", tenant: "acme-corp" }],
+  ["8", { id: "8", title: "Salaries", tenant: "globex" }],
+  ["9", { id: "9", title: "Draft", tenant: "" }],
+]);
+
+export async function findReport(id: string): Promise<Report | undefined> {
+  return reports.get(id);
+}
+
+export async function listReports(): Promise<Report[]> {
+  return [...reports.values()];
+}
+```
+
+## Send a status for each outcome \{#outcomes}
+
+A guard lets a request pass in one case only:
+
+| Outcome | HTTP status |
+|---|---|
+| Nobody is logged in | 401 |
+| The object doesn't exist | 404 |
+| The object has no tenant | 403, without a check |
+| `await permit.check()` is `false` | 403 |
+| The call throws a `PermitError`, so there is no decision | 503 |
+| Another error, such as a failed database query | 500, from your framework |
+| `await permit.check()` is `true` | The status of your route |
+
+If users must not learn which objects exist, send 404 also when the check is `false`.
+
+:::danger Await every check
+A check without `await` is a promise, and a promise is always true in JavaScript. A guard such as `if (!permit.check(user, "read", resource))` then lets every user in, and `tsc` doesn't report it. See [Await every check](/sdk/nodejs/permission-checks#await-every-check) for the lint rules that find it, and test each guard with a user who is denied.
+:::
+
+:::danger Take the user and the tenant from your own data
+Read the user from the verified session, and the tenant from the record. A user key or a tenant in the URL, the body, or a header of the request is a claim of the caller. With it, a caller can act as somebody else.
+
+The PDP doesn't compare the tenant of a check with the tenant of the stored object. A check with a wrong tenant can allow an object that the user must not see.
+
+The SDK checks a resource with a missing, `null`, or empty tenant in the default tenant, where the user can have other roles. The guards on this page refuse such a report, and the list leaves it out.
+:::
+
+:::warning Confirm the email before you use it as the user key
+If your app doesn't confirm an email, a visitor can sign up with the email of somebody who has access in Permit, and gets that access. An ID that never changes, such as the ID in your database, is a safer user key.
+:::
+
+## Express \{#express}
+
+### 1. Write the guard \{#express-guard}
+
+This function returns a middleware for one action. The middleware calls `next()` only after the check resolved to `true`:
+
+```ts title="src/require-report.ts"
+import type { RequestHandler } from "express";
+import { permit } from "./permit.js";
+import { findReport, type Report } from "./reports.js";
+import { currentUser } from "./session.js";
+
+type Guard = RequestHandler<{ id: string }, string, unknown, unknown, { report: Report }>;
+
+export function requireReport(action: string): Guard {
+  return async (request, response, next) => {
+    const user = currentUser(request.headers.authorization);
+    if (!user) return void response.status(401).send("Log in first\n");
+
+    const report = await findReport(request.params.id);
+    if (!report) return void response.status(404).send("No such report\n");
+    if (!report.tenant) return void response.status(403).send("No access\n");
+
+    const resource = { type: "document", key: `report-${report.id}`, tenant: report.tenant };
+    const allowed = await permit.check(user, action, resource);
+    if (!allowed) return void response.status(403).send("No access\n");
+
+    response.locals.report = report;
+    next();
+  };
+}
+```
+
+The tenant comes from the stored report. A user with a role in `acme-corp` only gets the status 403 for report 8, because that report is in `globex`.
+
+### 2. Answer when there is no decision \{#express-errors}
+
+Express 5 passes the error of an `async` middleware to the error handler. This one sends 503 for an error of the PDP, and leaves all other errors to the next handler:
+
+```ts title="src/no-decision.ts"
+import type { ErrorRequestHandler } from "express";
+import { PermitError } from "permitio";
+
+export const noDecision: ErrorRequestHandler = (error, _request, response, next) => {
+  if (!(error instanceof PermitError)) return next(error);
+
+  console.error("No access, because a permission check failed:", error.message);
+  response.status(503).send("Try again later\n");
+};
+```
+
+An Express 4 app doesn't handle the rejected promise of a middleware. There, put the code of the guard in `try`, and call `next(error)` in `catch`.
+
+### 3. Use the guard in the routes \{#express-routes}
+
+```ts title="src/app.ts"
+import express from "express";
+import { noDecision } from "./no-decision.js";
+import { requireReport } from "./require-report.js";
+
+export const app = express();
+
+app.get("/reports/:id", requireReport("read"), (_request, response) => {
+  response.send(`${response.locals.report.title}\n`);
+});
+
+app.delete("/reports/:id", requireReport("delete"), (_request, response) => {
+  // Delete response.locals.report from your database here.
+  response.status(204).end();
+});
+
+app.use(noDecision);
+```
+
+Register `noDecision` after the routes. A second file starts the server, so that tests can import `app` without a port:
+
+```ts title="src/server.ts"
+import { app } from "./app.js";
+
+app.listen(3000, "127.0.0.1", () => console.log("http://127.0.0.1:3000"));
+```
+
+### 4. Try it with two users \{#express-try}
+
+Start the server, and send a request as each user. In this example, John has a role that grants `read` on `document` in `acme-corp`, and Jane has no role:
+
+```bash
+curl -i -H "Authorization: Bearer session-of-john" http://127.0.0.1:3000/reports/7
+curl -i -H "Authorization: Bearer session-of-jane" http://127.0.0.1:3000/reports/7
+```
+
+The first request prints `Budget`. The second one prints `No access`, with status 403. Stop the PDP and send the first request again: it prints `Try again later`, with status 503.
+
+:::warning A route without a guard runs without a check
+Express doesn't know which routes need a guard. When you add a route, add `requireReport()` in the same change, and test the route with a user who is denied. The check counts only for the report that it names. If a route moves the report to another tenant, or changes another report too, check again with that key and tenant before you save.
+:::
+
+### Filter a list \{#express-list}
+
+A list route has many objects. [`permit.filterObjects()`](/sdk/nodejs/permission-checks#filter-objects) checks them with one request and keeps the ones that the user may read:
+
+```ts title="src/report-list.ts"
+import { Router } from "express";
+import { permit } from "./permit.js";
+import { listReports } from "./reports.js";
+import { currentUser } from "./session.js";
+
+export const reportList = Router();
+
+reportList.get("/reports", async (request, response) => {
+  const user = currentUser(request.headers.authorization);
+  if (!user) return void response.status(401).send("Log in first\n");
+
+  const reports = (await listReports()).filter((report) => report.tenant);
+  const resources = reports.map((report) => ({
+    type: "document",
+    key: `report-${report.id}`,
+    tenant: report.tenant,
+    title: report.title,
+  }));
+  const readable = await permit.filterObjects(user, "read", resources);
+  response.json(readable.map((report) => report.title));
+});
+```
+
+Add it to the app in front of `noDecision` with `app.use(reportList)`. For John, the route answers `["Budget"]`, and for Jane `[]`. Limit the database query first, because the PDP gets one check for each object.
+
+## Fastify \{#fastify}
+
+### 1. Write the guard \{#fastify-guard}
+
+The guard hands the loaded report to the route in `request.report`. Declare that property and the type of the route:
+
+```ts title="src/report-request.ts"
+import type { Report } from "./reports.js";
+
+declare module "fastify" {
+  interface FastifyRequest {
+    report: Report | null;
+  }
+}
+
+export type ReportRoute = { Params: { id: string } };
+```
+
+In Fastify, a guard is a `preHandler` hook. A hook that sends a reply has to return it. Fastify then doesn't run the route:
+
+```ts title="src/report-hook.ts"
+import type { FastifyReply, FastifyRequest } from "fastify";
+import { permit } from "./permit.js";
+import type { ReportRoute } from "./report-request.js";
+import { findReport } from "./reports.js";
+import { currentUser } from "./session.js";
+
+export function requireReport(action: string) {
+  return async (request: FastifyRequest<ReportRoute>, reply: FastifyReply) => {
+    const user = currentUser(request.headers.authorization);
+    if (!user) return reply.code(401).send("Log in first\n");
+
+    const report = await findReport(request.params.id);
+    if (!report) return reply.code(404).send("No such report\n");
+    if (!report.tenant) return reply.code(403).send("No access\n");
+
+    const resource = { type: "document", key: `report-${report.id}`, tenant: report.tenant };
+    const allowed = await permit.check(user, action, resource);
+    if (!allowed) return reply.code(403).send("No access\n");
+
+    request.report = report;
+  };
+}
+```
+
+### 2. Add the hook and the error handler \{#fastify-routes}
+
+The error handler sends 503 for an error of the PDP. It throws every other error again, which hands it to the default error handler of Fastify:
+
+```ts title="src/app.ts"
+import Fastify from "fastify";
+import { PermitError } from "permitio";
+import { requireReport } from "./report-hook.js";
+import type { ReportRoute } from "./report-request.js";
+
+export const app = Fastify({ logger: true });
+
+app.decorateRequest("report", null);
+
+app.setErrorHandler((error, request, reply) => {
+  if (!(error instanceof PermitError)) throw error;
+  request.log.error(`No access, because a permission check failed: ${error.message}`);
+  return reply.code(503).send("Try again later\n");
+});
+
+app.get<ReportRoute>("/reports/:id", { preHandler: requireReport("read") }, async (request) => {
+  return `${request.report?.title}\n`;
+});
+
+app.delete<ReportRoute>(
+  "/reports/:id",
+  { preHandler: requireReport("delete") },
+  // Delete request.report from your database in this function.
+  async (_request, reply) => reply.code(204).send(),
+);
+```
+
+Start the app with `await app.listen({ port: 3000 })`. The requests of [the Express example](#express-try) get the same answers.
+
+:::warning A route without the hook runs without a check
+Pass `preHandler` with each route that needs a permission. A hook of `app.addHook()` covers only the routes of the plugin that adds it, and of the plugins inside it. The routes of all other plugins run without the hook.
+:::
+
+## NestJS \{#nestjs}
+
+### 1. Write the guard \{#nestjs-guard}
+
+In NestJS, `canActivate()` of a guard decides about the request. NestJS answers with status 403 when it resolves to `false`. This guard reads the action from a decorator on the handler:
+
+```ts title="src/report.guard.ts"
+import { type CanActivate, type ExecutionContext, Injectable } from "@nestjs/common";
+import { NotFoundException, UnauthorizedException } from "@nestjs/common";
+import { Reflector } from "@nestjs/core";
+import { permit } from "./permit.js";
+import { findReport } from "./reports.js";
+import { currentUser } from "./session.js";
+
+export const ReportAction = Reflector.createDecorator<string>();
+
+@Injectable()
+export class ReportGuard implements CanActivate {
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const action = new Reflector().get(ReportAction, context.getHandler());
+    if (!action) return false;
+    const request = context.switchToHttp().getRequest();
+    const user = currentUser(request.headers.authorization);
+    if (!user) throw new UnauthorizedException();
+    const report = await findReport(request.params.id);
+    if (!report) throw new NotFoundException();
+    if (!report.tenant) return false;
+
+    const resource = { type: "document", key: `report-${report.id}`, tenant: report.tenant };
+    return await permit.check(user, action, resource);
+  }
+}
+```
+
+A handler without `@ReportAction()` gets the status 403 for everyone, so a route that you forget stays closed.
+
+### 2. Answer when there is no decision \{#nestjs-filter}
+
+Without a filter, NestJS sends status 500 when the check throws. The route doesn't run then either. This filter sends 503:
+
+```ts title="src/permit-error.filter.ts"
+import { type ArgumentsHost, Catch, type ExceptionFilter, Logger } from "@nestjs/common";
+import { PermitError } from "permitio";
+
+@Catch(PermitError)
+export class PermitErrorFilter implements ExceptionFilter {
+  private readonly logger = new Logger(PermitErrorFilter.name);
+
+  catch(error: PermitError, host: ArgumentsHost) {
+    this.logger.error(`No access, because a permission check failed: ${error.message}`);
+    host.switchToHttp().getResponse().status(503).json({ message: "Try again later" });
+  }
+}
+```
+
+### 3. Use the guard in a controller \{#nestjs-controller}
+
+`@UseGuards()` on the class covers every handler of the controller:
+
+```ts title="src/report.controller.ts"
+import { Controller, Delete, Get, HttpCode, Param, UseGuards } from "@nestjs/common";
+import { ReportAction, ReportGuard } from "./report.guard.js";
+import { findReport } from "./reports.js";
+
+@Controller("reports")
+@UseGuards(ReportGuard)
+export class ReportController {
+  @Get(":id")
+  @ReportAction("read")
+  async read(@Param("id") id: string) {
+    return findReport(id);
+  }
+
+  @Delete(":id")
+  @ReportAction("delete")
+  @HttpCode(204)
+  async remove(@Param("id") _id: string) {
+    // Delete the report from your database here.
+  }
+}
+```
+
+Register the filter for the whole app in the module:
+
+```ts title="src/app.module.ts"
+import { Module } from "@nestjs/common";
+import { APP_FILTER } from "@nestjs/core";
+import { PermitErrorFilter } from "./permit-error.filter.js";
+import { ReportController } from "./report.controller.js";
+
+@Module({
+  controllers: [ReportController],
+  providers: [{ provide: APP_FILTER, useClass: PermitErrorFilter }],
+})
+export class AppModule {}
+```
+
+:::warning Every controller needs a guard
+A controller without `@UseGuards()` runs without a check. To cover all controllers, register a guard with the token `APP_GUARD` of `@nestjs/core`, and mark the public routes with a decorator of their own.
+:::
+
+## Next.js on the server \{#nextjs}
+
+Use the SDK in route handlers, Server Actions, and Server Components only. In a Client Component, your API key would be sent to the browser. The SDK needs the Node.js runtime and doesn't run in the Edge runtime.
+
+### 1. Put the check next to the data \{#nextjs-data}
+
+A page, a route handler, and a Server Action are each an entry point of its own, and a check in one of them doesn't protect the others. Let all of them load the report through one function that checks. `server-only` makes the build fail if a Client Component imports the module:
+
+```ts title="src/lib/open-report.ts"
+import "server-only";
+import { headers } from "next/headers";
+import { PermitError } from "permitio";
+import { permit } from "./permit";
+import { findReport, type Report } from "./reports";
+import { currentUser } from "./session";
+
+type Access = { status: 200; report: Report } | { status: 401 | 403 | 404 | 503 };
+
+export async function openReport(action: string, id: string): Promise<Access> {
+  const user = currentUser((await headers()).get("authorization"));
+  if (!user) return { status: 401 };
+  const report = await findReport(id);
+  if (!report) return { status: 404 };
+  if (!report.tenant) return { status: 403 };
+  const resource = { type: "document", key: `report-${report.id}`, tenant: report.tenant };
+  try {
+    const allowed = await permit.check(user, action, resource);
+    return allowed ? { status: 200, report } : { status: 403 };
+  } catch (error) {
+    if (!(error instanceof PermitError)) throw error;
+    console.error("No access, because a permission check failed:", error.message);
+    return { status: 503 };
+  }
+}
+```
+
+The caller gets the report only with the status 200, and TypeScript reports code that reads `access.report` before it compares the status. Put `permit.ts`, `session.ts`, and `reports.ts` in `src/lib` too.
+
+### 2. Check in a route handler \{#nextjs-route}
+
+```ts title="src/app/api/reports/[id]/route.ts"
+import { openReport } from "@/lib/open-report";
+
+type Context = { params: Promise<{ id: string }> };
+
+export async function GET(_request: Request, { params }: Context) {
+  const access = await openReport("read", (await params).id);
+  if (access.status !== 200) return new Response(null, { status: access.status });
+
+  return Response.json({ title: access.report.title });
+}
+```
+
+### 3. Check in a page \{#nextjs-page}
+
+```tsx title="src/app/reports/[id]/page.tsx"
+import { deleteReport } from "@/app/reports/actions";
+import { openReport } from "@/lib/open-report";
+
+export default async function ReportPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const access = await openReport("read", id);
+  if (access.status !== 200) return <p>No access</p>;
+
+  return (
+    <form action={deleteReport.bind(null, id)}>
+      <h1>{access.report.title}</h1>
+      <button type="submit">Delete</button>
+    </form>
+  );
+}
+```
+
+### 4. Check in a Server Action \{#nextjs-action}
+
+The page above shows the button to everyone who may read the report. The Server Action decides who may delete it:
+
+```ts title="src/app/reports/actions.ts"
+"use server";
+
+import { redirect } from "next/navigation";
+import { openReport } from "@/lib/open-report";
+
+export async function deleteReport(id: string) {
+  const access = await openReport("delete", id);
+  if (access.status !== 200) throw new Error("You may not delete this report");
+
+  // Delete access.report from your database here.
+  redirect("/reports");
+}
+```
+
+:::danger Check in every Server Action
+Anyone can call a Server Action with a `POST` request and arguments of their choice, also when no page shows its button. Check the permission inside the function, and don't rely on the check of the page or of `proxy.ts`.
+:::
+
+Don't cache the result of `openReport()`, for example with `use cache`. Another user, or the same user after losing a role, would get the old decision.
+
+## Check permissions in background jobs \{#jobs}
+
+A job runs after the request, and the user can lose the permission in between. Pass the user key to the job, and check again when the job starts. If the check throws, let the job fail, so that your job queue runs it again later. Don't pass "the user was allowed" as an argument.
+
+## Mistakes to avoid \{#mistakes}
+
+| Mistake | What happens | Do this |
+|---|---|---|
+| A check without `await` | Every user gets in | Turn on [the lint rules](/sdk/nodejs/permission-checks#await-every-check), and test with a user who is denied. |
+| A `catch` around the check that goes on with the action | A PDP that doesn't answer opens access | Send 503. |
+| `response.status(403).send()` without `return` | The code after it runs, and does the action | Return right after the refusal. |
+| A check for `"document"` where you mean one report | The PDP answers for the resource type, and not for this report | Name the `key` and the `tenant` of the record. |
+| The tenant of the request or of the session in a check of one record | A role in that tenant opens a record of another tenant | Take the tenant from the record. |
+| Checks in a loop | One request to the PDP for each object | Use [`permit.filterObjects()` or `permit.bulkCheck()`](/sdk/nodejs/permission-checks#filter-objects). |
+
+A `PermitApiError` of a `permit.api` call isn't a `PermitError`. If a route calls `permit.api`, handle that class too. See [Error classes](/sdk/nodejs/errors-and-retries#classes).
+
+## Next steps
+
+- [Test code that uses the Node.js SDK](/sdk/nodejs/testing)
+- [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries)
+- [Manage users and roles with the Node.js SDK](/sdk/nodejs/users-and-roles)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

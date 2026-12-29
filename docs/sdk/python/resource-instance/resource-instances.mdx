@@ -1,0 +1,446 @@
+---
+title: Manage resource instances with the Python SDK
+sidebar_label: Resource instances
+description: "Create, get, list, search, update, and delete resource instances with permit.api.resource_instances in the Python SDK, and wait until the PDP has a change."
+---
+
+A resource instance is one object of a resource in a tenant, such as the document `budget` of the resource `document` in the tenant `acme-corp`. This reference is for Python developers who keep resource instances in Permit.io in step with their application data. It describes version 4 of the `permit` package.
+
+Relationship-based access control (ReBAC) policies need the instances, because users have roles on them and relationships connect them. Attribute-based access control (ABAC) policies can use the attributes that Permit stores for an instance. A policy with role-based access control (RBAC) alone needs no instances.
+
+`permit.api.resource_instances` has these methods:
+
+| Method | Effect |
+|---|---|
+| [`create`](#create-a-resource-instance) | Creates one instance. |
+| [`get`](#get-a-resource-instance) | Reads one instance. `get_by_key` and `get_by_id` are other names for it. |
+| [`list`](#list-resource-instances) | Reads one page of instances. |
+| [`list_detailed`](#list-with-relationships) | Reads one page of instances with their relationships, and counts the instances. |
+| [`update`](#update-a-resource-instance) | Replaces the attributes of one instance. |
+| [`delete`](#delete-a-resource-instance) | Deletes one instance. |
+| [`bulk_replace`, `bulk_delete`](#many-instances) | Create or replace, or delete, many instances in one request. |
+
+The resource and the tenant must exist first. See [Create a resource](/sdk/python/resource/create) and [Create a tenant](/sdk/python/tenant/create).
+
+## Create a resource instance \{#create-a-resource-instance}
+
+`await permit.api.resource_instances.create(instance_data)`
+
+`instance_data` is a dict with these fields, or a `ResourceInstanceCreate` from the `permit` package. The method returns a `ResourceInstanceRead`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `str` | Yes | The key of the instance, unique in the resource. Use the ID that the object has in your database. A key holds ASCII letters, digits, `-`, and `_`. You can't change the key later. |
+| `resource` | `str` | Yes | The key of the resource, such as `document`. |
+| `tenant` | `str` | Yes | The key of the tenant that the instance belongs to. An instance can't move to another tenant. |
+| `attributes` | `dict` | No | The attributes that ABAC policies evaluate. |
+
+The example creates the document `roadmap`. Set `PERMIT_API_KEY` to your [environment API key](/overview/get-api-key) before you run it:
+
+```py
+import asyncio
+import os
+
+from permit import Permit
+
+
+async def main() -> None:
+    async with Permit(token=os.environ["PERMIT_API_KEY"]) as permit:
+        instance = await permit.api.resource_instances.create(
+            {
+                "key": "roadmap",
+                "resource": "document",
+                "tenant": "acme-corp",
+                "attributes": {"classification": "internal", "pages": 12},
+            }
+        )
+        print(f"{instance.resource}:{instance.key} in {instance.tenant}")
+        print(instance.attributes["classification"])
+
+
+asyncio.run(main())
+```
+
+```text
+document:roadmap in acme-corp
+internal
+```
+
+The other examples on this page go inside the `async with` block of this program, unless they are complete programs. With the [blocking client](/sdk/python/quickstart_python_sync), import `Permit` from `permit.sync`, open it with `with`, and call the same methods without `await`.
+
+The SDK doesn't refuse a field name that it doesn't know. It sends the field, and the Permit API refuses the request with status 422. A `create` with `attribute` in place of `attributes` raises a `PermitValidationError` and creates no instance.
+
+### Attribute values \{#attribute-values}
+
+An attribute value is text, a number, `True`, `False`, `None`, a list, or a dict. The SDK turns some other objects into one of these: a `datetime` and a `UUID` become text, a `Decimal` becomes a number, and a `set` or a `tuple` becomes a list:
+
+```py
+from datetime import datetime, timezone
+
+signed = datetime(2026, 1, 15, 9, 30, tzinfo=timezone.utc)
+instance = await permit.api.resource_instances.create(
+    {
+        "key": "contract",
+        "resource": "document",
+        "tenant": "acme-corp",
+        "attributes": {"signed_at": signed, "tags": ("legal", "signed")},
+    }
+)
+print(instance.attributes)
+```
+
+```text
+{'signed_at': '2026-01-15T09:30:00+00:00', 'tags': ['legal', 'signed']}
+```
+
+The result has the values as Permit stores them, so a time comes back as text.
+
+[Define the attributes on the resource](/sdk/python/resource/create#create-an-attribute) too, so that you can use them in the conditions of a resource set.
+
+### Create an instance that may exist \{#existing-instance}
+
+`create` raises a `PermitAlreadyExistsError` when the resource already has an instance with the key. Catch the error if your code can run twice for the same object:
+
+```py
+from permit import PermitAlreadyExistsError
+
+try:
+    await permit.api.resource_instances.create(
+        {"key": "budget", "resource": "document", "tenant": "acme-corp"}
+    )
+    print("Created")
+except PermitAlreadyExistsError:
+    instance = await permit.api.resource_instances.get("document:budget")
+    print("Exists already in", instance.tenant)
+```
+
+```text
+Exists already in acme-corp
+```
+
+To store the attributes whether the instance exists or not, use [`bulk_replace`](#many-instances) with one instance.
+
+Two other calls create a missing instance too: [`permit.api.relationship_tuples.create`](/sdk/python/relationship-tuple/relationship-tuples#create-a-relationship-tuple), and [`permit.api.users.assign_role`](/sdk/python/user/assign-resource-role#create-the-instance) with `resource_instance` and `tenant`. The new instance has no attributes.
+
+## Name a resource instance \{#identify-an-instance}
+
+`get`, `update`, and `delete` take one string, in one of two forms:
+
+- **With the resource:** `<resource key>:<instance key>`, such as `document:budget`
+- **By ID:** the UUID that Permit gave the instance. `id` of the result is a `UUID` object, so pass `str(instance.id)`.
+
+The key alone, such as `budget`, doesn't name an instance, because two resources can have instances with the same key. The Permit API answers with status 422, which raises a `PermitValidationError`:
+
+```py
+from permit import PermitValidationError
+
+for name in ("document:budget", "budget"):
+    try:
+        instance = await permit.api.resource_instances.get(name)
+        print(f"{name}: found in {instance.tenant}")
+    except PermitValidationError:
+        print(f"{name}: not the name of an instance")
+```
+
+```text
+document:budget: found in acme-corp
+budget: not the name of an instance
+```
+
+## Get a resource instance \{#get-a-resource-instance}
+
+`await permit.api.resource_instances.get(instance_key)` reads one instance, and raises a `PermitNotFoundError` when it doesn't exist:
+
+```py
+from permit import PermitNotFoundError
+
+for name in ("document:budget", "document:payroll"):
+    try:
+        instance = await permit.api.resource_instances.get(name)
+        print(f"{name}: {instance.attributes}")
+    except PermitNotFoundError:
+        print(f"{name}: not found")
+```
+
+```text
+document:budget: {'classification': 'internal', 'pages': 12}
+document:payroll: not found
+```
+
+### Fields of a resource instance \{#instance-fields}
+
+| Field | Type | Description |
+|---|---|---|
+| `key` | `str` | The key of the instance, without the resource. |
+| `id` | `UUID` | The ID that Permit gave the instance. |
+| `resource`, `resource_id` | `str`, `UUID` | The key and the ID of the resource. |
+| `tenant`, `tenant_id` | `str`, `UUID` | The key and the ID of the tenant. |
+| `attributes` | `dict` or `None` | The attributes of the instance. |
+| `relationships` | `list` or `None` | The relationship tuples of the instance. Only [`list_detailed`](#list-with-relationships) fills this field. |
+| `created_at`, `updated_at` | `datetime` | When the instance was created and last changed. |
+| `organization_id`, `project_id`, `environment_id` | `UUID` | The IDs of the organization, the project, and the environment. |
+
+`instance.model_dump()` returns all the fields as a dict.
+
+## List resource instances \{#list-resource-instances}
+
+`await permit.api.resource_instances.list(page=1, per_page=100, tenant_key=None, resource_key=None, *, search_key=None)` returns one page as a list of `ResourceInstanceRead` objects:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `page` | `int` | `1` | The page to read, from 1. |
+| `per_page` | `int` | `100` | The number of instances on a page, at most 100. |
+| `tenant_key` | `str` | No filter | Only instances in this tenant, by its key or ID. |
+| `resource_key` | `str` | No filter | Only instances of this resource, by its key or ID. |
+| `search_key` | `str` | No filter | Only instances whose key contains this text, in upper or lower case, or whose ID it is. |
+
+An instance has to match all the filters that you pass:
+
+```py
+await permit.api.resource_instances.create(
+    {"key": "roadmap", "resource": "document", "tenant": "globex"}
+)
+
+in_acme = await permit.api.resource_instances.list(
+    tenant_key="acme-corp", resource_key="document"
+)
+print("acme-corp:", [one.key for one in in_acme])
+
+found = await permit.api.resource_instances.list(search_key="ROAD")
+print("search:", [f"{one.resource}:{one.key}" for one in found])
+```
+
+```text
+acme-corp: ['budget']
+search: ['document:roadmap']
+```
+
+- **The key alone.** `search_key` compares with the key, and not with the form `document:budget`. Filter by `resource_key` for the resource.
+- **No filter.** `None` means no filter. If the tenant comes from a variable, make sure that it isn't `None`, because the call lists the instances of all tenants then.
+- **Attributes.** The lists have no filter for attributes of instances. To ask which instances a user can act on, use `permit.filter_objects`. See [Check permissions with the Python SDK](/sdk/python/permission-checks).
+
+### Read every page \{#every-page}
+
+A list that is shorter than `per_page` is the last page:
+
+```py
+number, size = 1, 100
+while True:
+    instances = await permit.api.resource_instances.list(page=number, per_page=size)
+    for instance in instances:
+        print(f"{instance.resource}:{instance.key}")
+    if len(instances) < size:
+        break
+    number += 1
+```
+
+```text
+document:budget
+folder:finance
+```
+
+### List resource instances with their relationships \{#list-with-relationships}
+
+`await permit.api.resource_instances.list_detailed(*, page=1, per_page=100, tenant_key=None, resource_key=None, search_key=None)` takes the same filters, all by name. The result is an object with one page in `data`. Each item also has `relationships`, the relationship tuples in which the instance is the subject or the object:
+
+```py
+page = await permit.api.resource_instances.list_detailed(tenant_key="acme-corp")
+for instance in page.data:
+    print(f"{instance.resource}:{instance.key}")
+    for one in instance.relationships:
+        print(f"  {one.subject} {one.relation} {one.object}")
+```
+
+```text
+document:budget
+  folder:finance parent document:budget
+folder:finance
+  folder:finance parent document:budget
+```
+
+`search_key` works differently here: it finds only an equal key or ID, and not a part of a key.
+
+### Count resource instances \{#count}
+
+The result of `list` has no total count. The result of `list_detailed` has `total_count`, so ask for a page with one item:
+
+```py
+page = await permit.api.resource_instances.list_detailed(tenant_key="acme-corp", per_page=1)
+print(page.total_count)
+```
+
+```text
+2
+```
+
+## Update a resource instance \{#update-a-resource-instance}
+
+`await permit.api.resource_instances.update(instance_key, instance_data)` replaces the attributes of an instance, and returns the instance after the change. `instance_data` is a dict with the field `attributes`, which is the only thing that can change.
+
+:::warning The new attributes replace all the old ones
+`update` removes every attribute that your dict doesn't name. An ABAC policy that depends on a removed attribute can deny users who had access, or match users who didn't.
+:::
+
+To change one attribute, read the instance and merge the change:
+
+```py
+instance = await permit.api.resource_instances.get("document:budget")
+attributes = {**(instance.attributes or {}), "classification": "public"}
+
+updated = await permit.api.resource_instances.update(
+    "document:budget", {"attributes": attributes}
+)
+print(updated.attributes)
+```
+
+```text
+{'classification': 'public', 'pages': 12}
+```
+
+If two processes change the same instance at the same time, the last call wins, and the change of the other is lost.
+
+`{"attributes": {}}` removes all the attributes:
+
+```py
+updated = await permit.api.resource_instances.update("document:budget", {"attributes": {}})
+print(updated.attributes)
+```
+
+```text
+{}
+```
+
+## Delete a resource instance \{#delete-a-resource-instance}
+
+`await permit.api.resource_instances.delete(instance_key)` deletes an instance and returns `None`.
+
+:::warning You can't restore a deleted instance
+`delete` also deletes the relationship tuples of the instance and the roles that users have on it. An instance that you create later with the same key starts without them.
+:::
+
+In this example, John has a role on the document `budget`, and the document is in a folder:
+
+```py
+john = "john@permit.io"
+await permit.api.users.assign_role(
+    {"user": john, "role": "reader", "resource_instance": "document:budget"}
+)
+
+await permit.api.resource_instances.delete("document:budget")
+
+print(await permit.api.relationship_tuples.list(subject_key="folder:finance"))
+print([one.role for one in await permit.api.users.get_assigned_roles(john)])
+```
+
+The relationship and the role `reader` are gone. John's role `editor` is a role in the tenant, so it stays:
+
+```text
+[]
+['editor']
+```
+
+A policy decision point (PDP) can still allow a user on the instance for a moment after `delete` returns, until the change reaches it.
+
+`delete` raises a `PermitNotFoundError` when there is no such instance, so a mistyped name doesn't go unnoticed. If your code only needs the instance to be gone, for example after you deleted the record in your database, catch the error:
+
+```py
+from permit import PermitNotFoundError
+
+try:
+    await permit.api.resource_instances.delete("document:payroll")
+except PermitNotFoundError:
+    print("There was no such instance")
+```
+
+```text
+There was no such instance
+```
+
+## Create, replace, or delete many instances \{#many-instances}
+
+`await permit.api.resource_instances.bulk_replace(resource_instances)` takes a list of dicts with the fields of `create`. The call creates the instances that don't exist, and replaces the attributes of the others. An instance that exists loses its attributes if its entry leaves them out, and it stays in its tenant even if the entry names another.
+
+`await permit.api.resource_instances.bulk_delete(resource_instances)` takes a list of names such as `document:budget`, and skips instances that don't exist. If a name has a resource that doesn't exist, the call raises a `PermitNotFoundError` and deletes nothing:
+
+```py
+instances = permit.api.resource_instances
+secret = {"classification": "secret"}
+await instances.bulk_replace(
+    [
+        {"key": "budget", "resource": "document", "tenant": "acme-corp", "attributes": secret},
+        {"key": "roadmap", "resource": "document", "tenant": "acme-corp"},
+    ]
+)
+print((await instances.get("document:budget")).attributes)
+
+await instances.bulk_delete(["document:roadmap", "document:payroll"])
+print([one.key for one in await instances.list(resource_key="document")])
+```
+
+```text
+{'classification': 'secret'}
+['budget']
+```
+
+Name the instances by resource and key in both calls, and not by ID. For the largest number of instances in one call, see [Bulk limits](/how-to/bulk-operations#bulk-limits). For large imports, see [Bulk operations with the Python SDK](/sdk/python/bulk-operations).
+
+## Wait until the PDP has the instance \{#wait-for-the-pdp}
+
+A PDP gets each change from Permit after the write returns, so a check right after `create` or `update` can use the old data. A container PDP can hold its answer to the write until it has the change. Create the client with `proxy_facts_via_pdp=True` and the address of your container, and make the calls inside `wait_for_sync()`.
+
+This example creates a document, gives John the role `reader` on it, and checks two users:
+
+```py
+import asyncio
+import os
+
+from permit import Permit
+
+ROADMAP = {"key": "roadmap", "resource": "document", "tenant": "globex"}
+READER = {"user": "john@permit.io", "role": "reader", "resource_instance": "document:roadmap"}
+
+
+async def main() -> None:
+    token, pdp = os.environ["PERMIT_API_KEY"], "http://localhost:7766"
+    async with Permit(token=token, pdp=pdp, proxy_facts_via_pdp=True) as permit:
+        with permit.wait_for_sync(timeout=5, policy="fail") as waiting:
+            await waiting.api.resource_instances.create(ROADMAP)
+            await waiting.api.users.assign_role(READER)
+
+        document = {"type": "document", "key": "roadmap", "tenant": "globex"}
+        for user in ("john@permit.io", "sam@permit.io"):
+            print(user, "may read:", await permit.check(user, "read", document))
+
+
+asyncio.run(main())
+```
+
+```text
+john@permit.io may read: True
+sam@permit.io may read: False
+```
+
+`timeout` is the longest wait in seconds. If the PDP doesn't have the change by then, `policy="fail"` raises a `PermitApiError` with status 424, and `policy="ignore"` returns as usual. Permit made the change in both cases.
+
+Of the methods on this page, only `create` and `update` wait. After a `delete` or a bulk call, a check can use the old data until the change reaches the PDP. The Cloud PDP can't wait. See [Configure the Python SDK](/sdk/python/configuration).
+
+## Errors of `permit.api.resource_instances` \{#errors}
+
+| Error | Cause |
+|---|---|
+| `pydantic.ValidationError` | A required field is missing, a value has the wrong type, or the key of an instance to create has a character that it can't hold, such as a space. The SDK sends nothing. |
+| `ValueError` | The name of the instance is empty, or holds a character that a URL path can't hold, such as `/`. The SDK sends nothing. |
+| `PermitNotFoundError` | Status 404: `get`, `update`, or `delete` found no such instance, or `create` and the bulk methods name a resource or a tenant that doesn't exist. |
+| `PermitAlreadyExistsError` | Status 409: the resource already has an instance with the key that `create` sent. |
+| `PermitValidationError` | Status 422: the name of an instance is a key without its resource, such as `budget`, a field name is unknown to the Permit API, such as `attribute`, or `per_page` of a list is above 100. |
+| `PermitApiError` | Status 401 or 403: the API key is wrong, or it has no access to the environment. |
+| `PermitConnectionError` | The server can't be reached, or the request took longer than its timeout. |
+
+The SDK never sends `create` or `update` a second time. After a server error or a `PermitConnectionError`, the change can be made already, so read the instance before you repeat `create`. The other calls are safe to repeat, and a `PermitNotFoundError` of a repeated `delete` means that the instance is gone. See [Handle errors and retries in the Python SDK](/sdk/python/errors-and-retries).
+
+## Related pages
+
+- [Manage relationship tuples with the Python SDK](/sdk/python/relationship-tuple/relationship-tuples)
+- [Assign a resource role to a user with the Python SDK](/sdk/python/user/assign-resource-role)
+- [Bulk operations with the Python SDK](/sdk/python/bulk-operations)
+- [Build a ReBAC policy](/how-to/build-policies/rebac/building-rebac-policies)

@@ -1,0 +1,379 @@
+---
+sidebar_position: 1.04
+title: Handle errors and retries in the Node.js SDK
+sidebar_label: Errors and retries
+description: "Tell a failed check from a denial in the Node.js SDK, deny access when a check throws, read the errors of the Permit API, and choose what is retried."
+---
+
+A call of the Permit.io Node.js SDK that fails rejects its promise, so `await` throws an error. This page is for Node.js and TypeScript developers who decide what their application does when a permission check or a write fails. It describes `permitio` 3.2.0. For every property of the error classes and every retry option, see [Errors](/sdk/nodejs/configuration#errors) and [Retries](/sdk/nodejs/configuration#retries) in the configuration reference.
+
+The examples assume a `Permit` client named `permit`, as set up in [Check permissions with the Node.js SDK](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+
+## Deny access when a check fails \{#deny-on-failure}
+
+An awaited `permit.check()` has three outcomes:
+
+| Outcome | Meaning | What to do |
+|---|---|---|
+| `true` | The PDP allows the action. | Continue. |
+| `false` | The PDP denies the action. | Deny the action, for example with HTTP status 403. |
+| An error | There is no decision, because the check failed. | Don't allow the action. Log the error, and answer with a server error, for example HTTP status 503. |
+
+If you catch the error, return `false` or stop the request. This function treats a failed check as a denial:
+
+```ts
+async function mayRead(userKey: string, document: string) {
+  try {
+    return await permit.check(userKey, "read", document);
+  } catch (error) {
+    console.error("No access, because the check failed:", error);
+    return false;
+  }
+}
+
+console.log(await mayRead("john@permit.io", "document:report-7"));
+```
+
+When no PDP runs at the `pdp` address of the client, the code prints `false`, and the error goes to the error output.
+
+Write `return await`, and not only `return`, inside `try`. Without `await`, the function returns the promise, `catch` never runs, and the error goes to the caller.
+
+### Tell the user why \{#three-outcomes}
+
+A user who gets "forbidden" asks an administrator for a role. If the PDP can't be reached, that doesn't help. Give each outcome its own answer:
+
+```ts
+async function statusFor(userKey: string, action: string, resource: string) {
+  try {
+    return (await permit.check(userKey, action, resource)) ? 200 : 403;
+  } catch (error) {
+    console.error("The permission check failed:", error);
+    return 503;
+  }
+}
+
+console.log(await statusFor("jane@permit.io", "read", "document"));
+console.log(await statusFor("jane@permit.io", "delete", "document"));
+```
+
+For a user who may read and not delete, the code prints:
+
+```text
+200
+403
+```
+
+Without an answer from the PDP, both lines are `503`. No path returns 200 without a decision. For the same rule in one error handler for all routes, see [Check permissions in Express, Fastify, NestJS, and Next.js](/sdk/nodejs/web-frameworks).
+
+:::danger Never turn an error into access
+`permit.check(…).catch(() => true)` gives access to everybody while the PDP doesn't answer. A check without `await` does the same all the time, because a promise is always true. See [Await every check](/sdk/nodejs/permission-checks#await-every-check).
+:::
+
+### Return false in place of an error \{#throw-on-error}
+
+With `throwOnError: false` in the client, or in the last argument of one check, a failed check resolves to `false`:
+
+```ts
+const user = "john@permit.io";
+const allowed = await permit.check(user, "read", "document", {}, { throwOnError: false });
+
+console.log(allowed ? "John may read documents" : "No access");
+```
+
+```text
+John may read documents
+```
+
+Without an answer from the PDP, the code prints `No access`. This is safe, but your code can't tell a failure from a denial, so it can't answer with 503. The SDK writes each failure to its log at the `error` level. For the result of the other methods, see [Behavior of throwOnError](/sdk/nodejs/configuration#throw-on-error).
+
+## Error classes \{#classes}
+
+| Class | What failed |
+|---|---|
+| `PermitError` | A permission check got an argument that it can't use. |
+| `PermitConnectionError` | The PDP can't be reached, or didn't answer in time. Extends `PermitError`. |
+| `PermitPDPStatusError` | The PDP answered with an error status, or with a reply that the SDK can't read. Extends `PermitConnectionError`. |
+| `PermitApiError` | The Permit API answered a `permit.api` or `permit.elements` call with an error, or didn't answer. |
+| `PermitContextError` | The SDK can't read what the API key belongs to, or the call needs an API key with a higher access level. |
+| `PermitContextChangeError` | You chose a project or an environment that the API key can't access. |
+
+Catch the errors that your code can act on, and let the others go up to the place that logs them. Test for a subclass before its parent:
+
+```ts
+import { PermitConnectionError, PermitPDPStatusError } from "permitio";
+
+function reason(error: unknown) {
+  if (error instanceof PermitPDPStatusError) return `the PDP answered with ${error.statusCode}`;
+  if (error instanceof PermitConnectionError) return `no answer from the PDP: ${error.code}`;
+  throw error;
+}
+
+try {
+  const allowed = await permit.check("john@permit.io", "read", "document");
+  console.log(allowed ? "Allowed" : "Denied");
+} catch (error) {
+  console.log(`No access, ${reason(error)}`);
+}
+```
+
+When the PDP container is stopped, the code prints:
+
+```text
+No access, no answer from the PDP: ECONNREFUSED
+```
+
+If one part of your application loads the SDK with `import` and another part with `require`, compare `error.name` in place of `instanceof`. See [Errors across module formats](/sdk/nodejs/configuration#errors-across-module-formats).
+
+### Mistakes in the call \{#argument-errors}
+
+The SDK checks some arguments before it sends a request:
+
+| Error | Example |
+|---|---|
+| `TypeError` from `new Permit()` | An option of the client isn't valid, such as a missing API key. See [Option checks](/sdk/nodejs/configuration#option-checks). |
+| `PermitError` | A resource string with two colons, or a negative `timeout`. |
+| `RequiredError` | An empty key, or a key with a `/`, in a call such as `permit.api.users.get()`. |
+
+The SDK doesn't export the class `RequiredError`, so compare the name:
+
+```ts
+for (const key of ["", "teams/john"]) {
+  try {
+    await permit.api.users.get(key);
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "RequiredError") throw error;
+    console.log(`Not a valid key: "${key}"`);
+  }
+}
+```
+
+```text
+Not a valid key: ""
+Not a valid key: "teams/john"
+```
+
+`permit.check()` sends a user key or an action that is `undefined` to the PDP as it is. Check the values that come from a request, such as the ID of the signed-in user, before you use them.
+
+## Read an error of the Permit API \{#api-errors}
+
+A `PermitApiError` has the HTTP `status`, the `errorCode` of the Permit API, and an `errorId` that you can quote to Permit support. This function treats a missing user as a normal result:
+
+```ts
+import { ApiErrorCode, PermitApiError } from "permitio";
+
+async function findUser(key: string) {
+  try {
+    return await permit.api.users.get(key);
+  } catch (error) {
+    if (error instanceof PermitApiError && error.errorCode === ApiErrorCode.NotFound) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+console.log(await findUser("nobody@permit.io"));
+```
+
+For a key that no user has, the code prints:
+
+```text
+undefined
+```
+
+These statuses are the most common ones:
+
+| `status` | Meaning |
+|---|---|
+| `401` | The Permit API doesn't accept the API key. |
+| `403` | The API key isn't allowed to do this, or the call has more items than the [bulk limits](/how-to/bulk-operations#bulk-limits). |
+| `404` | The object doesn't exist. |
+| `409` | An object with this key exists already, or the request conflicts with another object. |
+| `422` | A field of the request isn't valid. |
+| `429` | Too many requests. |
+| `500` and higher | The Permit API failed. |
+| `undefined` | No answer arrived. `code` says why, such as `ECONNABORTED` for a timeout. |
+
+The first `permit.api` call of a client also asks the Permit API what the API key belongs to. If that request fails, the call throws a `PermitContextError`, which has a `status` and a `code` too.
+
+### Read the fields of a validation error \{#validation-errors}
+
+For status 422, `validationErrors` names the fields that the API didn't accept:
+
+```ts
+import { PermitApiError } from "permitio";
+
+try {
+  await permit.api.users.create({ key: "sam@permit.io", email: "not-an-email" });
+} catch (error) {
+  if (!(error instanceof PermitApiError) || error.status !== 422) throw error;
+  for (const issue of error.validationErrors ?? []) {
+    console.log(`${issue.loc?.join(".")}: ${issue.type}`);
+  }
+}
+```
+
+```text
+body.email: value_error
+```
+
+Each entry has `loc`, `msg`, and `type`. `msg` is a text for people.
+
+### Wait when there are too many requests \{#rate-limits}
+
+A reply with status 429 can have a `Retry-After` header. In a background job, wait as long as it says and start again:
+
+```ts
+import { PermitApiError } from "permitio";
+
+function secondsToWait(error: unknown) {
+  if (!(error instanceof PermitApiError) || error.status !== 429) throw error;
+  const seconds = Number(error.response?.headers["retry-after"]);
+  return seconds > 0 ? seconds : 60;
+}
+
+try {
+  await permit.api.users.create({ key: "sam@permit.io" });
+} catch (error) {
+  console.log(`Try again in ${secondsToWait(error)} seconds`);
+}
+```
+
+When the reply has the header `Retry-After: 120`, the code prints:
+
+```text
+Try again in 120 seconds
+```
+
+The function returns 60 when the header is missing, or when it holds a date in place of a number.
+
+To send fewer requests, use [bulk requests](/sdk/nodejs/bulk-requests-examples) and `permit.bulkCheck()` in place of a loop. For the limits, see [API rate limits](/api/api-with-cli#rate-limiting) and the [rate limits of the Cloud PDP](/concepts/pdp/cloud-pdp-capabilities#rate-limits).
+
+## Retry failed requests \{#retries}
+
+The SDK sends each request once, unless you turn retries on. A check changes nothing, so it is safe to repeat. This client repeats a failed check up to 2 times, and gives up after 2 seconds:
+
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit({
+  pdp: "http://localhost:7766",
+  timeout: 2000,
+  pdpRetry: { maxRetries: 2, retryDelay: 100 },
+});
+
+console.log(await permit.check("john@permit.io", "read", "document"));
+```
+
+If the PDP answers the first request with status 503 and the second one with a decision, the code prints:
+
+```text
+true
+```
+
+All attempts of a call and the waits between them share the `timeout`. A call that ran out of time isn't repeated.
+
+`retry` turns retries on for `permit.api` too. What the SDK repeats depends on whether a second request is safe:
+
+| Calls | Repeated? |
+|---|---|
+| Permission checks and other questions to the PDP | Yes |
+| Reads, such as `get()` and `list()` | Yes |
+| `permit.api.users.sync()`, `permit.api.resources.replace()`, the bulk replaces, and the calls that remove something, such as `delete()`, `unassignRole()`, and `removePermissions()` | Yes. The first request can have worked, so a repeated delete can end with status 404, and `created` of a repeated sync can be `false` for a new user. |
+| `assignUser()` and `assignGroup()` of `permit.api.groups`, and `approve()`, `deny()`, and `cancel()` of access requests and operation approvals | Yes. If the first request worked, the repeated one can end with status 409 or 403. See [Groups](/sdk/nodejs/groups#return-values-and-errors) and [Early access APIs](/sdk/nodejs/early-access). |
+| Creates, updates, and role assignments, such as `create()`, `update()`, `assignRole()`, and `assignPermissions()` | Never |
+
+For the statuses that are repeated, the waits, and your own condition, see [Retries](/sdk/nodejs/configuration#retries). If a job queue repeats your failed jobs, leave the retries of the SDK off, or the two multiply.
+
+### A write without an answer \{#unclear-write}
+
+When a create ends without an answer or with a status of 500 or higher, the Permit API can still have done it. Read the object to find out:
+
+```ts
+import { PermitApiError } from "permitio";
+
+const hasStatus = (error: unknown, status: number) =>
+  error instanceof PermitApiError && error.status === status;
+const isUnclear = (error: unknown) =>
+  error instanceof PermitApiError && (error.status === undefined || error.status >= 500);
+
+async function createTenant(key: string, name: string) {
+  try {
+    return await permit.api.tenants.create({ key, name });
+  } catch (error) {
+    if (!isUnclear(error)) throw error;
+  }
+  try {
+    return await permit.api.tenants.get(key);
+  } catch (error) {
+    if (!hasStatus(error, 404)) throw error;
+    return await permit.api.tenants.create({ key, name });
+  }
+}
+
+console.log((await createTenant("acme-corp", "Acme Corp")).key);
+```
+
+If the first request made the tenant and its answer was lost, the code reads the tenant, and prints:
+
+```text
+acme-corp
+```
+
+The code also returns a tenant that somebody else created before. Choose the key in your app, and never let a visitor enter it. See [Create a tenant only if it doesn't exist](/sdk/nodejs/users-and-roles#create-once).
+
+## Delete an object that doesn't exist \{#delete-missing}
+
+`permit.api.users.delete()` and the other methods that delete one object by its key throw a `PermitApiError` with status 404 when the object doesn't exist. To delete an object that can be gone already, accept that status:
+
+```ts
+import { PermitApiError } from "permitio";
+
+try {
+  await permit.api.users.delete("nobody@permit.io");
+  console.log("Deleted");
+} catch (error) {
+  if (!(error instanceof PermitApiError) || error.status !== 404) throw error;
+  console.log("There was no such user");
+}
+```
+
+For a key that no user has, the code prints:
+
+```text
+There was no such user
+```
+
+## Log an error \{#log-errors}
+
+The SDK takes your API key out of its error messages. To log a short line without the values that you sent, use the name, the status, and the codes:
+
+```ts
+import { PermitApiError } from "permitio";
+
+function describe(error: unknown) {
+  if (!(error instanceof PermitApiError)) return String(error);
+  return `${error.name} status=${error.status} code=${error.errorCode} id=${error.errorId}`;
+}
+
+try {
+  await permit.api.roles.get("auditor");
+} catch (error) {
+  console.log(describe(error));
+}
+```
+
+```text
+PermitApiError status=404 code=NOT_FOUND id=ff7e3acd9b2a4d1c
+```
+
+Decide with the class, `status`, `code`, or `errorCode`. Don't compare the text of `message` in your code, because it can change.
+
+The SDK also writes each failed call to its own log at the `error` level, even if your code catches the error. A 404 that you expect is there too. To change the level or the format, see [Logging](/sdk/nodejs/configuration#logging).
+
+## Next steps
+
+- [Configure the Node.js SDK](/sdk/nodejs/configuration): timeouts, retries, logging, and every error property.
+- [Permission checks with the Node.js SDK](/sdk/nodejs/permission-checks).
+- [Troubleshoot the Node.js SDK](/sdk/nodejs/troubleshooting): messages, causes, and fixes.
+- [Test code that uses the Node.js SDK](/sdk/nodejs/testing), including the case in which the PDP doesn't answer.

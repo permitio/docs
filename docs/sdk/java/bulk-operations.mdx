@@ -1,0 +1,419 @@
+---
+sidebar_position: 1.08
+title: Bulk operations with the Java SDK
+sidebar_label: Bulk operations
+description: "Create, replace, or delete users, tenants, roles, resource instances, role assignments, and relationship tuples in bulk with the Java SDK, and wait for background tasks."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+The bulk methods of the Java SDK create, replace, or delete many objects in one request to the Permit.io API. This reference is for Java and Kotlin developers who sync application data into Permit, for example during a first import. The last section covers background tasks, which the Permit API runs after it answers.
+
+The examples assume an initialized `Permit` client named `permit`, as set up in [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+
+## Bulk methods and their limits \{#limits}
+
+| Method | Effect | Returns |
+|---|---|---|
+| [`permit.users().bulkCreate()`](#bulk-users) | Creates users. | Nothing |
+| [`permit.users().bulkReplace()`](#bulk-users) | Creates users, or updates those that exist. | Nothing |
+| [`permit.users().bulkDelete()`](#bulk-users) | Deletes users by key or ID. | Nothing |
+| [`permit.tenants().bulkCreate()`](#bulk-tenants) | Creates tenants. | Nothing |
+| [`permit.tenants().bulkDelete()`](#bulk-tenants) | Deletes tenants with all their data. | Nothing |
+| [`permit.resourceInstances().bulkReplace()`](#bulk-resource-instances) | Creates resource instances, or replaces their attributes. | Nothing |
+| [`permit.resourceInstances().bulkDelete()`](#bulk-resource-instances) | Deletes resource instances. | Nothing |
+| [`permit.roleAssignments().bulkAssign()`](#bulk-role-assignments) | Assigns roles. | A `BulkRoleAssignmentReport` with `assignmentsCreated()` |
+| [`permit.roleAssignments().bulkUnassign()`](#bulk-role-assignments) | Removes role assignments. | A `BulkRoleUnassignmentReport` with `assignmentsRemoved()` |
+| [`permit.relationshipTuples().bulkCreate()`](#bulk-relationship-tuples) | Creates relationship tuples. | Nothing |
+| [`permit.relationshipTuples().bulkDelete()`](#bulk-relationship-tuples) | Deletes relationship tuples. | Nothing |
+| [`permit.roles().bulkReplace()`](#bulk-roles) | Creates or replaces roles. | A `RoleCreateBulkOperationResult` with `created()` and `updated()` |
+
+Each method takes one `List`. The entries are the same models as for one object, such as `UserCreate`. The `bulkDelete()` methods for users, tenants, and resource instances take a list of strings.
+
+The SDK sends all the entries of a call in one request and doesn't split them. Each kind of object has a limit of entries for one call, see [Bulk limits](/how-to/bulk-operations#bulk-limits). Above the limit, the Permit API rejects the whole request, and the call throws a `ForbiddenException`, or a `ValidationException` for relationship tuples. Bulk calls also count toward the [API rate limits](/api/api-with-cli#rate-limiting).
+
+## Split a large set into several calls \{#split-a-large-set}
+
+Send a part of the list in each call to stay under the limit. This program creates or updates 2,500 users in three requests:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.model.UserCreate;
+import java.util.List;
+import java.util.stream.IntStream;
+
+public class Main {
+    public static void main(String[] args) {
+        List<UserCreate> users = IntStream.rangeClosed(1, 2500)
+            .mapToObj(number -> UserCreate.builder("user-" + number).build())
+            .toList();
+
+        try (Permit permit = Permit.builder().apiKey("<YOUR_API_KEY>").build()) {
+            for (int start = 0; start < users.size(); start += 1000) {
+                int end = Math.min(start + 1000, users.size());
+                permit.users().bulkReplace(users.subList(start, end));
+                System.out.println("Replaced " + (end - start) + " users");
+            }
+        }
+    }
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.Permit
+import io.permit.client.model.UserCreate
+
+fun main() {
+    val users = (1..2500).map { UserCreate.builder("user-$it").build() }
+
+    Permit.builder().apiKey("<YOUR_API_KEY>").build().use { permit ->
+        for (part in users.chunked(1000)) {
+            permit.users().bulkReplace(part)
+            println("Replaced ${part.size} users")
+        }
+    }
+}
+```
+
+</TabItem>
+</Tabs>
+
+Replace `<YOUR_API_KEY>` with your [environment API key](/overview/get-api-key). The program prints:
+
+```text
+Replaced 1000 users
+Replaced 1000 users
+Replaced 500 users
+```
+
+- **Memory.** If your database returns the records as a stream, collect one part at a time, send it, and clear the list. The program then doesn't hold every record.
+- **A failure in the middle.** The parts before the failed one are stored. `bulkReplace()` is safe to repeat, so run the whole import again.
+- **Time.** A large part takes longer. If a call throws a `PermitTimeoutException`, use smaller parts, or a longer time limit: `permit.withTimeout(Duration.ofMinutes(2)).users().bulkReplace(part)`.
+
+## Bulk users \{#bulk-users}
+
+An entry is a `UserCreate`, as for [`permit.users().create()`](/sdk/java/user/create): a key, and optionally `email()`, `firstName()`, `lastName()`, `attributes()`, and `roleAssignments()`.
+
+`permit.users().bulkCreate()` creates users that don't exist. When one of them exists, the call throws a `ConflictException` and creates none:
+
+```java
+import io.permit.client.ConflictException;
+import io.permit.client.model.UserCreate;
+import io.permit.client.model.UserRoleCreate;
+import java.util.List;
+
+UserRoleCreate editor = UserRoleCreate.builder("editor").tenant("acme-corp").build();
+UserCreate john = UserCreate.builder("john@permit.io")
+    .email("john@permit.io")
+    .roleAssignments(List.of(editor))
+    .build();
+UserCreate jane = UserCreate.builder("jane@permit.io").email("jane@permit.io").build();
+
+try {
+    permit.users().bulkCreate(List.of(john, jane));
+    System.out.println("Created two users");
+} catch (ConflictException e) {
+    System.out.println("One of the users exists already, so none was created");
+}
+```
+
+In an environment without these users, the code prints:
+
+```text
+Created two users
+```
+
+`permit.users().bulkReplace()` creates the users that the environment doesn't have, and updates the others. Despite its name, the method doesn't clear what an entry leaves out: a stored user keeps those fields, and keeps all roles. An entry with `roleAssignments()` adds roles and removes none. Each key can occur once in the list:
+
+```java
+import io.permit.client.model.UserCreate;
+import java.util.List;
+import java.util.Map;
+
+permit.users().bulkReplace(List.of(
+    UserCreate.builder("john@permit.io").firstName("John").build(),
+    UserCreate.builder("jane@permit.io")
+        .firstName("Jane")
+        .attributes(Map.of("department", "finance"))
+        .build()));
+```
+
+One `bulkReplace()` call has two limits: one for the users, and one for the role assignments in all its entries together. When your entries have role assignments, the second limit can be the lower one. Above either limit, the call throws a `ForbiddenException` and stores nothing.
+
+`permit.users().bulkDelete()` takes keys or IDs, and skips a user that doesn't exist:
+
+```java
+import java.util.List;
+
+permit.users().bulkDelete(List.of("john@permit.io", "jane@permit.io"));
+```
+
+The call returns nothing, and the Permit API doesn't say which users it skipped. If a key has a typing mistake, the user that you meant keeps all access. To find such a key, read each user with [`permit.users().get()`](/sdk/java/user/get) before you delete. It throws a `NotFoundException` for a user that doesn't exist.
+
+To sync one user, for example at login, use [`permit.users().sync()`](/sdk/java/user/sync).
+
+## Bulk tenants \{#bulk-tenants}
+
+`permit.tenants().bulkCreate()` creates all the tenants or none. The key and the name are required, and `description()` and `attributes()` are optional. The call throws a `ConflictException` when one of the tenants exists:
+
+```java
+import io.permit.client.model.TenantCreate;
+import java.util.List;
+import java.util.Map;
+
+permit.tenants().bulkCreate(List.of(
+    TenantCreate.builder("acme-corp", "Acme Corp")
+        .attributes(Map.of("tier", "gold"))
+        .build(),
+    TenantCreate.builder("globex", "Globex").build()));
+```
+
+`permit.tenants().bulkDelete()` takes keys or IDs. When one of them names no tenant, the call throws a `NotFoundException` and deletes none.
+
+:::danger Deleting a tenant deletes its data
+`permit.tenants().bulkDelete()` also deletes the resource instances, role assignments, and relationship tuples of each tenant. The Java SDK has no method that restores them.
+:::
+
+```java
+import java.util.List;
+
+permit.tenants().bulkDelete(List.of("acme-corp", "globex"));
+```
+
+After a server error or a lost connection, the SDK sends the delete again. If the first request deleted the tenants, the second one finds none of them, and the call throws a `NotFoundException` although the tenants are gone. Read the tenants with `permit.tenants().get()` when you need to know.
+
+## Bulk resource instances \{#bulk-resource-instances}
+
+`permit.resourceInstances().bulkReplace()` creates each instance that the environment doesn't have. The key, the resource, and the tenant are required. For an instance that exists, the call replaces all of its attributes, so name every attribute that the instance keeps. An instance never moves to another tenant:
+
+```java
+import io.permit.client.model.ResourceInstanceCreate;
+import java.util.List;
+import java.util.Map;
+
+permit.resourceInstances().bulkReplace(List.of(
+    ResourceInstanceCreate.builder("budget", "document", "acme-corp").build(),
+    ResourceInstanceCreate.builder("roadmap", "document", "acme-corp")
+        .attributes(Map.of("classification", "internal"))
+        .build()));
+```
+
+`permit.resourceInstances().bulkDelete()` names each instance as `<resource>:<key>`. IDs don't work in this call. It skips an instance that doesn't exist, and throws a `NotFoundException` when the resource type doesn't exist:
+
+```java
+import java.util.List;
+
+permit.resourceInstances().bulkDelete(List.of("document:budget", "document:roadmap"));
+```
+
+## Bulk role assignments \{#bulk-role-assignments}
+
+`permit.roleAssignments().bulkAssign()` assigns roles in a tenant or on a resource instance. The report has the number of assignments that are new:
+
+```java
+import io.permit.client.model.BulkRoleAssignmentReport;
+import io.permit.client.model.MissingUserPolicy;
+import io.permit.client.model.RoleAssignmentCreate;
+import java.util.List;
+
+BulkRoleAssignmentReport report = permit.roleAssignments().bulkAssign(
+    List.of(
+        RoleAssignmentCreate.builder("admin", "john@permit.io").tenant("acme-corp").build(),
+        RoleAssignmentCreate.builder("editor", "jane@permit.io")
+            .tenant("acme-corp")
+            .resourceInstance("document:budget")
+            .build()),
+    MissingUserPolicy.CREATE);
+
+System.out.println("New role assignments: " + report.assignmentsCreated());
+```
+
+When neither user has the role yet, the code prints:
+
+```text
+New role assignments: 2
+```
+
+`RoleAssignmentCreate.builder()` takes the role first and the user second. Both are strings, so the compiler doesn't notice when you swap them.
+
+The second argument says what happens to an assignment whose user doesn't exist:
+
+| Value | Effect |
+|---|---|
+| `MissingUserPolicy.FAIL` | The call throws a `NotFoundException` and assigns nothing. This is the default. |
+| `MissingUserPolicy.IGNORE` | The Permit API skips the assignment. The call succeeds, and the report doesn't say what was skipped. A resource instance that a skipped assignment names is still created if it doesn't exist. |
+| `MissingUserPolicy.CREATE` | The Permit API creates the user, and then assigns the role. |
+
+An assignment that exists already isn't an error and doesn't count as new. With `IGNORE`, a count that is lower than the number of entries can mean either.
+
+`permit.roleAssignments().bulkUnassign()` removes roles. The role, the user, and the tenant are required, and `resourceInstance()` is needed for a role on one object:
+
+```java
+import io.permit.client.model.BulkRoleUnassignmentReport;
+import io.permit.client.model.RoleAssignmentRemove;
+import java.util.List;
+
+BulkRoleUnassignmentReport report = permit.roleAssignments().bulkUnassign(List.of(
+    RoleAssignmentRemove.builder("admin", "john@permit.io", "acme-corp").build(),
+    RoleAssignmentRemove.builder("editor", "jane@permit.io", "acme-corp")
+        .resourceInstance("document:budget")
+        .build()));
+
+System.out.println("Removed role assignments: " + report.assignmentsRemoved());
+```
+
+```text
+Removed role assignments: 2
+```
+
+The call skips an assignment that doesn't exist, and still succeeds. If `assignmentsRemoved()` is lower than the number of entries, an entry can have a typing mistake, and the user keeps the role. The report doesn't name the entry, so read the role assignments of the tenant with `permit.roleAssignments().all()`.
+
+The call throws a `NotFoundException` and removes nothing when a resource instance doesn't exist in the tenant of its entry. Deleting an instance removes the roles on it, so leave out the instances that you deleted.
+
+## Bulk relationship tuples \{#bulk-relationship-tuples}
+
+Relationship tuples link resource instances for relationship-based access control (ReBAC) policies. `permit.relationshipTuples().bulkCreate()` takes the subject, the relation, and the object of each tuple. A tuple that exists already stays as it is:
+
+```java
+import io.permit.client.model.RelationshipTupleCreate;
+import java.util.List;
+
+permit.relationshipTuples().bulkCreate(List.of(
+    RelationshipTupleCreate.builder("folder:finance", "parent", "document:budget")
+        .tenant("acme-corp")
+        .build(),
+    RelationshipTupleCreate.builder("folder:finance", "parent", "document:roadmap")
+        .tenant("acme-corp")
+        .build()));
+```
+
+`permit.relationshipTuples().bulkDelete()` takes the same three values, without the tenant. It skips a tuple that doesn't exist between two existing instances, and throws a `NotFoundException` when one of the instances or the relation doesn't exist:
+
+```java
+import io.permit.client.model.RelationshipTupleDelete;
+import java.util.List;
+
+permit.relationshipTuples().bulkDelete(List.of(
+    RelationshipTupleDelete.builder("folder:finance", "parent", "document:budget").build(),
+    RelationshipTupleDelete.builder("folder:finance", "parent", "document:roadmap").build()));
+```
+
+For the rules of a tuple, such as when a tenant is required, see [Manage relationship tuples with the Java SDK](/sdk/java/relationship-tuple/relationship-tuples).
+
+## Create or replace roles in bulk \{#bulk-roles}
+
+`permit.roles().bulkReplace()` writes tenant roles and resource roles. The key and the name are required:
+
+```java
+import io.permit.client.model.RoleCreateBulk;
+import io.permit.client.model.RoleCreateBulkOperationResult;
+import java.util.List;
+
+RoleCreateBulkOperationResult result = permit.roles().bulkReplace(List.of(
+    RoleCreateBulk.builder("viewer", "Viewer")
+        .permissions(List.of("document:read"))
+        .build(),
+    RoleCreateBulk.builder("auditor", "Auditor")
+        .extendedRoles(List.of("viewer"))
+        .permissions(List.of("document:comment"))
+        .build(),
+    RoleCreateBulk.builder("owner", "Owner")
+        .resource("document")
+        .permissions(List.of("read", "update"))
+        .build()));
+
+System.out.println("Created: " + String.join(", ", result.created()));
+System.out.println("Updated: " + String.join(", ", result.updated()));
+```
+
+In an environment that has only the role `viewer`, the code prints:
+
+```text
+Created: auditor, document#owner
+Updated: viewer
+```
+
+A role with a `resource()` is a role of that resource, and its permissions are action keys. In the result, such a role is written as `document#owner`. A role without a `resource()` is a tenant role, and its permissions have the form `<resource>:<action>`. The result has the keys in no particular order.
+
+:::warning A replaced role loses what the entry leaves out
+When the role exists, the call removes the description, the attributes, and the permissions to single actions that the entry doesn't name. The role keeps the roles that it extends, its derivations, and its action groups. To add a permission to a role, use [`permit.roles().assignPermissions()`](/sdk/java/role/assign-permissions).
+:::
+
+## Results and exceptions of bulk calls \{#results-and-errors}
+
+Most bulk methods return nothing and don't report about each entry. To confirm what a call changed, read the objects with a [list method](/sdk/java/lists-and-pagination). Do this when you take access away, because `bulkUnassign()` and the `bulkDelete()` of users, resource instances, and relationship tuples can skip an entry and still succeed.
+
+| Exception | Cause |
+|---|---|
+| `NullPointerException`, `IllegalArgumentException` | A builder got a null, or an attribute has a type that the SDK can't send. The SDK sends no request. |
+| `ForbiddenException` | The call has more entries than the limit, the entries of `users().bulkReplace()` have too many role assignments together, or the API key may not change the environment. |
+| `ConflictException` | `users().bulkCreate()` or `tenants().bulkCreate()` got an object that exists. Or a role assignment names a resource instance of another tenant, in `bulkAssign()` or in an entry of `users().bulkCreate()` or `users().bulkReplace()`. |
+| `NotFoundException` | An entry names an object that doesn't exist, such as the role of an assignment. |
+| `ValidationException` | The Permit API doesn't accept a field, or the call has too many relationship tuples. `errors()` names the field. |
+| `PermitApiException` with `status()` 400 | The list is empty, or a relationship tuple isn't valid, for example because its two objects are in different tenants. |
+
+The SDK sends an empty list as it is, so skip the call when there is nothing to do: `if (!keys.isEmpty()) permit.users().bulkDelete(keys);`.
+
+When the Permit API refuses a bulk call, for example with status 403, 404, 409, or 422, it stores none of the entries. After a `ServerException`, a `PermitConnectionException`, or a `PermitTimeoutException`, the API can have stored all of them.
+
+After a server error or a lost connection, the SDK repeats every bulk call except `permit.users().bulkCreate()` and `permit.tenants().bulkCreate()`, because the first request may have created the objects. After a repeated `bulkAssign()` or `bulkUnassign()`, the report doesn't count what an earlier request did. See [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries#retries).
+
+A policy decision point (PDP) gets bulk changes after the call returns, so a permission check right after a bulk call can miss them, and can still allow what the call took away. Bulk methods can't wait for the PDP. A bulk method on a copy of a service that [`waitForSync()`](/sdk/java/configuration#facts-via-pdp) returned throws an `IllegalStateException`.
+
+## Wait for a background task \{#background-tasks}
+
+Some operations take longer than one request, so the Permit API runs them as [background tasks](/api/background-tasks). These methods of the Java SDK return a task:
+
+| Method | Task |
+|---|---|
+| [`permit.environments().startCopy()`](/sdk/java/environment-administration#copy-an-environment) | Copies an environment. `permit.environments().getCopyResult()` reads the task again. |
+| [`permit.policyGuards().associateProject()`](/sdk/java/early-access#policy-guards) | Applies a Policy Guard to a project. |
+| [`permit.policyGuards().createRule()`](/sdk/java/early-access#policy-guards) | Applies a Policy Guard rule to the guarded projects. |
+
+A task has a `status()`, a `taskId()`, a `result()`, and an `error()`. The status is `TaskStatus.PROCESSING`, `SUCCESS`, `FAILURE`, or `CANCELLED`. The last argument of these methods is a `Duration`: how long the Permit API holds its answer for the task to end, from 0 to 60 seconds. The wait is added to the time limit of the call.
+
+This code copies the environment `staging` into a new environment, and reads the task until it ends or ten minutes are over:
+
+```java
+import io.permit.client.model.EnvironmentCopy;
+import io.permit.client.model.EnvironmentCopyTarget;
+import io.permit.client.model.EnvironmentCreate;
+import io.permit.client.model.TaskResultEnvironmentRead;
+import io.permit.client.model.TaskStatus;
+import java.time.Duration;
+
+EnvironmentCreate qa = EnvironmentCreate.builder("qa", "QA").build();
+EnvironmentCopy copy = EnvironmentCopy.builder(
+    EnvironmentCopyTarget.builder().newEnvironment(qa).build()).build();
+
+TaskResultEnvironmentRead task =
+    permit.environments().startCopy("my-project", "staging", copy, Duration.ofSeconds(10));
+
+for (int i = 0; i < 20 && task.status().equals(TaskStatus.PROCESSING); i++) {
+    task = permit.environments().getCopyResult(
+        "my-project", "staging", task.taskId(), Duration.ofSeconds(30));
+}
+System.out.println("The copy has the status " + task.status().value());
+```
+
+When the copy is done, the code prints:
+
+```text
+The copy has the status success
+```
+
+A task that failed isn't an exception: the method returns a task with the status `TaskStatus.FAILURE`. Check `status()`, and read the cause from `error()`. Compare a status with `equals()`, because `TaskStatus` is a class and not an enum.
+
+## Related pages
+
+- [Perform bulk operations with the Permit API](/how-to/bulk-operations)
+- [Lists and pagination in the Java SDK](/sdk/java/lists-and-pagination)
+- [Sync a user with the Java SDK](/sdk/java/user/sync)
+- [Administer environments with the Java SDK](/sdk/java/environment-administration)

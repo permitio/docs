@@ -1,0 +1,229 @@
+---
+sidebar_position: 1.07
+title: Lists and pagination in the Ruby SDK
+sidebar_label: Lists and pagination
+description: "Read one page or every page of a list with the Ruby SDK, count its items, filter it, and handle a list that changes or fails during a loop."
+---
+
+Every list in the Ruby SDK has two methods: `list` returns one page, and `all` reads every page. This reference is for Ruby developers who read users, tenants, role assignments, or other Permit.io objects from backend code.
+
+Use `all` when you process every item, for example in a sync job. Use `list` when you show one page at a time, for example in an admin screen.
+
+| Service | One page | Every page |
+|---|---|---|
+| `permit.users`, `permit.tenants`, `permit.roles`, `permit.resources`, and most others | `list` | `all` |
+| `permit.tenants`, for the users of a tenant | `list_tenant_users` | `all_tenant_users` |
+| `permit.resource_instances`, `permit.relationship_tuples`, `permit.role_assignments`, with the details of related objects | `list_detailed` | `all_detailed` |
+| `permit.groups`, for the users and roles of a group | `list_users`, `list_roles` | `all_users`, `all_roles` |
+
+The examples assume an initialized `Permit::Client` named `permit`, as set up in [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby). Lists go to the Permit API and need no policy decision point (PDP).
+
+## Read every item with `all` \{#read-every-item}
+
+`all` returns a `Permit::Pages`, which is `Enumerable`. This program prints every tenant of the environment:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(api_key: '<YOUR_API_KEY>')
+
+permit.tenants.all.each { |tenant| puts "#{tenant.key}: #{tenant.name}" }
+```
+
+Replace `<YOUR_API_KEY>` with your [environment API key](/overview/get-api-key). For an environment with two tenants, the program prints:
+
+```text
+acme-corp: Acme Corp
+default: Default Tenant
+```
+
+All methods of `Enumerable` work, such as `map`, `select`, `first`, `to_a`, and `each_slice`:
+
+```ruby
+emails = permit.users.all.map(&:email)
+newest = permit.audit_logs.all.first(5)
+
+puts "#{emails.size} users, #{newest.size} audit logs"
+```
+
+- **Requests.** `all` itself sends nothing. The loop asks for a page when it gets there, so `first(5)` reads one page and not the whole list.
+- **Time limit.** Each page is a call of its own, with its own time limit and retries. A long list can take longer than the timeout of the client.
+- **Another loop.** Each loop reads the list again from its first page. Keep the result of `to_a` if you need the items twice.
+- **Memory.** `to_a`, `map`, and `sort_by` hold every item. For a large list, use `each`, `each_slice`, or `lazy`.
+
+## Read one page with `list` \{#read-one-page}
+
+`list` returns a `Permit::Page`. This code reads the second page of 50 users:
+
+```ruby
+page = permit.users.list(page: 2, per_page: 50)
+
+page.each { |user| puts user.key }
+puts "Page #{page.page} of #{page.page_count}, #{page.total_count} users"
+```
+
+For an environment with 51 users, the code prints the last user and the counts:
+
+```text
+user-51
+Page 2 of 2, 51 users
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `page:` | `Integer` | `1` | The number of the page, from 1. For `all`, it is the first page to read. |
+| `per_page:` | `Integer` or `nil` | `nil` | The number of items on a page. With `nil`, `list` returns the default number of the API, 30, and `all` asks for the largest page that the list allows. |
+
+A `Permit::Page` is `Enumerable` over its items, and has these methods:
+
+| Method | Returns |
+|---|---|
+| `items` | A frozen array with the items of the page. |
+| `page` | The number of the page. |
+| `total_count` | The number of items on all pages, or `nil` when the API doesn't report it. |
+| `page_count` | The number of pages, or `nil` when the API doesn't report it. |
+| `empty?` | `true` for a page without items, such as a page after the last one. |
+
+## Page size limits \{#page-size}
+
+| List | Largest `per_page` |
+|---|---|
+| `permit.role_assignments`: `list`, `all`, `list_detailed`, and `all_detailed` | 1,000 |
+| All other lists | 100 |
+
+`list` sends `per_page` as you give it. Above the limit, the Permit API answers with status 422, and the call raises a `Permit::ValidationError`. `all` lowers a `per_page` that is above the limit.
+
+Audit logs have a second limit: the Permit API serves only the first 10,000 logs of a list. See [Read audit logs](/sdk/ruby/environment-administration#audit-logs).
+
+## Ask whether a list has items \{#empty}
+
+A page and the result of `all` are objects, and in Ruby an object is true. Write `empty?`, not `if permit.users.list`:
+
+```ruby
+editors = permit.users.all(role: 'editor')
+
+if editors.empty?
+  puts 'Nobody has the role editor'
+else
+  editors.each { |user| puts user.key }
+end
+```
+
+`empty?` on the result of `all` reads the first page, and the loop after it starts with that page and doesn't read it again. In Rails, `present?` and `blank?` work too.
+
+## Count the items of a list \{#counts}
+
+`total_count` needs one request, whatever the length of the list:
+
+```ruby
+puts "Users: #{permit.users.list(per_page: 1).total_count}"
+
+page = permit.tenants.list(per_page: 1, include_total_count: true)
+puts "Tenants: #{page.total_count}"
+
+tuples = permit.relationship_tuples.list_detailed(per_page: 1)
+puts "Relationship tuples: #{tuples.total_count}"
+```
+
+| List | Count |
+|---|---|
+| `users`, `tenants.list_tenant_users`, `user_invites`, `audit_logs`, `api_keys`, `resource_relations`, `groups`, and `access_requests` | `total_count` is set. |
+| `tenants`, `roles`, `resources`, `role_assignments`, and `condition_sets` | `total_count` is `nil`, unless you pass `include_total_count: true`. The API marks this parameter as deprecated. |
+| `role_assignments`, `relationship_tuples`, and `resource_instances` | `list_detailed` sets `total_count`. |
+| `projects`, `environments`, `pdps`, `condition_set_rules`, `proxy_configs`, `user_attributes`, `policy_guards`, and the actions, action groups, attributes, and roles of a resource | The API reports no count. Use `all.count`, which reads every page. |
+
+## Filter a list \{#filters}
+
+Filters are keywords, and `list` and `all` take the same ones:
+
+```ruby
+permit.users.all(role: 'editor', search: 'example.com').each { |user| puts user.key }
+
+permit.role_assignments.all(tenant: 'acme-corp', role: %w[admin editor]).each do |assignment|
+  puts "#{assignment.user} is #{assignment.role}"
+end
+```
+
+| List | Filters |
+|---|---|
+| `users` | `search:` (part of a key, an email, a first name, or a last name), `search_operator:` (`'contains'`, `'startswith'`, or `'endswith'`), `role:` (a role in any tenant) |
+| `tenants` | `search:` (part of a key or a name), `attributes:` |
+| `tenants.list_tenant_users` | `search:`, `role:` (a role in the tenant) |
+| `role_assignments` | `user:`, `role:`, `tenant:` (one key or ID, or an array of up to 100), `resource:`, `resource_instance:` |
+| `resources` | `search:` (part of a key or a name), `attributes:`, `include_built_in:` (`true` adds the resources that Permit defines) |
+| `roles` | `search:` (part of a key or a name), `attributes:` |
+| `resource_instances` | `tenant:`, `resource:`, `search:`. In `list` and `all`, `search:` takes up to 25 texts and finds a part of a key. In `list_detailed` and `all_detailed`, it takes up to 100 and finds equal keys only. |
+| `relationship_tuples` | `tenant:`, `subject:`, `relation:`, `object:`, `subject_type:`, `object_type:` |
+| `condition_sets` | `type:`, `search:` |
+| `condition_set_rules` | `user_set:`, `permission:` (the key of the action alone, such as `read`), `resource_set:` |
+| `user_invites` | `tenant:`, `role:`, `search:` |
+| `groups` | `tenant:`, `resource:`, `search:` |
+| `api_keys` | `object_type:`, `project:` (an ID) |
+| `audit_logs` | `users:`, `tenant:`, `action:`, `resources:`, `decision:`, `query:`, `pdp_id:`, `timestamp_from:`, `timestamp_to:` |
+
+Several filters of one call all have to match. Inside an array, one match is enough.
+
+In most lists, a filter that names something that doesn't exist gives an empty list and no exception. Check the spelling before you read an empty list as "there are none". One list is different: `permit.role_assignments` raises a `Permit::NotFoundError` for a `resource:` or a `resource_instance:` that doesn't exist. Together with `resource_instance:`, name at most one tenant.
+
+### A filter without a value raises an error \{#blank-filters}
+
+`nil`, an empty array, and a blank text raise an `ArgumentError`, because without the filter the call would list everything. This matters when the value comes from a lookup that found nothing:
+
+```ruby
+managed_tenants = []
+
+begin
+  permit.role_assignments.all(tenant: managed_tenants)
+rescue ArgumentError => e
+  puts e.message
+end
+```
+
+```text
+tenant is empty, which would list everything. Leave it out.
+```
+
+To pass a filter only when it has a value, build the keywords first:
+
+```ruby
+filters = { search: 'example.com', role: ENV.fetch('ROLE', nil) }.compact
+
+permit.users.all(**filters).each { |user| puts user.key }
+```
+
+One blank value has a meaning: `role: ''` in `permit.users.list` and `permit.tenants.list_tenant_users` finds the users who have no role.
+
+### Filter by attribute \{#filter-by-attribute}
+
+The lists of tenants, roles, resources, and the actions and action groups of a resource take `attributes:`, a hash of names and values. An object has to match every entry. A value is a text, a number, `true`, or `false`:
+
+```ruby
+permit.tenants.all(attributes: { tier: 'gold', seats: 10 }).each { |tenant| puts tenant.key }
+```
+
+The API compares the values as text, and upper and lower case are different: `'Gold'` doesn't find `'gold'`, `true` also finds the text `"true"`, and `10` doesn't find a value that was stored as `10.0`.
+
+## Handle a list that changes or fails \{#changes-and-errors}
+
+- **A changing list.** When someone creates or deletes an item during the loop, other items can move to another page. The loop can then miss an item or give it twice. For a sync job, compare by key, and make each step safe to repeat.
+- **Deleting during a loop.** Read the keys first with `map(&:key)`, and delete after that. Otherwise each delete moves the rest of the list.
+- **An error in the middle.** A page that fails after its retries raises a `Permit::Error` from the loop. The items before it were already given to your block. An error never looks like the end of the list.
+- **Rate limits.** Each page counts toward the [API rate limits](/api/api-with-cli#rate-limiting). A loop over many pages can raise a `Permit::RateLimitedError`.
+
+This code deletes the users of a test run, and collects the keys before the first delete:
+
+```ruby
+keys = permit.users.all(search: 'test-', search_operator: 'startswith').map(&:key)
+
+keys.each_slice(1000) { |slice| permit.users.bulk_delete(slice) }
+puts "Deleted #{keys.size} users"
+```
+
+`search` also looks at emails and names, so check the keys before you delete anything in an environment that you didn't create for tests.
+
+## Related pages
+
+- [Bulk operations with the Ruby SDK](/sdk/ruby/bulk-operations)
+- [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries)
+- [Read the role assignments of a container PDP](/sdk/ruby/container-pdp-queries#local-role-assignments)
+- [Ruby SDK API reference](https://permitio.github.io/permit-ruby/): the filters of every list.

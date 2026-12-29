@@ -1,0 +1,420 @@
+---
+sidebar_position: 1.07
+title: Lists and pagination in the Python SDK
+sidebar_label: Lists and pagination
+description: "Read one page or every page of a list with the Python SDK, count its items, filter it, and handle a list that changes or fails during a loop."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Every list method of the Python SDK returns one page. This reference is for Python developers who read users, tenants, role assignments, or other Permit.io objects from backend code. It shows how to read every page, how to filter a list, and what can go wrong in a long loop.
+
+The examples assume an initialized client named `permit`, as set up in [Create a client](/sdk/python/configuration#create-a-client). Run the asyncio examples inside an `async` function. Lists go to the Permit API and need no policy decision point (PDP).
+
+## Two kinds of results \{#results}
+
+A list method returns either a page object with counts or a Python list:
+
+| Returns | Methods |
+|---|---|
+| A page object with `data`, `total_count`, and `page_count` | `users.list()`, `tenants.list_tenant_users()`, `role_assignments.list_detailed()`, `resource_instances.list_detailed()`, `relationship_tuples.list_detailed()`, `resource_relations.list()`, `groups.list()`, `user_invites.list()`, `access_requests.list()`, and the lists of `permit.elements` |
+| A Python list with the items of the page | `tenants.list()`, `roles.list()`, `resources.list()`, `role_assignments.list()`, `resource_instances.list()`, `relationship_tuples.list()`, `condition_sets.list()`, `condition_set_rules.list()`, `user_attributes.list()`, `projects.list()`, `environments.list()`, and the lists of actions, action groups, attributes, and roles of a resource |
+
+`users.get_assigned_roles()` returns a Python list with one page too.
+
+A page object is no list. Loop over `page.data`, and not over the page:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+page = await permit.api.users.list()
+print(f"{len(page.data)} of {page.total_count} users")
+for user in page.data:
+    print(user.key)
+
+for tenant in await permit.api.tenants.list():
+    print(f"{tenant.key}: {tenant.name}")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+page = permit.api.users.list()
+print(f"{len(page.data)} of {page.total_count} users")
+for user in page.data:
+    print(user.key)
+
+for tenant in permit.api.tenants.list():
+    print(f"{tenant.key}: {tenant.name}")
+```
+
+</TabItem>
+</Tabs>
+
+For an environment with two users and three tenants, the code prints:
+
+```text
+2 of 2 users
+john@permit.io
+jane@permit.io
+default: Default Tenant
+acme-corp: Acme Corp
+globex: Globex
+```
+
+## Read one page \{#read-one-page}
+
+Every list method takes these two parameters:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `page` | `int` | `1` | The number of the page, from 1. |
+| `per_page` | `int` | `100` | The number of items on a page. The largest value is 1,000 for the role assignments, and 100 for all other lists. |
+
+Pass both by name, because some methods have filters in front of them. This code reads the second page of a list with one user on each page:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+page = await permit.api.users.list(page=2, per_page=1)
+
+print(page.data[0].key)
+print(f"Page 2 of {page.page_count}, {page.total_count} users")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+page = permit.api.users.list(page=2, per_page=1)
+
+print(page.data[0].key)
+print(f"Page 2 of {page.page_count}, {page.total_count} users")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+jane@permit.io
+Page 2 of 2, 2 users
+```
+
+| Attribute of a page object | Description |
+|---|---|
+| `data` | A list with the items of the page. |
+| `total_count` | The number of items on all pages. |
+| `page_count` | The number of pages at this `per_page`. It is 0 for a list without items, and for a page after the last one. |
+
+A page after the last one has no items and raises no error. A `per_page` that is too large raises a `PermitValidationError`.
+
+## Read every page \{#read-every-page}
+
+:::warning A list call without a loop reads only the first page
+`tenants.list()` returns at most 100 tenants, and nothing in the result says that there are more. Test your code with more items than one page has, for example with `per_page=1`.
+:::
+
+This generator works for every method that returns a Python list. It asks for the next page until a page isn't full:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from collections.abc import AsyncIterator
+
+
+async def every_item(list_method, per_page: int = 100, **filters) -> AsyncIterator:
+    page = 1
+    while True:
+        items = await list_method(page=page, per_page=per_page, **filters)
+        for item in items:
+            yield item
+        if len(items) < per_page:
+            return
+        page += 1
+
+
+async for tenant in every_item(permit.api.tenants.list, per_page=2):
+    print(tenant.key)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from collections.abc import Iterator
+
+
+def every_item(list_method, per_page: int = 100, **filters) -> Iterator:
+    page = 1
+    while True:
+        items = list_method(page=page, per_page=per_page, **filters)
+        for item in items:
+            yield item
+        if len(items) < per_page:
+            return
+        page += 1
+
+
+for tenant in every_item(permit.api.tenants.list, per_page=2):
+    print(tenant.key)
+```
+
+</TabItem>
+</Tabs>
+
+For an environment with three tenants, the code sends two requests and prints:
+
+```text
+default
+acme-corp
+globex
+```
+
+For a method that returns a page object, read until the page number reaches `page_count`:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from collections.abc import AsyncIterator
+
+
+async def every_page_item(list_method, per_page: int = 100, **filters) -> AsyncIterator:
+    page = 1
+    while True:
+        result = await list_method(page=page, per_page=per_page, **filters)
+        for item in result.data:
+            yield item
+        if page >= result.page_count:
+            return
+        page += 1
+
+
+keys = [user.key async for user in every_page_item(permit.api.users.list, per_page=1)]
+print(keys)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from collections.abc import Iterator
+
+
+def every_page_item(list_method, per_page: int = 100, **filters) -> Iterator:
+    page = 1
+    while True:
+        result = list_method(page=page, per_page=per_page, **filters)
+        for item in result.data:
+            yield item
+        if page >= result.page_count:
+            return
+        page += 1
+
+
+keys = [user.key for user in every_page_item(permit.api.users.list, per_page=1)]
+print(keys)
+```
+
+</TabItem>
+</Tabs>
+
+```text
+['john@permit.io', 'jane@permit.io']
+```
+
+- **Requests.** The loop asks for a page when it gets there. If you leave the loop early, the SDK doesn't read the rest.
+- **Memory.** A list comprehension holds every item. For a large list, use a `for` loop and handle each item in it.
+- **Time.** `api_timeout` applies to each page. A long list can take longer.
+
+## Count the items of a list \{#counts}
+
+`total_count` needs one request, whatever the length of the list:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+users = await permit.api.users.list(per_page=1)
+assignments = await permit.api.role_assignments.list_detailed(per_page=1)
+
+print("Users:", users.total_count)
+print("Role assignments:", assignments.total_count)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+users = permit.api.users.list(per_page=1)
+assignments = permit.api.role_assignments.list_detailed(per_page=1)
+
+print("Users:", users.total_count)
+print("Role assignments:", assignments.total_count)
+```
+
+</TabItem>
+</Tabs>
+
+```text
+Users: 2
+Role assignments: 3
+```
+
+For the methods that return a Python list, count while you read every page. For the numbers of users, roles, resources, and tenants of an environment in one request, use [`permit.api.environments.get_stats()`](/sdk/python/environment-administration#stats).
+
+## Filter a list \{#filters}
+
+Pass filters by name:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+found = await permit.api.role_assignments.list(
+    tenant_key="acme-corp", role_key=["admin", "editor"]
+)
+for assignment in found:
+    print(f"{assignment.user} is {assignment.role} in {assignment.tenant}")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+found = permit.api.role_assignments.list(
+    tenant_key="acme-corp", role_key=["admin", "editor"]
+)
+for assignment in found:
+    print(f"{assignment.user} is {assignment.role} in {assignment.tenant}")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+john@permit.io is editor in acme-corp
+```
+
+| Method | Filters |
+|---|---|
+| `role_assignments.list()`, `role_assignments.list_detailed()` | `user_key`, `role_key`, and `tenant_key` take one key or a list of keys. `resource_key` and `resource_instance_key` take one value. An instance has the form `document:report-7`. |
+| `resource_instances.list()`, `resource_instances.list_detailed()` | `tenant_key`, `resource_key`, and `search_key`. In `list()`, `search_key` finds a part of a key. In `list_detailed()`, it finds equal keys only. |
+| `relationship_tuples.list()`, `relationship_tuples.list_detailed()` | `subject_key`, `relation_key`, `object_key`, `tenant_key` |
+| `condition_set_rules.list()` | `user_set_key`, `permission_key` (the key of the action alone, such as `read`), `resource_set_key` |
+| `users.get_assigned_roles()` | `tenant` |
+| `access_requests.list()` | `status`, `role`, `resource`, `resource_instance` |
+
+The other lists have no filters. To find one user or tenant, read it by its key with `get()`.
+
+Several filters of one call all have to match. Inside a list of keys, one match is enough. A `list_detailed()` method returns the related objects, such as the email of the user and the name of the tenant, and not only their keys.
+
+In most lists, a filter that names something that doesn't exist gives an empty list and no error, so check the spelling when a list is empty. The lists of role assignments raise a `PermitNotFoundError` for a `resource_key` or a `resource_instance_key` that doesn't exist.
+
+A filter that is `None` or an empty list isn't applied. If the keys of a filter come from a lookup, call the method only when the lookup found some:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+managed_tenants: list[str] = []
+
+found = []
+if managed_tenants:
+    found = await permit.api.role_assignments.list(tenant_key=managed_tenants)
+print(len(found), "role assignments")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+managed_tenants: list[str] = []
+
+found = []
+if managed_tenants:
+    found = permit.api.role_assignments.list(tenant_key=managed_tenants)
+print(len(found), "role assignments")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+0 role assignments
+```
+
+## Handle a list that changes or fails \{#changes-and-errors}
+
+- **A changing list.** When someone creates or deletes an item during the loop, other items can move to another page. The loop can then miss an item or give it twice. For a sync job, compare by key, and make each step safe to repeat.
+- **Deleting during a loop.** Collect the keys first, and delete after that. Otherwise each delete moves the rest of the list.
+- **An error in the middle.** A page that fails raises an error from the loop, after your code has handled the items before it. An error never looks like the end of the list.
+- **Rate limits.** Each page counts toward the [API rate limits](/api/api-with-cli#rate-limiting). A loop over many pages can raise a `PermitApiError` with the status 429. See [Repeat a request yourself](/sdk/python/errors-and-retries#retry-policy).
+
+This code deletes the users of a test run, and collects the keys before the delete:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+await permit.api.users.bulk_create([{"key": "test-1"}, {"key": "test-2"}])
+
+keys, page = [], 1
+while True:
+    result = await permit.api.users.list(page=page)
+    keys += [user.key for user in result.data if user.key.startswith("test-")]
+    if page >= result.page_count:
+        break
+    page += 1
+
+if keys:
+    await permit.api.users.bulk_delete(keys)
+print(f"Deleted {len(keys)} users")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+permit.api.users.bulk_create([{"key": "test-1"}, {"key": "test-2"}])
+
+keys, page = [], 1
+while True:
+    result = permit.api.users.list(page=page)
+    keys += [user.key for user in result.data if user.key.startswith("test-")]
+    if page >= result.page_count:
+        break
+    page += 1
+
+if keys:
+    permit.api.users.bulk_delete(keys)
+print(f"Deleted {len(keys)} users")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+Deleted 2 users
+```
+
+## Mistakes to avoid \{#mistakes}
+
+| Mistake | What happens | Do this |
+|---|---|---|
+| One call of `list()` for a whole environment | The code sees the first 100 items. | [Read every page](#read-every-page). |
+| `for user in await permit.api.users.list()` | The loop gives the names and values of the page object, and not the users. | Loop over `.data`. |
+| `if await permit.api.users.list():` | A page object is always true. | Test `.data` or `.total_count`. |
+| `permit.api.role_assignments.list(2)` | The first parameter is `user_key`. | Pass `page` and all filters by name. |
+| `per_page=500` for users | The call raises a `PermitValidationError`. | Use at most 100. |
+
+## Next steps
+
+- [Bulk operations with the Python SDK](/sdk/python/bulk-operations)
+- [Handle errors and retries in the Python SDK](/sdk/python/errors-and-retries)
+- [Read the role assignments of a container PDP](/sdk/python/container-pdp-queries#local-role-assignments)

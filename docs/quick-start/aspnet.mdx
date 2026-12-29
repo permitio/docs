@@ -1,19 +1,19 @@
 ---
 title: "Externalize authorization in a .NET (C#) app so policy changes don't need a redeploy"
-description: "Externalize authorization in a .NET app written in C#: call permit.Check() from a request handler and change roles and permissions in Permit without a redeploy."
+description: "Externalize authorization in a .NET app written in C#: call the Permit SDK from an ASP.NET Core endpoint and change roles and permissions in Permit without a redeploy."
 sidebar_position: 9
 ---
 
 import TimelineStep from "../../src/components/timeline/TimelineStep";
 import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 
-**Short answer:** To externalize authorization in a .NET app, call `permit.Check()` from your request handlers and keep the rules in Permit, so a policy change needs no redeploy. Use it when roles and permissions change more often than your releases. Don't use it when a few fixed role checks in one application cover your needs.
+**Short answer:** To externalize authorization in a .NET app, call `permit.CheckAsync()` from your endpoints and keep the rules in Permit, so a policy change needs no redeploy. Use it when roles and permissions change more often than your releases. Don't use it when a few fixed role checks in one application cover your needs.
 
 | Fact | Value |
 |---|---|
 | Question this page answers | How do I externalize authorization in .NET so policy changes don't need a redeploy? |
-| Where the check runs | `HandlePosts`, which calls `await permit.Check()`. |
-| SDK | `Permit` on NuGet. The SDK feature parity page lists version 1.8.0. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The tutorial server uses `HttpListener`, not the ASP.NET Core pipeline. |
+| Where the check runs | The `/posts` endpoint, which calls `await permit.CheckAsync()`. |
+| SDK | `Permit` on NuGet, version 2. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The tutorial app is an ASP.NET Core minimal API. |
 | PDP | A container PDP at `http://localhost:7766` for the template's ABAC rule. See [PDP overview](/concepts/pdp/overview). |
 | Models used | RBAC for the **Author** and **Reader** roles. ReBAC and ABAC are also supported. |
 | Policy changes | You change roles and permissions in the Permit dashboard. The application code and the deployment stay the same. |
@@ -23,19 +23,19 @@ import TimelineWrapper from "../../src/components/timeline/TimelineWrapper";
 
 {/* GEO pass: free-tier values are copied from https://www.permit.io/pricing as fetched on 2026-10-05 (Community column of Compare Plans). Re-check them before merging. */}
 
-Build a C# HTTP server for a blogging platform that registers users in Permit.io and checks whether each user can create posts. This tutorial is for .NET backend developers who want to enforce Permit.io policies from their request handlers. The example uses `HttpListener` from the .NET class library, so it runs as a console project without the ASP.NET Core pipeline.
+Build an ASP.NET Core API for a blogging platform that registers users in Permit.io and checks whether each user can create posts. This tutorial is for .NET backend developers who want to enforce Permit.io policies from their endpoints.
 
 When you finish, your app has two endpoints:
 
 | Endpoint | What it does |
 |---|---|
 | `POST /register` | Syncs a user to Permit.io and assigns the user the **Reader** role in the `default` tenant |
-| `POST /posts` | Calls `permit.Check()` and returns `403` unless the user in the request body has permission to `create` a `Post` |
+| `POST /posts` | Calls `permit.CheckAsync()` and returns `403` unless the user in the request body has permission to `create` a `Post` |
 
 ## Prerequisites
 
 - A Permit.io account. See [Create a Permit.io account](/quickstart).
-- The [.NET SDK](https://dotnet.microsoft.com/en-us/download) and a console project targeting .NET 8 or later, for example one created with `dotnet new console`.
+- The [.NET SDK](https://dotnet.microsoft.com/en-us/download), version 10 or later.
 - [Node.js](https://nodejs.org/en) 24 or later and npm to install the Permit CLI.
 - [Docker](https://www.docker.com/), to run the policy decision point (PDP) container.
 
@@ -133,227 +133,135 @@ The Free Post resource set is an ABAC rule, and the Cloud PDP doesn't evaluate A
 
 ## 4. Build the .NET app \{#integration-guide}
 
-All the C# code in this section goes in `Program.cs`, inside the `HttpServer` class.
+The app is an ASP.NET Core minimal API. All the C# code in this section goes in `Program.cs`, one part after the other.
 
 <TimelineWrapper>
 <TimelineStep>
 
-### Install the .NET SDK \{#installing-the-net-sdk}
+### Create the project and install the .NET SDK \{#installing-the-net-sdk}
 
-In your project directory, add the Permit .NET SDK package:
+Create an empty web project, and add the Permit .NET SDK package:
 
 ```bash
+dotnet new web -n BlogApi
+cd BlogApi
 dotnet add package Permit
 ```
 
-For client options, see [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). For an ASP.NET Core app, see the [SDK example](https://github.com/permitio/permit-dotnet/tree/main/examples/PermitOnboardingApp). The separate `PermitSDK.AspNet` middleware is deprecated.
+For client options, see [Configure the .NET SDK](/sdk/dotnet/configuration).
 
 </TimelineStep>
 <TimelineStep>
 
-### Create the server and the Permit client \{#setting-up-the-aspnet-application-with-permitio}
+### Create the Permit client \{#setting-up-the-aspnet-application-with-permitio}
 
 Replace the contents of `Program.cs` with the following code:
 
-```csharp
-// Program.cs
-using System;
-using System.Text;
-using System.Net;
-using System.Threading.Tasks;
-using System.IO;
-using System.Text.Json;
+```csharp web title="Program.cs"
 using PermitSDK;
-using PermitSDK.OpenAPI.Models;
+using PermitSDK.Api;
 
-namespace PermitOnboardingApp
-{
-    // HttpServer class to handle the incoming connections and route the requests to the appropriate endpoints
-    class HttpServer
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton(services =>
+    Permit.FromEnvironment(services.GetRequiredService<ILoggerFactory>())
+);
+var app = builder.Build();
+```
+
+The app creates one `Permit` client, which every request uses. The client reads two environment variables:
+
+| Variable | Value |
+|---|---|
+| `PERMIT_API_KEY` | Your environment API key from [2. Get your API key](#2-get-your-api-key). |
+| `PERMIT_PDP_URL` | The URL of the PDP. Without it, the client uses `http://localhost:7766`, the address from [3. Run the PDP](#setting-up-the-pdp-server). |
+
+</TimelineStep>
+<TimelineStep>
+
+### Add the /register endpoint \{#registering-a-new-user}
+
+Add the following code to `Program.cs`. The endpoint syncs the user to Permit.io with `permit.Users.SyncAsync()`, which also assigns the user the **Reader** role in the `default` tenant:
+
+```csharp continues title="Program.cs"
+app.MapPost(
+    "/register",
+    async (RegisterRequest body, Permit permit, CancellationToken stop) =>
     {
-        private static readonly HttpListener listener = new();
-        private const string url = "http://localhost:8000/";
-        private static readonly Permit permit = new Permit(
-            token: Environment.GetEnvironmentVariable("PERMIT_API_KEY")
-                ?? throw new InvalidOperationException("Set PERMIT_API_KEY before running the app."),
-            pdp: Environment.GetEnvironmentVariable("PDP_URL") ?? Permit.DEFAULT_PDP_URL,
-            raiseErrors: true
-        );
-        // HandleIncomingConnections function to handle the incoming connections and route the requests to the appropriate endpoints
-        public static async Task HandleIncomingConnections()
+        var user = new UserCreate
         {
-            bool runServer = true;
-            while (runServer)
-            {
-                HttpListenerContext ctx = await listener.GetContextAsync();
-                HttpListenerRequest req = ctx.Request;
-                HttpListenerResponse resp = ctx.Response;
-                string? path = req.Url?.AbsolutePath.ToLowerInvariant();
-                string method = req.HttpMethod.ToUpper();
-                // Handle the incoming connections and route the requests to the appropriate endpoints
-                try
-                {
-                    if (method == "POST" && path == "/register")
-                    {
-                        await HandleRegister(req, resp);
-                    }
-                    else if (method == "POST" && path == "/posts")
-                    {
-                        await HandlePosts(req, resp);
-                    }
-                    else
-                    {
-                        resp.StatusCode = 404;
-                        await SendJsonAsync(resp, new { error = "Not found" });
-                    }
-                }
-                catch (JsonException)
-                {
-                    resp.StatusCode = 400;
-                    await SendJsonAsync(resp, new { error = "Invalid request body" });
-                }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine($"Request failed with {ex.GetType().Name}");
-                    resp.StatusCode = 500;
-                    await SendJsonAsync(resp, new { error = "Request failed" });
-                }
-            }
+            Key = body.Email,
+            Email = body.Email,
+            FirstName = body.FirstName,
+            LastName = body.LastName,
+            RoleAssignments = [new UserRoleCreate { Role = "Reader", Tenant = "default" }],
+        };
+        await permit.Users.SyncAsync(user, stop);
+        var reply = new { message = "User registered and role assigned", user = body.Email };
+        return Results.Json(reply, statusCode: 201);
+    }
+);
+```
+
+The user's email address is the user key in Permit.io. The `/posts` endpoint passes the same key to `permit.CheckAsync()`.
+
+</TimelineStep>
+<TimelineStep>
+
+### Add the /posts endpoint \{#limiting-the-access-to-the-resource}
+
+Add the following code to `Program.cs`. The endpoint asks the PDP whether the user key in the `user` field of the request body can `create` a `Post`:
+
+```csharp continues title="Program.cs"
+app.MapPost(
+    "/posts",
+    async (PostsRequest body, Permit permit, ILogger<Program> logger, CancellationToken stop) =>
+    {
+        try
+        {
+            return await permit.CheckAsync(body.User, "create", "Post", cancellationToken: stop)
+                ? Results.Json(new { message = "User is permitted" })
+                : Results.Json(new { message = "User is not permitted" }, statusCode: 403);
+        }
+        catch (PermitException error)
+        {
+            // The check failed, so there is no decision: don't allow the action.
+            logger.LogError(error, "The permission check failed");
+            return Results.Json(new { message = "Permission check failed" }, statusCode: 503);
         }
     }
-}
+);
 ```
 
-The `HttpServer` class creates a `Permit` client and routes requests:
-
-| Request | Handler |
-|---|---|
-| `POST /register` | `HandleRegister` |
-| `POST /posts` | `HandlePosts` |
-| Any other request | Returns `404` with `"Not found"` |
-
-The Permit client reads the API key from the `PERMIT_API_KEY` environment variable. Set that variable to your environment API key from [2. Get your API key](#2-get-your-api-key). The client connects to the PDP at the address in the `PDP_URL` environment variable, and uses `http://localhost:7766`, the address from [3. Run the PDP](#setting-up-the-pdp-server), when `PDP_URL` isn't set.
-
-</TimelineStep>
-<TimelineStep>
-
-### Add the Main method and the JSON helper \{#main-and-helper-functions}
-
-Add the following methods inside the `HttpServer` class:
-
-```csharp
-// Program.cs
-// SendJsonAsync function to send a JSON response
-public static async Task SendJsonAsync(HttpListenerResponse resp, object obj)
-{
-    resp.ContentType = "application/json";
-    var json = JsonSerializer.Serialize(obj);
-    byte[] data = Encoding.UTF8.GetBytes(json);
-    await resp.OutputStream.WriteAsync(data, 0, data.Length);
-    resp.Close();
-}
-
-public static void Main(string[] args)
-{
-    listener.Prefixes.Add(url);
-    listener.Start();
-    Console.WriteLine("Listening for connections on {0}", url);
-    Task listenTask = HandleIncomingConnections();
-    listenTask.GetAwaiter().GetResult();
-    listener.Close();
-}
-```
-
-`Main` starts an `HttpListener` on `http://localhost:8000/` and waits for requests. `SendJsonAsync` writes an object to the response as JSON and closes the response.
-
-</TimelineStep>
-<TimelineStep>
-
-### Add the /register handler \{#registering-a-new-user}
-
-Add the following code inside the `HttpServer` class. `HandleRegister` syncs the user to Permit.io with `permit.Api.SyncUser()`, then assigns the user the **Reader** role in the `default` tenant with `permit.Api.AssignRole()`.
-
-```csharp
-// Program.cs
-public class RegisterRequest
-{
-    public string? email { get; set; }
-    public string? first_name { get; set; }
-    public string? last_name { get; set; }
-}
-
-// HandleRegister function to register a user
-public static async Task HandleRegister(HttpListenerRequest req, HttpListenerResponse resp)
-{
-    using var reader = new StreamReader(req.InputStream, req.ContentEncoding);
-    var body = await reader.ReadToEndAsync();
-    var data = JsonSerializer.Deserialize<RegisterRequest>(body);
-    if (data == null || string.IsNullOrEmpty(data.email) || string.IsNullOrEmpty(data.first_name) || string.IsNullOrEmpty(data.last_name))
-    {
-        resp.StatusCode = 400;
-        await SendJsonAsync(resp, new { error = "Missing required fields" });
-        return;
-    }
-    var userObj = new UserCreate {
-        Key = data.email,
-        Email = data.email,
-        First_name = data.first_name,
-        Last_name = data.last_name,
-        Attributes = new System.Collections.Generic.Dictionary<string, object>()
-    };
-    var user = await permit.Api.SyncUser(userObj);
-    var assignedRole = new {
-        user = data.email,
-        role = "Reader",
-        tenant = "default"
-    };
-    var roleAssignment = await permit.Api.AssignRole(assignedRole.user, assignedRole.role, assignedRole.tenant);
-    resp.StatusCode = 201;
-    await SendJsonAsync(resp, new { message = "User registered and role assigned", user, role_assignment = roleAssignment });
-}
-```
-
-The handler returns `400` when `email`, `first_name`, or `last_name` is missing. The user's email address is the user key in Permit.io. `HandlePosts` passes the same key to `permit.Check()`.
-
-</TimelineStep>
-<TimelineStep>
-
-### Add the /posts handler \{#limiting-the-access-to-the-resource}
-
-Add the following code inside the `HttpServer` class. `HandlePosts` asks the PDP whether the user key in the `user` field of the request body can `create` a `Post`:
-
-```csharp
-// Program.cs
-// PostsRequest class to store the request body
-public class PostsRequest
-{
-    public string? user { get; set; }
-}
-// HandlePosts function to check if the user has access to the resource
-public static async Task HandlePosts(HttpListenerRequest req, HttpListenerResponse resp)
-{
-    using var reader = new StreamReader(req.InputStream, req.ContentEncoding);
-    var body = await reader.ReadToEndAsync();
-    var data = JsonSerializer.Deserialize<PostsRequest>(body);
-    var action = "create";
-    var resource = "Post";
-    if (data == null || string.IsNullOrEmpty(data.user))
-    {
-        resp.StatusCode = 400;
-        await SendJsonAsync(resp, new { error = "Missing required fields" });
-        return;
-    }
-    bool permitted = await permit.Check(data.user, action, resource);
-    resp.StatusCode = permitted ? 200 : 403;
-    await SendJsonAsync(resp, new { message = permitted ? "User is permitted" : "User is not permitted" });
-}
-```
-
-The handler returns `"User is permitted"`, or `403` with `"User is not permitted"`. The client uses `raiseErrors: true`, so a network or HTTP error from the PDP makes the SDK throw and the server return `500` without granting access. The handler returns `400` when the `user` field is missing. To protect other endpoints, such as commenting or editing, change the `action` and `resource` values.
+`CheckAsync` throws a `PermitException` when the PDP doesn't answer or returns an error. The endpoint then returns `503` and doesn't allow the action. To protect other endpoints, such as commenting or editing, change the action and the resource.
 
 :::note
-In a production app, take the user key from your authenticated session. This example reads the user key from the request body so that you can test the endpoint with `curl`.
+In a production app, take the user key from your authenticated session. This example reads the user key from the request body so that you can test the endpoint with `curl`. To check the signed-in user of many endpoints with one authorization handler, see [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core).
 :::
+
+</TimelineStep>
+<TimelineStep>
+
+### Add the start of the app and the request types \{#main-and-helper-functions}
+
+Add the following code at the end of `Program.cs`:
+
+```csharp continues title="Program.cs"
+app.Run("http://localhost:8000");
+
+record RegisterRequest
+{
+    public required string Email { get; init; }
+    public required string FirstName { get; init; }
+    public required string LastName { get; init; }
+}
+
+record PostsRequest
+{
+    public required string User { get; init; }
+}
+```
+
+ASP.NET Core reads the JSON body of a request into these types. A request without one of the `required` fields gets HTTP `400`.
 
 </TimelineStep>
 <TimelineStep>
@@ -364,11 +272,11 @@ Set the environment variables and start the app, replacing `<YOUR_API_KEY>` with
 
 ```bash
 export PERMIT_API_KEY='<YOUR_API_KEY>'
-export PDP_URL=http://localhost:7766
+export PERMIT_PDP_URL=http://localhost:7766
 dotnet run
 ```
 
-The app prints `Listening for connections on http://localhost:8000/`.
+The app prints `Now listening on: http://localhost:8000`.
 
 </TimelineStep>
 </TimelineWrapper>
@@ -387,14 +295,14 @@ In a second terminal, register John and Emma:
 ```bash
 curl -X POST http://localhost:8000/register \
   -H "Content-Type: application/json" \
-  -d '{"email": "john@example.com", "first_name": "John", "last_name": "Doe"}'
+  -d '{"email": "john@example.com", "firstName": "John", "lastName": "Doe"}'
 
 curl -X POST http://localhost:8000/register \
   -H "Content-Type: application/json" \
-  -d '{"email": "emma@example.com", "first_name": "Emma", "last_name": "Den"}'
+  -d '{"email": "emma@example.com", "firstName": "Emma", "lastName": "Den"}'
 ```
 
-Each request returns HTTP `201` with `"message": "User registered and role assigned"`, the synced user under `user`, and the Reader role assignment under `role_assignment`.
+Each request returns HTTP `201` with `"message": "User registered and role assigned"` and the user key under `user`.
 
 </TimelineStep>
 <TimelineStep>
@@ -444,7 +352,7 @@ Each check also appears in the **Audit Log** screen of the Permit dashboard, wit
 
 ## 6. Change the policy without redeploying \{#change-policy-without-redeploy}
 
-Your .NET code contains the enforcement point: `HandlePosts`, which calls `await permit.Check()`. The rule about which role may create a post is policy in Permit, not code in your app. Change the rule and watch the app respond without restarting the .NET app.
+Your .NET code contains the enforcement point: the `/posts` endpoint, which calls `await permit.CheckAsync()`. The rule about which role may create a post is policy in Permit, not code in your app. Change the rule and watch the app respond without restarting the .NET app.
 
 1. Keep the app and the PDP running, with John's **Author** role from [5. Test the permission check](#checking-the-access).
 2. In the [Permit dashboard](https://app.permit.io), open the **Policy** screen. Clear the box for the **create** action on **Post** in the **Author** role column.
@@ -457,7 +365,7 @@ Updates reach a PDP in the background, so repeat the request if you still see th
 
 ### How do I externalize authorization in .NET so policy changes don't need a redeploy?
 
-Keep the enforcement point in your code and move the rules to Permit. Your handler asks the PDP whether a user can perform an action on a resource, using the .NET SDK, and the PDP answers from the policy you edit in the Permit dashboard. Section 6 changes a rule and sends the same request again, with no code change.
+Keep the enforcement point in your code and move the rules to Permit. Your endpoint asks the PDP whether a user can perform an action on a resource, using the .NET SDK, and the PDP answers from the policy you edit in the Permit dashboard. Section 6 changes a rule and sends the same request again, with no code change.
 
 ### Does a role or permission change require restarting the .NET app?
 
@@ -473,7 +381,7 @@ When a small set of fixed roles lives in one application and changes only with a
 
 ### Which Permit SDK does this tutorial use?
 
-`Permit` on NuGet. The SDK feature parity page lists version 1.8.0. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The tutorial server uses `HttpListener`, not the ASP.NET Core pipeline.
+`Permit` on NuGet, version 2. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet). The tutorial app is an ASP.NET Core minimal API. To move an application from version 1, see [Upgrade the .NET SDK from v1 to v2](/sdk/dotnet/upgrade-from-v1).
 
 ### What does the free tier include?
 
@@ -482,6 +390,7 @@ The Community plan on the [Permit.io pricing](https://www.permit.io/pricing) pag
 ## Next steps \{#further-reading}
 
 - [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet): SDK installation, configuration, and more permission check examples.
+- [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core): protect endpoints and controllers with one authorization handler.
 - [Check permissions with permit.check()](/how-to/enforce-permissions/check): check against tenants, resource instances, and attributes.
 - [Build RBAC policies](/how-to/build-policies/rbac/building-rbac-policy): create roles and permissions for your own resources.
 - [Deploy the PDP to production](/how-to/deploy/deploy-to-production): run the PDP next to your services.

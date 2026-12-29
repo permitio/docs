@@ -1,0 +1,567 @@
+---
+sidebar_position: 1.11
+title: Administer an environment with the Java SDK
+sidebar_label: Environment administration
+description: "Manage projects, environments, and API keys, read audit logs, refresh PDPs, and write condition sets and URL mapping rules with the Java SDK."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Besides users and tenants, the Java SDK manages the Permit.io account itself: projects, environments, API keys, audit logs, data refreshes of policy decision points (PDPs), and the policy of an environment. This reference is for Java and Kotlin developers who automate the administration of Permit from an application or a CI/CD pipeline.
+
+The examples assume an initialized `Permit` client named `permit`, as set up in [Check permissions with the Java SDK](/sdk/java/quickstart-java). No call on this page needs a PDP. The requests go to the Permit API.
+
+## API key levels \{#api-key-levels}
+
+A Permit API key belongs to an environment, to a project, or to the organization. Create the client with a key of the level that the call needs:
+
+| Methods | API key |
+|---|---|
+| `permit.projects().list()` and `all()` | An organization key lists all projects. A project or environment key returns its own project only. |
+| `permit.projects().create()` | An organization key. |
+| `permit.projects().update()` and `delete()` | A project or organization key with write or admin access. |
+| `permit.environments().create()`, `copy()`, and `startCopy()` | A project or organization key with write or admin access. |
+| `permit.environments().get()`, `list()`, and `all()` | Also an environment key, for its own environment. |
+| `permit.environments().stats()` | A key that may change the environment. |
+| `permit.apiKeys().getEnvironmentKey()` | A key with write or admin access to the environment. |
+| `permit.apiKeys().list()` and `all()` | An organization key with admin access. |
+| `permit.apiKeys().get()`, `create()`, `rotateSecret()`, and `delete()` | A key with admin access to the organization, project, or environment that the target key is for. |
+| `permit.auditLogs()`, `permit.pdps()`, `permit.conditionSets()`, `permit.conditionSetRules()`, `permit.proxyConfigs()` | An environment key. With a project or organization key, [select the environment](#select-an-environment). |
+
+When a key isn't enough, the call throws a `ForbiddenException`. Some reads return less instead: `permit.environments().list()` leaves out the environments that the key can't read. For what each level can do, see [API key levels](/manage-your-account/workspace-settings#organization-vs-project-vs-environment-keys).
+
+## Select an environment for a project or organization API key \{#select-an-environment}
+
+A client with an environment API key acts on the environment of the key. With a project or organization API key, `permit.withScope()` returns a client for one environment. This program lists the roles of two environments with one project API key:
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.model.RoleRead;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) {
+        try (Permit permit = Permit.builder().apiKey("<YOUR_API_KEY>").build()) {
+            for (String environment : List.of("staging", "production")) {
+                Permit scoped = permit.withScope("my-project", environment);
+                for (RoleRead role : scoped.roles().all()) {
+                    System.out.println(environment + ": " + role.key());
+                }
+            }
+        }
+    }
+}
+```
+
+Replace `<YOUR_API_KEY>` with a project API key, and `my-project` with the key or ID of your project. When both environments have the role `editor`, the program prints:
+
+```text
+staging: editor
+production: editor
+```
+
+- **The first client stays as it is.** `withScope()` returns another client on the same connections. Closing the first client ends both, so close only the first one.
+- **Without a scope.** The client looks up the scope of its API key. If the key has no environment, a call that needs one throws an `IllegalStateException`: `list_roles needs the environment, and neither the API key nor the scope of this client has one. Use withScope to choose it`.
+- **Checks.** The scope applies to calls to the Permit API. A permission check uses the environment of the API key of the PDP.
+- **No effect.** `permit.projects()`, `permit.environments()`, and `permit.apiKeys()` ignore the scope. They take the project and the environment as arguments.
+
+## Projects \{#projects}
+
+`permit.projects()` creates, reads, updates, and deletes the projects of your Permit workspace. This code creates a project with one environment:
+
+```java
+import io.permit.client.ConflictException;
+import io.permit.client.model.EnvironmentCreate;
+import io.permit.client.model.ProjectCreate;
+import io.permit.client.model.ProjectRead;
+import java.util.List;
+
+EnvironmentCreate dev = EnvironmentCreate.builder("dev", "Development").build();
+try {
+    ProjectRead project = permit.projects().create(
+        ProjectCreate.builder("billing", "Billing").initialEnvironments(List.of(dev)).build());
+    System.out.println("Created " + project.key());
+} catch (ConflictException e) {
+    System.out.println("The workspace has a project billing already");
+}
+```
+
+```text
+Created billing
+```
+
+| Field | Set with | Required | Description |
+|---|---|---|---|
+| Key | `ProjectCreate.builder(key, name)` | Yes | A URL-friendly name. You can use it in place of the ID of the project. |
+| Name | `ProjectCreate.builder(key, name)` | Yes | The display name. |
+| Description | `description(text)` | No | A longer text. |
+| Environments | `initialEnvironments(list)` | No | The environments to create, each with a key and a name. Without this field, Permit creates the environments Development and Production. An empty list creates none. |
+
+`permit.projects().update()` changes only the fields that you set, and `clearDescription()` removes the description:
+
+```java
+import io.permit.client.model.ProjectRead;
+import io.permit.client.model.ProjectUpdate;
+
+ProjectRead project = permit.projects().update(
+    "billing", ProjectUpdate.builder().name("Billing and invoices").build());
+System.out.println(project.key() + ": " + project.name());
+```
+
+```text
+billing: Billing and invoices
+```
+
+:::danger Deleting a project deletes its environments
+`permit.projects().delete("billing")` deletes the project with all its environments and their data. `permit.environments().delete("billing", "dev")` deletes one environment with all its data. The Java SDK has no method that restores them.
+:::
+
+## Environments \{#environments}
+
+Each method of `permit.environments()` takes the key or ID of the project first. This code creates an environment, and prints every environment of the project:
+
+```java
+import io.permit.client.model.EnvironmentCreate;
+import io.permit.client.model.EnvironmentRead;
+
+permit.environments().create("my-project",
+    EnvironmentCreate.builder("qa", "QA").description("Manual tests").build());
+
+for (EnvironmentRead environment : permit.environments().all("my-project")) {
+    System.out.println(environment.key() + ": " + environment.name());
+}
+```
+
+```text
+production: Production
+qa: QA
+```
+
+`create()` throws a `ConflictException` when the project has an environment with the key. `permit.environments().get()`, `update()`, and `delete()` take the project and the environment. `list()` and `all()` return no environments and throw nothing when the project doesn't exist.
+
+### Read the statistics of an environment \{#environment-statistics}
+
+`permit.environments().stats()` returns the environment with the number of its objects and the configurations of its PDPs:
+
+```java
+import io.permit.client.model.EnvironmentStatistics;
+import io.permit.client.model.EnvironmentWithStatistics;
+
+EnvironmentWithStatistics environment =
+    permit.environments().stats("my-project", "production");
+
+EnvironmentStatistics stats = environment.stats();
+System.out.println("Users: " + stats.users() + ", tenants: " + stats.tenants());
+System.out.println("Roles: " + stats.roles() + ", resources: " + stats.resources());
+System.out.println("Monthly active users: " + stats.mau());
+
+environment.pdpConfigs()
+    .forEach(pdp -> System.out.println("PDP configuration: " + pdp.name()));
+```
+
+```text
+Users: 120, tenants: 8
+Roles: 4, resources: 6
+Monthly active users: 95
+PDP configuration: default
+```
+
+### Copy an environment \{#copy-an-environment}
+
+A copy writes the policy of one environment into a new or an existing environment of the same project: resources, roles, condition sets with their rules, relations, and role derivations. It doesn't copy users, tenants, or role assignments.
+
+`permit.environments().copy()` returns when the copy is done. A copy that takes longer than the time limit of the call throws a `PermitTimeoutException`, although the copy goes on. For a large environment, start a background task with `startCopy()`. This code merges `staging` into the existing environment `production`:
+
+```java
+import io.permit.client.model.EnvironmentCopy;
+import io.permit.client.model.EnvironmentCopyConflictStrategy;
+import io.permit.client.model.EnvironmentCopyTarget;
+import io.permit.client.model.TaskResultEnvironmentRead;
+import io.permit.client.model.TaskStatus;
+import java.time.Duration;
+
+EnvironmentCopy copy = EnvironmentCopy.builder(
+        EnvironmentCopyTarget.builder().existing("production").build())
+    .conflictStrategy(EnvironmentCopyConflictStrategy.OVERWRITE)
+    .build();
+
+TaskResultEnvironmentRead task =
+    permit.environments().startCopy("my-project", "staging", copy, Duration.ofSeconds(10));
+while (task.status().equals(TaskStatus.PROCESSING)) {
+    task = permit.environments().getCopyResult(
+        "my-project", "staging", task.taskId(), Duration.ofSeconds(30));
+}
+if (!task.status().equals(TaskStatus.SUCCESS)) {
+    throw new IllegalStateException("The copy failed: " + task.error());
+}
+System.out.println("Merged staging into " + task.result().key());
+```
+
+```text
+Merged staging into production
+```
+
+`EnvironmentCopy` has these fields:
+
+| Field | Description |
+|---|---|
+| `EnvironmentCopyTarget` | Required. `newEnvironment()` takes an `EnvironmentCreate` and creates an environment. `existing()` takes the key or ID of an environment. |
+| `conflictStrategy()` | What happens to an object that both environments have. `EnvironmentCopyConflictStrategy.FAIL` is the default: if there is a conflict, the copy fails and changes nothing. A role that both environments have isn't always a conflict, see the text below the table. `OVERWRITE` gives the object the values of the source. |
+| `scope()` | What to copy: an `EnvironmentCopyScope` with `include()` and `exclude()` patterns for `resources()`, `roles()`, `userSets()`, `resourceSets()`, and `customPolicies()`. `*` matches any text, and an exclude pattern wins. Without a scope, everything is copied, with one exception: `FAIL` doesn't copy custom policy files into an existing environment. |
+| `deleteTargetOnlyConditionSets()` | `true` deletes the condition sets that only the target has, with their rules. |
+
+This scope copies everything except the roles whose key starts with `test-`:
+
+```java
+import io.permit.client.model.EnvironmentCopyScope;
+import io.permit.client.model.EnvironmentCopyScopeFilters;
+import java.util.List;
+
+EnvironmentCopyScope withoutTestRoles = EnvironmentCopyScope.builder()
+    .roles(EnvironmentCopyScopeFilters.builder().exclude(List.of("test-*")).build())
+    .build();
+```
+
+:::danger A copy with overwrite can't be undone
+With `OVERWRITE`, the copy also deletes what only the target has in the copied resources: attributes, actions with their permissions, and relations with their relationship tuples. Copy the target into a new environment first, to keep a version of its policy.
+
+The roles and the condition sets that the copy overwrites get the permissions and the rules of the source. Users of the target can gain or lose access.
+:::
+
+With `FAIL`, a role that both environments have isn't always a conflict. The role in the target gets each permission that only the source has, so its users can do more than before.
+
+The PDPs of the target get the new policy a moment after the copy is done. Until then, they decide with the old one.
+
+A task that failed throws nothing, so check `status()`. For the status values and the wait, see [Wait for a background task](/sdk/java/bulk-operations#background-tasks). For the copy rules, see [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments).
+
+## API keys \{#api-keys}
+
+`permit.apiKeys()` reads, creates, rotates, and deletes the API keys of your Permit workspace. A secret is an `io.permit.client.model.Secret`, which prints as `[REDACTED]`. `reveal()` returns the text, so call it only where you need the credential.
+
+This code reads the API key of an environment, and creates a client for the environment:
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.model.ApiKeyRead;
+
+ApiKeyRead key = permit.apiKeys().getEnvironmentKey("my-project", "production");
+System.out.println("The secret is " + key.secret());
+
+try (Permit production = Permit.builder().apiKey(key.secret().reveal()).build()) {
+    long roles = production.roles().all().stream().count();
+    System.out.println("Production has " + roles + " roles");
+}
+```
+
+```text
+The secret is [REDACTED]
+Production has 4 roles
+```
+
+`permit.apiKeys().get()` returns a key with its secret by the ID of the key. `permit.apiKeys().list()` and `all()` return the keys without their secrets, so `secret()` is null.
+
+### Create an API key \{#create-an-api-key}
+
+`permit.apiKeys().create()` needs the IDs of the organization, the project, and the environment, and not their keys. This code reads the IDs from the environment, and creates a key that can only read:
+
+```java
+import io.permit.client.model.ApiKeyCreate;
+import io.permit.client.model.ApiKeyRead;
+import io.permit.client.model.EnvironmentRead;
+import io.permit.client.model.MemberAccessLevel;
+
+EnvironmentRead environment = permit.environments().get("my-project", "production");
+
+ApiKeyRead key = permit.apiKeys().create(
+    ApiKeyCreate.builder(environment.organizationId())
+        .projectId(environment.projectId())
+        .environmentId(environment.id())
+        .name("Reporting job")
+        .accessLevel(MemberAccessLevel.READ)
+        .build());
+System.out.println("Created " + key.name());
+```
+
+```text
+Created Reporting job
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `ApiKeyCreate.builder(organizationId)` | Required | The ID of the organization. |
+| `projectId()`, `environmentId()` | None | The IDs of the project and the environment. A key for one environment needs both. |
+| `objectType()` | `ApiKeyObjectType.ENV` | The level of the key: `ENV`, `PROJECT`, or `ORG`. |
+| `accessLevel()` | `MemberAccessLevel.ADMIN` | `ADMIN`, `WRITE`, `READ`, or `NO_ACCESS`. |
+| `name()` | None | A name that tells you later what uses the key. |
+
+:::warning A key without an access level is an admin key
+Without `accessLevel()`, the API key can change and delete everything in its scope. Name the lowest access that the job needs.
+:::
+
+### Rotate an API key \{#rotate-an-api-key}
+
+`permit.apiKeys().rotateSecret()` replaces the secret of a key, and returns the key with the new secret. In this method, `secretStore` stands for the code that writes to your secret manager:
+
+```java
+import io.permit.client.Permit;
+import io.permit.client.PermitConnectionException;
+import io.permit.client.ServerException;
+import io.permit.client.model.ApiKeyRead;
+import java.util.function.Consumer;
+
+static void rotate(Permit permit, String apiKeyId, Consumer<String> secretStore) {
+    try {
+        ApiKeyRead rotated = permit.apiKeys().rotateSecret(apiKeyId);
+        secretStore.accept(rotated.secret().reveal());
+        System.out.println("The API key has a new secret");
+    } catch (PermitConnectionException | ServerException e) {
+        System.out.println("Read the API key again: it may have a new secret");
+    }
+}
+```
+
+`apiKeyId` is the `id()` of an `ApiKeyRead`, for example from `getEnvironmentKey()`. The method prints:
+
+```text
+The API key has a new secret
+```
+
+- **The old secret stops working.** Every application and PDP that uses it fails until you give it the new one. A client keeps the secret that it was created with, so build a new client.
+- **One attempt.** The SDK never repeats a rotation. After a lost connection or a server error, the key can have a new secret that you didn't receive. Read it with `permit.apiKeys().get()`, with a client that uses another API key.
+
+## Audit logs \{#audit-logs}
+
+`permit.auditLogs()` reads the decisions that the PDPs of an environment reported. This code prints the denied checks of one tenant in the last 24 hours, with the newest first:
+
+```java
+import io.permit.client.AuditLogListOptions;
+import java.time.Duration;
+import java.time.Instant;
+
+AuditLogListOptions denied = AuditLogListOptions.builder()
+    .tenant("acme-corp")
+    .decision(false)
+    .from(Instant.now().minus(Duration.ofDays(1)))
+    .build();
+
+permit.auditLogs().all(denied).stream().limit(100).forEach(log ->
+    System.out.println(log.timestamp() + ": " + log.userKey()
+        + " was denied " + log.action() + " on " + log.resourceType()));
+```
+
+```text
+2026-01-15T09:33:00Z: jane@permit.io was denied write on document
+2026-01-15T09:31:00Z: jane@permit.io was denied delete on document
+```
+
+| Filter | Takes | Finds the logs |
+|---|---|---|
+| `users()` | A collection of strings | Of these users, by key, email, or name. The API also finds a user whose key only contains the text, so compare `userKey()` of each log. A text of fewer than three characters can find nothing. |
+| `resources()` | A collection of strings | About these resource types, such as `document`. You can't filter by one resource instance. |
+| `tenant()` | A string | In this tenant. |
+| `action()` | A string | About this action. Use this filter only for keys without capital letters and hyphens, and compare `action()` of each log. |
+| `decision()` | `true` or `false` | With this result. |
+| `from()`, `to()`, `between()` | `Instant` | In this time range. The API takes whole seconds. |
+| `queryType()` | `AuditLogQueryType` | Of this kind of query. The default is `CHECK`, which includes bulk checks. `NONE` finds every kind. |
+| `pdpId()` | A string | Of the PDP configuration with this ID. |
+
+- **The newest 10,000.** The Permit API serves only the first 10,000 logs of a list. After them, `all()` throws a `PermitApiException` with status 400. For more logs, read shorter time ranges one after the other.
+- **Delay.** A decision appears in the logs some time after the PDP made it.
+- **One log.** `permit.auditLogs().get()` returns one log by its ID, with the details of the decision. For a short time after a log appears in the list, `get()` can throw a `NotFoundException`.
+- **Personal data.** A log holds what your application sent to the PDP, such as the attributes of a user. `toString()` leaves those values out, and still shows keys.
+
+For what the fields mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
+
+## Refresh the data of PDPs \{#refresh-pdps}
+
+`permit.pdps().refresh()` tells every PDP of the environment to read its data again. Use it when data that your policy depends on changed outside Permit, such as in an [external data source](/how-to/manage-data/use-external-data-source):
+
+```java
+import io.permit.client.NotFoundException;
+import io.permit.client.model.PdpDataRefreshRequest;
+import io.permit.client.model.PdpDataRefreshResponse;
+
+try {
+    PdpDataRefreshResponse refresh = permit.pdps().refresh(
+        PdpDataRefreshRequest.builder().reason("The billing data changed").build());
+    System.out.println("PDP configurations to refresh: " + refresh.pdpIds().size());
+} catch (NotFoundException e) {
+    System.out.println("The environment has no PDP configuration");
+}
+```
+
+```text
+PDP configurations to refresh: 1
+```
+
+The call returns when Permit accepts the refresh, and not when the PDPs have the data. A permission check right after the call can still use the old data.
+
+`permit.pdps().all()` returns the PDP configurations of the environment, and `permit.pdps().refreshPdp()` refreshes one of them by its ID.
+
+## Policy objects as code \{#policy-as-code}
+
+You can keep the policy of an environment in Java or Kotlin code, and apply it from a CI/CD pipeline. To write resources, use [`permit.resources().replace()`](/sdk/java/resource/replace). To write several roles in one call, use [`permit.roles().bulkReplace()`](/sdk/java/bulk-operations#bulk-roles).
+
+### Create condition sets and their rules \{#condition-sets}
+
+Attribute-based access control (ABAC) policies grant permissions with condition sets. A user set matches users by their attributes, and a resource set matches resources. A rule gives a user set a permission on a resource set.
+
+This code creates a user set for the finance department, and a resource set for internal documents:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.model.ConditionSetCreate;
+import io.permit.client.model.ConditionSetType;
+import java.util.List;
+import java.util.Map;
+
+Map<String, ?> finance = Map.of("allOf", List.of(Map.of("allOf", List.of(
+    Map.of("user.department", Map.of("equals", "finance"))))));
+permit.conditionSets().create(
+    ConditionSetCreate.builder("finance_team", "Finance team").conditions(finance).build());
+
+Map<String, ?> internal = Map.of("allOf", List.of(Map.of("allOf", List.of(
+    Map.of("resource.classification", Map.of("equals", "internal"))))));
+permit.conditionSets().create(
+    ConditionSetCreate.builder("internal_documents", "Internal documents")
+        .type(ConditionSetType.RESOURCESET)
+        .resourceId("document")
+        .conditions(internal)
+        .build());
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.model.ConditionSetCreate
+import io.permit.client.model.ConditionSetType
+
+val finance = mapOf("allOf" to listOf(mapOf("allOf" to listOf(
+    mapOf("user.department" to mapOf("equals" to "finance"))))))
+permit.conditionSets().create(
+    ConditionSetCreate.builder("finance_team", "Finance team").conditions(finance).build()
+)
+
+val internal = mapOf("allOf" to listOf(mapOf("allOf" to listOf(
+    mapOf("resource.classification" to mapOf("equals" to "internal"))))))
+permit.conditionSets().create(
+    ConditionSetCreate.builder("internal_documents", "Internal documents")
+        .type(ConditionSetType.RESOURCESET)
+        .resourceId("document")
+        .conditions(internal)
+        .build()
+)
+```
+
+</TabItem>
+</Tabs>
+
+| Field | Required | Description |
+|---|---|---|
+| `ConditionSetCreate.builder(key, name)` | Yes | The key and the display name of the set. A role of the environment can't have the same key. |
+| `type()` | No | `ConditionSetType.USERSET`, which is the default, or `ConditionSetType.RESOURCESET`. |
+| `resourceId()` | For a resource set | The key or ID of the resource. A user set with this field throws an `IllegalArgumentException`. |
+| `conditions()` | Yes, for the API | The conditions. The Permit API answers with status 400 for a set without conditions. |
+| `parentId()` | No | The ID of a set above this one, and not its key. The set then holds only what also matches the parent. |
+
+The attributes `department` and `classification` have to exist on the user and on the resource `document`. See [User attributes and invites](/sdk/java/user/user-attributes-and-invites) and [Create a resource with the Java SDK](/sdk/java/resource/create).
+
+This code then lets the user set read the resource set:
+
+```java
+import io.permit.client.model.ConditionSetRuleCreate;
+import io.permit.client.model.ConditionSetRuleRead;
+import java.util.List;
+
+ConditionSetRuleCreate rule = ConditionSetRuleCreate.builder(
+    "finance_team", "document:read", "internal_documents").build();
+List<ConditionSetRuleRead> created = permit.conditionSetRules().create(rule);
+
+created.forEach(read -> System.out.println(
+    read.userSet() + " gets " + read.permission() + " on " + read.resourceSet()));
+```
+
+```text
+finance_team gets document:read on internal_documents
+```
+
+`permit.conditionSetRules().delete()` takes a `ConditionSetRuleRemove` with the same three values and removes the permission. A PDP can still allow it for a moment after the call returns, until the change reaches it.
+
+:::warning Delete the rules to take access away
+Don't empty the conditions of a user set to take its access away. The Permit API stores conditions that it can't apply, and the PDPs then keep the last conditions that worked, so the users keep their access. Delete the rules of the set instead. `permit.conditionSets().get("finance_team").renderIssue()` names the problem of such a set, and is null when there is none.
+
+In a set that you keep, replace a condition, and don't only remove it. A set with fewer conditions can match more users, and they get its permissions.
+:::
+
+For how ABAC policies work, see [Build an ABAC policy](/how-to/build-policies/abac/building-abac-policy).
+
+### Write URL mapping rules \{#proxy-configs}
+
+[`permit.checkUrl()`](/sdk/java/container-pdp-queries#check-url) finds the action and the resource of a URL in the mapping rules of a proxy config. This code creates a proxy config with one rule:
+
+```java
+import io.permit.client.model.MappingRule;
+import io.permit.client.model.MappingRuleHttpMethod;
+import io.permit.client.model.ProxyConfigCreate;
+import io.permit.client.model.ProxyConfigRead;
+import java.util.List;
+
+String url = "https://api.example.com/documents/{id}";
+MappingRule read =
+    MappingRule.builder(MappingRuleHttpMethod.GET, url, "document").action("read").build();
+
+ProxyConfigRead config = permit.proxyConfigs().create(
+    ProxyConfigCreate.builder("documents-api", "Documents API")
+        .clearSecret()
+        .clearAuthMechanism()
+        .mappingRules(List.of(read))
+        .build());
+
+config.mappingRules().forEach(rule -> System.out.println(rule.httpMethod().value() + " "
+    + rule.url() + " needs " + rule.action() + " on " + rule.resource()));
+```
+
+```text
+get https://api.example.com/documents/{id} needs read on document
+```
+
+- **Missing objects.** If the environment doesn't have the resource or the action of a rule, `create()` also creates it. `update()` doesn't.
+- **Changing rules.** `permit.proxyConfigs().update()` replaces the rule with the same URL and method, and adds a rule that is new. A `MappingRuleUpdate` with `shouldDelete(true)` removes that rule, and all other rules stay.
+- **Regular expressions.** Set `urlType(MappingRuleUrlType.REGEX)` for a rule whose URL is a regular expression. See [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+- **A credential.** The Permit proxy can add a credential to the requests that it forwards. Set `secret()` to `ProxyConfigSecret.bearer(token)`, `basic(user, password)`, or `headers(map)`, and leave out the two `clear` calls. The secret also sets the authentication mechanism.
+
+### Other policy services \{#other-policy-services}
+
+| Service | Objects |
+|---|---|
+| `permit.resourceRoles()` | The roles of a resource, and role derivations, which give users a role through a role on a related resource. |
+| `permit.resourceRelations()` | The relations between resources. |
+| `permit.resourceActions()`, `permit.resourceActionGroups()` | The actions of a resource, and groups of them. |
+| `permit.resourceAttributes()`, [`permit.userAttributes()`](/sdk/java/user/user-attributes-and-invites) | The attributes that conditions use. |
+
+For every method of these services, see [Calls of the Java SDK](/sdk/java/reference-of-calls).
+
+## Exceptions of administration calls \{#errors}
+
+| Exception | Cause |
+|---|---|
+| `NullPointerException`, `IllegalArgumentException` | An argument is null or blank, a key holds a `/`, or a value isn't valid. The SDK sends no request. |
+| `UnauthorizedException` | The Permit API doesn't accept the API key, for example after a rotation. |
+| `ForbiddenException` | The level or the access of the API key is too low, or a [Policy Guard](/sdk/java/early-access#policy-guards) protects the object. |
+| `NotFoundException` | The project, the environment, or the object doesn't exist, or the API key can't read it. |
+| `ConflictException` | An object with the same key exists, or a copy has a conflict. |
+| `ValidationException` | The Permit API doesn't accept a field. `errors()` names the field. |
+| `IllegalStateException` | The call needs an environment, and neither the API key nor the scope has one. |
+
+After a lost connection or a server error, the SDK doesn't repeat most calls that create or change these objects, because the first request may have worked. Read the object before you call the method again. The SDK does repeat reads, deletes, and the calls that are safe to do twice, such as `permit.resources().replace()` and `permit.pdps().refresh()`. See [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries#retries).
+
+## Related pages
+
+- [Bulk operations with the Java SDK](/sdk/java/bulk-operations)
+- [Early access APIs in the Java SDK](/sdk/java/early-access)
+- [Create, copy, and merge environments](/manage-your-account/creating-environments)
+- [Policy life cycle with Permit](/how-to/SDLC/CI-CD)

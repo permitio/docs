@@ -1,0 +1,418 @@
+---
+sidebar_position: 1.09
+title: Query a container PDP with the Python SDK
+sidebar_label: Container PDP queries
+description: "See which Python SDK calls need a container PDP, check access to a URL, find the tenants where a user can act, list local role assignments, and include ABAC rules in queries."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+A container PDP is a policy decision point (PDP) that you run next to your application. It serves every call of the Python SDK, and the Cloud PDP that Permit.io runs serves only a part of them. This reference is for Python developers who choose a PDP for an application, or whose call raised an error that names the container PDP.
+
+## Calls that each PDP serves \{#pdp-support}
+
+Every call in the table goes to the address in `pdp`, and needs an environment API key:
+
+| Method of the client | PDP endpoint | Container PDP | Cloud PDP |
+|---|---|---|---|
+| [`check()`](/sdk/python/permission-checks#check) | `POST /allowed` | Yes | Yes |
+| [`bulk_check()`](/sdk/python/permission-checks#bulk-check), [`filter_objects()`](/sdk/python/permission-checks#filter-objects) | `POST /allowed/bulk` | Yes | Yes |
+| [`get_user_permissions()`](/sdk/python/permission-checks#user-permissions) | `POST /user-permissions` | Yes | Yes |
+| [`authorized_users()`](/sdk/python/permission-checks#authorized-users) | `POST /authorized_users` | Yes | Yes |
+| [`get_user_tenants()`](/sdk/python/permission-checks#user-tenants) | `POST /user-tenants` | Yes | Yes |
+| [`check_url()`](#check-url) | `POST /allowed_url` | Yes | No |
+| [`check_all_tenants()`](#all-tenants-check) | `POST /allowed/all-tenants` | Yes | No |
+| [`pdp_api.role_assignments.list()`](#local-role-assignments) | `GET /local/role_assignments` | Yes | No |
+
+Two more cases need a container PDP:
+
+- **Attribute-based access control (ABAC) policies.** The Cloud PDP ignores ABAC rules, whatever the call, and the reply doesn't say so. See [Include ABAC rules in a query](#abac).
+- **Facts through the PDP.** With `proxy_facts_via_pdp=True`, the calls for users, tenants, role assignments, resource instances, and relationship tuples go to the PDP too. See [Send facts through the PDP](/sdk/python/configuration#facts-via-pdp).
+
+For the other differences, see [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+## Prerequisites
+
+- Python 3.11 or later, and version 4 of the `permit` package. See [Check permissions with the Python SDK (asyncio)](/sdk/python/quickstart-python).
+- Your environment API key. See [Get your API key](/overview/get-api-key).
+- A container PDP that runs with the same API key. See [Run the PDP](/overview/run-pdp).
+
+Some calls need a minimum version of the container:
+
+| Method | PDP version |
+|---|---|
+| `check_url()` | 0.2.19, and 0.8.0 for regex mapping rules |
+| `pdp_api.role_assignments.list()` | 0.3.0 |
+| `authorized_users()` | 0.4.0 |
+
+## Connect the client to a container PDP \{#client}
+
+Pass the address of the container as `pdp`. Without it, the client uses `http://localhost:7766`:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+import asyncio
+
+from permit import Permit
+
+
+async def main() -> None:
+    async with Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766") as permit:
+        if await permit.check("john@permit.io", "read", "document"):
+            print("John can read documents")
+        else:
+            print("John can't read documents")
+
+
+asyncio.run(main())
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit.sync import Permit
+
+
+def main() -> None:
+    with Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766") as permit:
+        if permit.check("john@permit.io", "read", "document"):
+            print("John can read documents")
+        else:
+            print("John can't read documents")
+
+
+main()
+```
+
+</TabItem>
+</Tabs>
+
+Replace `<YOUR_API_KEY>` with your environment API key. When John has a role in the tenant `default` that grants `read` on `document`, the program prints:
+
+```text
+John can read documents
+```
+
+If your application runs in a container too, `localhost` is the container of the application, and not the machine. Use the name of the PDP container in the Docker network, such as `http://permit-pdp:7000`. Port 7766 is the port that the machine publishes, and 7000 is the port inside the network.
+
+The other examples on this page use a client named `permit`. Run the asyncio examples inside an `async` function.
+
+## Check access to a URL \{#check-url}
+
+`permit.check_url()` asks whether a user can send an HTTP request to a URL. The PDP finds the URL mapping rule that matches the method and the URL, and checks the action and the resource of that rule:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+url = "https://app.example.com/documents/report-7"
+
+if await permit.check_url("john@permit.io", "GET", url, "acme-corp"):
+    print("John can send the request")
+else:
+    print("John can't send the request")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+url = "https://app.example.com/documents/report-7"
+
+if permit.check_url("john@permit.io", "GET", url, "acme-corp"):
+    print("John can send the request")
+else:
+    print("John can't send the request")
+```
+
+</TabItem>
+</Tabs>
+
+```text
+John can send the request
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `user` | `str` or `dict` | Required | A user key, or a dictionary with [the fields of a user](/sdk/python/permission-checks#user-fields). |
+| `http_method` | `str` | Required | The HTTP method, such as `"GET"`. |
+| `url` | `str` | Required | The full URL, with the scheme and the host. The SDK doesn't open the URL. |
+| `tenant` | `str` | Required | The tenant key. Your application must then answer with data of this tenant only. |
+| `context` | `dict` or `None` | `None` | Data about the request that only your own policy code can read. |
+
+:::warning `check_url()` checks the resource type and not the object
+The PDP checks the resource type of the mapping rule. The parts of the URL, such as `report-7`, become attributes, and not the key of a resource instance. A role on `document:report-7` therefore doesn't count, and a role in the tenant counts for every document. To decide about one object, call [`permit.check()`](/sdk/python/permission-checks#check) with its key and the tenant of its record.
+:::
+
+`check_url()` returns `True` when a rule matches and the policy allows the action. It returns `False` in these cases, and the result doesn't tell them apart:
+
+- The policy denies the action.
+- No rule matches the URL and the method.
+- The URL has two different values for a query parameter that the rule reads (PDP version 0.9.17 or later).
+- The container has started, and hasn't loaded its policy yet.
+
+Create the rules in the Permit dashboard. See [Simple URL mapping](/how-to/enforce-permissions/url-mapping/url-mapping-check) and [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+
+## Find the tenants where a user can act \{#all-tenants-check}
+
+`permit.check_all_tenants()` checks one action in every tenant of the environment, and returns the tenants that allow it:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+tenants = await permit.check_all_tenants("john@permit.io", "read", "document")
+
+print("John can read documents in", len(tenants), "tenants")
+for tenant in tenants:
+    print(tenant.key)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+tenants = permit.check_all_tenants("john@permit.io", "read", "document")
+
+print("John can read documents in", len(tenants), "tenants")
+for tenant in tenants:
+    print(tenant.key)
+```
+
+</TabItem>
+</Tabs>
+
+For a user who can read documents in two tenants, the code prints:
+
+```text
+John can read documents in 2 tenants
+default
+acme-corp
+```
+
+The parameters are those of [`permit.check()`](/sdk/python/permission-checks#check): `user`, `action`, `resource`, and `context`. Each item of the result has a `key` and `attributes`.
+
+- **The tenant of the resource.** The PDP decides for each tenant, so a tenant in the resource doesn't change the result.
+- **One object.** For a resource instance, the PDP doesn't compare the tenant with the one that the object is stored in. The result can have a tenant that the object isn't in.
+- **An empty list.** No tenant allows the action, or the container hasn't loaded its policy yet.
+- **Cost.** The PDP evaluates the policy once for each tenant, so the call takes longer in an environment with many tenants.
+
+On the Cloud PDP, call `permit.get_user_permissions()` without `tenants` instead. The entries whose key starts with `__tenant:` hold the permissions of the user in each tenant:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+found = await permit.get_user_permissions("john@permit.io")
+
+for name, entry in found.items():
+    if name.startswith("__tenant:") and "document:read" in entry["permissions"]:
+        print(name.removeprefix("__tenant:"))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+found = permit.get_user_permissions("john@permit.io")
+
+for name, entry in found.items():
+    if name.startswith("__tenant:") and "document:read" in entry["permissions"]:
+        print(name.removeprefix("__tenant:"))
+```
+
+</TabItem>
+</Tabs>
+
+```text
+default
+acme-corp
+```
+
+## List role assignments from the PDP \{#local-role-assignments}
+
+`permit.pdp_api.role_assignments.list()` reads one page of the role assignments that the container holds:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+found = await permit.pdp_api.role_assignments.list(
+    user_key="john@permit.io", tenant_key="acme-corp"
+)
+for assignment in found:
+    print(assignment.role, "on", assignment.resource_instance or assignment.tenant)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+found = permit.pdp_api.role_assignments.list(
+    user_key="john@permit.io", tenant_key="acme-corp"
+)
+for assignment in found:
+    print(assignment.role, "on", assignment.resource_instance or assignment.tenant)
+```
+
+</TabItem>
+</Tabs>
+
+For a user with the role `editor` in the tenant and the role `reviewer` on one document, the code prints:
+
+```text
+editor on acme-corp
+reviewer on document:report-7
+```
+
+| Parameter | Type | Default | Finds role assignments |
+|---|---|---|---|
+| `user_key` | `str` or `None` | `None` | Of the user with this key. |
+| `role_key` | `str` or `None` | `None` | Of the role with this key. |
+| `tenant_key` | `str` or `None` | `None` | In the tenant with this key. |
+| `resource_key` | `str` or `None` | `None` | On the objects of this resource type. |
+| `resource_instance_key` | `str` or `None` | `None` | On this object, such as `document:report-7`. |
+| `page` | `int` | `1` | On this page. |
+| `per_page` | `int` | `100` | The number of items on a page, at most 100. |
+
+`None` is no filter, so a call without any filter lists the role assignments of every user. To read more than one page, use the function in [Read every page](/sdk/python/lists-and-pagination#read-every-page).
+
+:::warning A role assignment isn't a decision
+The list doesn't include what a role grants, or roles that a user gets through role derivation. To allow an action, call `permit.check()`.
+:::
+
+The PDP answers from the data that it has loaded, so a role that you assigned a moment ago can be missing. To read the role assignments that Permit stores, call [`permit.api.role_assignments.list()`](/sdk/python/lists-and-pagination#filters). Comparing the two lists shows whether a change reached the PDP.
+
+## Include ABAC rules in a query \{#abac}
+
+`permit.check()`, `permit.bulk_check()`, and the other checks evaluate ABAC rules on a container PDP without a setting. Two queries leave out what only an ABAC rule allows, unless a flag in `context` asks for it:
+
+| Method | Flag in `context` | Also needed |
+|---|---|---|
+| `get_user_permissions()` | `"enable_abac_user_permissions": True` | `resource_types` with each type to evaluate, and `__tenant` to keep the permissions of the roles in tenants |
+| `authorized_users()` | `"enable_abac_authorized_users": True` | |
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+found = await permit.get_user_permissions(
+    "john@permit.io",
+    tenants=["acme-corp"],
+    resource_types=["document", "__tenant"],
+    context={"enable_abac_user_permissions": True},
+)
+for name, entry in found.items():
+    print(name, entry["permissions"])
+
+report = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+flag = {"enable_abac_authorized_users": True}
+readers = await permit.authorized_users("read", report, context=flag)
+print("Users who can read the report:", ", ".join(readers.users))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+found = permit.get_user_permissions(
+    "john@permit.io",
+    tenants=["acme-corp"],
+    resource_types=["document", "__tenant"],
+    context={"enable_abac_user_permissions": True},
+)
+for name, entry in found.items():
+    print(name, entry["permissions"])
+
+report = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+flag = {"enable_abac_authorized_users": True}
+readers = permit.authorized_users("read", report, context=flag)
+print("Users who can read the report:", ", ".join(readers.users))
+```
+
+</TabItem>
+</Tabs>
+
+For roles that give John and Jane access in the tenant, the code prints:
+
+```text
+__tenant:acme-corp ['document:read', 'document:write']
+Users who can read the report: john@permit.io, jane@permit.io
+```
+
+ABAC evaluation needs more resources of the PDP, so set a flag only for the queries that need it. The Cloud PDP accepts the flags and doesn't evaluate the rules.
+
+## A container that hasn't loaded its policy yet \{#not-loaded}
+
+A container PDP that has started needs a moment to load the policy and the data of the environment. Until then, its answers depend on the call:
+
+| Method | Before the policy is loaded |
+|---|---|
+| `check()` | Raises a `PermitConnectionError` that names the status 500. A container older than version 0.9.0 answers `False`. |
+| `bulk_check()`, `filter_objects()` | Raise a `PermitConnectionError`. |
+| `check_url()` | Returns `False`. |
+| `check_all_tenants()`, `get_user_tenants()` | Return an empty list. |
+
+No answer allows an action, so the application stays safe, but users can be denied for a moment. Send traffic to a new container only after its health check answers with status 200. See [Verify the PDP is healthy](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints).
+
+## A container-only call on the Cloud PDP \{#container-pdp-only-error}
+
+The Cloud PDP answers a call that only a container PDP serves with status 404. `check_url()` and `check_all_tenants()` then raise a `PermitConnectionError`, and `pdp_api.role_assignments.list()` raises a `PermitApiError`. The message says that only the container PDP serves this call:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import PermitConnectionError
+
+try:
+    await permit.check_url(
+        "john@permit.io", "GET", "https://app.example.com/documents/report-7", "acme-corp"
+    )
+except PermitConnectionError as error:
+    print("only the container PDP" in str(error))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit import PermitConnectionError
+
+try:
+    permit.check_url(
+        "john@permit.io", "GET", "https://app.example.com/documents/report-7", "acme-corp"
+    )
+except PermitConnectionError as error:
+    print("only the container PDP" in str(error))
+```
+
+</TabItem>
+</Tabs>
+
+```text
+True
+```
+
+The error means a wrong PDP, and not a missing object. Set `pdp` to the address of a container PDP.
+
+These errors can come from the calls on this page:
+
+| Error | Cause |
+|---|---|
+| `PermitConnectionError` | No PDP answers at the address in `pdp`, the PDP doesn't serve the call, or it doesn't accept the API key. Start the container with the API key of the client. |
+| `PermitApiError` | `pdp_api.role_assignments.list()` got an answer with an error status, such as the 404 of the Cloud PDP. |
+| `TypeError`, `ValueError`, `pydantic.ValidationError` | An argument isn't valid. The SDK sends no request. |
+
+A failed call raises an error and returns nothing, so `False` and an empty list are always answers of the PDP. See [Deny access when a check fails](/sdk/python/errors-and-retries#deny-on-failure).
+
+## Next steps
+
+- [Check permissions with the Python SDK](/sdk/python/permission-checks)
+- [Configure the Python SDK](/sdk/python/configuration)
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities)
+- [Troubleshoot the Python SDK](/sdk/python/troubleshooting)

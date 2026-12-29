@@ -1,0 +1,261 @@
+---
+sidebar_position: 15
+title: Troubleshoot the Go SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of an error message or a wrong decision in the Go SDK: no reply from the PDP, status 401 to 500, a check that returns false, and old data."
+---
+
+Find the message or the symptom that you see, with its cause and its fix. This reference is for Go developers whose call to Permit.io returns an error, or whose permission check gives another result than expected. It describes version 2 of the SDK, `github.com/permitio/permit-golang/v2`.
+
+## Find the failing part \{#find-the-cause}
+
+An application talks to two servers: the Permit API, which stores your data, and the policy decision point (PDP), which answers the checks. This program asks both:
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	client, err := permit.New(
+		permit.WithTimeout(5*time.Second),
+		permit.WithRetry(permit.RetryPolicy{}),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+	fmt.Println(client)
+
+	ctx := context.Background()
+	scope, err := client.Scope(ctx)
+	fmt.Println("API:", scope.Environment, err)
+
+	allowed, err := client.Check(ctx, permit.User{Key: "john@permit.io"}, "read",
+		permit.Resource{Type: "document"})
+	fmt.Println("PDP:", allowed, err)
+}
+```
+
+Run it where your application runs, with the same environment variables. When both servers answer, it prints lines like these. The environment is an ID:
+
+```text
+permit.Client{APIKey: "[REDACTED]", APIURL: "https://api.permit.io", PDPURL: "http://localhost:7766", APITimeout: 5s, PDPTimeout: 5s}
+API: 00000000-0000-4000-8000-000000000003 <nil>
+PDP: true <nil>
+```
+
+- **The first line** shows the addresses that the client uses. If they are wrong, look at `PERMIT_PDP_URL` and `PERMIT_API_URL`.
+- **An error in the line `API:`** means that the API key or the way to the Permit API is wrong.
+- **An error in the line `PDP:`** has its explanation in [No reply](#no-reply) or [Error statuses](#statuses).
+- **`PDP: false <nil>`**, and you expected `true`: see [A check returns false](#denied).
+
+To see each request of your application, give the client a logger at the debug level. See [Logging](/sdk/golang/configuration#logging).
+
+## The client can't be created \{#client}
+
+`permit.New()` checks its settings and sends no request. For a setting that can't work, it returns an error that starts with `permit: invalid configuration:` and matches `permit.ErrInvalidConfig`:
+
+| End of the message | Cause and fix |
+|---|---|
+| `no API key; pass WithAPIKey, or set PERMIT_API_KEY` | The environment variable isn't set in this process, or it is empty. A variable in your shell doesn't reach a container or a service that starts on its own. |
+| `WithAPIKey: the API key is empty; ...` | Your code passes an empty string, for example from `os.Getenv()` with a misspelled name. |
+| `the URL must start with http:// or https://` | Write `http://localhost:7766`, and not `localhost:7766`. |
+| `the URL does not parse; ...` | The URL has a space or a line break, or its port isn't a number. |
+| `WithWaitForSync: only the PDP container waits for sync, ...` | Add `permit.WithFactsViaPDP()`. See [Facts through the PDP](/sdk/golang/configuration#facts-via-pdp). |
+| `WithScope: the environment is set and the project is empty; ...` | Give the project and the environment together. |
+
+If a program ignores this error, it goes on with a client that is `nil`, and its first call panics. Return or log the error of `permit.New()`, and stop.
+
+## No reply \{#no-reply}
+
+When no complete reply comes, the error is a `*permit.Error` whose `StatusCode` is `0`. Its text names the call, and ends with the reason:
+
+```text
+permit: is_allowed_allowed_post: POST /allowed: dial tcp 127.0.0.1:7766: connect: connection refused
+```
+
+`POST /allowed` is a check, which goes to the PDP. A route that starts with `/v2/` belongs to the Permit API, and one that starts with `/facts/` goes [through the PDP](/sdk/golang/configuration#facts-via-pdp).
+
+| Text in the message | Cause | Fix |
+|---|---|---|
+| `connect: connection refused` | Nothing listens at this address and port. | Start the PDP, and compare the port with the one that `docker ps` shows. See [Run the PDP](/overview/run-pdp). |
+| `connect: connection refused`, and your application runs in a container | `localhost` is the container of the application. | Use the name of the PDP container in the Docker network and its internal port, such as `http://permit-pdp:7000`. |
+| `no such host` | The host name doesn't exist, or DNS can't find it from this machine. | Check the host name in the URL. |
+| `context deadline exceeded` | The server didn't answer in time. The time is the timeout of the client, or a shorter deadline of your context. | Read the logs of the PDP. See [Timeouts and context deadlines](/sdk/golang/errors-and-retries#deadlines). |
+| `context canceled` | Your code canceled the context of the call. In a web server, that also happens when the caller closes the connection, and when a goroutine outlives its request. | For work that outlives the request, use `context.WithoutCancel(r.Context())` with a timeout of its own. |
+| `certificate signed by unknown authority` | The server has a certificate that this machine doesn't trust. A small image, such as `scratch`, has no certificate authorities. | Copy `ca-certificates.crt` into the image, or pass your own authority. See [Trusted certificates](/sdk/golang/configuration#certificates). |
+| `server gave HTTP response to HTTPS client` | The URL has `https://`, and the server speaks `http`. | Correct the URL. |
+| `EOF` | The server closed the connection without a reply. | Read the logs of the PDP, or of the proxy in front of it. |
+| `invalid header field value for "Authorization"` | The API key has a line break, often from a file. | Remove it with `strings.TrimSpace()`. |
+
+A call that starts after `client.Close()` returns `permit: the client is closed`. Create the client once, and close it only when the program ends.
+
+:::warning No reply is not a denial, and never a permission
+`client.Check()` returns `false` and an error when the PDP can't be reached. Code that logs the error and goes on opens access. See [A failed check is not a denial](/sdk/golang/errors-and-retries#check-errors).
+:::
+
+## Error statuses \{#statuses}
+
+When a server answers with an error, the text has the name of the operation, the route, and the status. After them come the error code and the text of the server, if it sends them:
+
+```text
+permit: get_user: GET /v2/facts/{proj_id}/{env_id}/users/{user_id}: status 404 NOT_FOUND: The requested data could not be found
+```
+
+| Status | Cause | Fix |
+|---|---|---|
+| 401 or 403 from the PDP, with `the PDP may run with an API key other than the client's` | The container runs with the API key of another environment, or with an old one. | Start the container with the API key that the client has. |
+| 401 or 403 from the Permit API | The API doesn't accept the API key, or the key isn't allowed to do this. | Copy the key again. For the calls that need more than an environment API key, see [API key levels](/sdk/golang/environment-administration#api-key-levels). |
+| 404 with `only the PDP container serves this route` | The client uses the Cloud PDP. | Set the PDP URL to a container PDP. See [PDP support](/sdk/golang/container-pdp-queries#pdp-support). |
+| 404 with a code | No object has this key in the environment of the client. | Compare the key and the environment with the Permit dashboard. |
+| 409 | An object with the same key exists. | Read or update that object. For users, call [`client.Users.Sync()`](/sdk/golang/user/SyncUser), which creates or updates. |
+| 422 | A field has a value that the API doesn't accept. | Read `Validation` of the `*permit.Error`, which names each field. See [Validation errors](/sdk/golang/errors-and-retries#validation-errors). |
+| 429 | Too many requests, and the retries didn't help. | Use [bulk methods](/sdk/golang/bulk-operations) in place of a loop. |
+| 500 from a check | A container that has started hasn't loaded its policy yet, or the PDP failed. | Wait for the [health check](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints). If the error stays, read the logs of the container. |
+
+## A check returns false \{#denied}
+
+`false` with a `nil` error is a decision: the PDP got the check, and no rule allows it. This function shows which roles Permit stores for the user, and which permissions the PDP knows:
+
+```go
+func explain(ctx context.Context, client *permit.Client, user string) error {
+	opts := &permit.RoleAssignmentsListOptions{Users: []string{user}}
+	for role, err := range client.RoleAssignments.All(ctx, opts) {
+		if err != nil {
+			return err
+		}
+		fmt.Println("Permit:", role.Role, "in", role.Tenant, role.ResourceInstance)
+	}
+	permissions, err := client.UserPermissions(ctx, permit.User{Key: user})
+	if err != nil {
+		return err
+	}
+	for object, entry := range permissions {
+		fmt.Println("PDP:", object, entry.Permissions)
+	}
+	return nil
+}
+```
+
+For a user with the role `viewer` in the tenant `acme-corp`, it prints:
+
+```text
+Permit: viewer in acme-corp
+PDP: __tenant:acme-corp [document:read]
+```
+
+| What you see | Cause | Fix |
+|---|---|---|
+| No line with `Permit:` | The user has no role, or the role belongs to another user key, such as an email in place of an ID. | [Assign the role](/sdk/golang/user/AssignRole) to the key that your check sends. |
+| A role in another tenant than the check | A check without a `Tenant` asks about the tenant `default`. | Name the tenant: `permit.Resource{Type: "document", Tenant: "acme-corp"}`. |
+| `Permit:` has the role, and `PDP:` has nothing | The PDP doesn't have the change yet, or `WithScope()` names another environment than the one of the PDP. | Wait a few seconds, and run the function again. Then compare the two environments. See [A change has no effect](#old-data). |
+| `PDP:` doesn't have the action | The role doesn't grant it, or the check has another spelling, such as `Read` in place of `read`. | Correct the role in the Policy Editor, or the action in the check. |
+| `PDP:` has the permission, and the check still returns `false` | The check names another resource type, instance, or tenant. | Compare the check with the entry in the audit log. |
+| The permission comes from an attribute rule | The Cloud PDP ignores attribute-based access control (ABAC) rules, and returns no error. | Use a container PDP. See [Container PDP and Cloud PDP](/sdk/golang/configuration#pdp). |
+
+The **Audit Log** screen of the Permit dashboard shows each check with its user, action, resource, tenant, and decision. With [Debug Mode](/how-to/use-audit-logs/debug-mode) on, the entry of a denied check also has a code. Each code has a page with its fix:
+
+| Code | Meaning |
+|---|---|
+| [`user_not_synced`](/how-to/use-audit-logs/errors/user_not_synced) | Permit has no user with this key. |
+| [`no_such_tenant`](/how-to/use-audit-logs/errors/no_such_tenant) | The environment has no tenant with this key. |
+| [`no_such_resource`](/how-to/use-audit-logs/errors/no_such_resource), [`no_such_action`](/how-to/use-audit-logs/errors/no_such_action) | The policy doesn't have this resource type, or the resource doesn't have this action. |
+| [`no_user_roles`](/how-to/use-audit-logs/errors/no_user_roles) | The user has no role. |
+| [`no_role_in_tenant`](/how-to/use-audit-logs/errors/no_role_in_tenant) | The user has a role in another tenant only. |
+| [`no_permission`](/how-to/use-audit-logs/errors/no_permission) | No role of the user grants the action. |
+| [`cloud_pdp_not_supporting_abac`](/how-to/use-audit-logs/errors/cloud_pdp_not_supporting_abac) | The policy has ABAC rules, and the check went to the Cloud PDP. |
+
+If your check isn't in the audit log, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+
+## A check allows too much \{#always-allowed}
+
+| Cause | Fix |
+|---|---|
+| The `Key` of the resource is empty, for example because a variable has no value. The check then asks about the resource type, and not about one object. | Return an error for an empty key before the check. |
+| The `Tenant` of the resource is empty. The check then asks about the default tenant of the client, where the user can have other roles. | Return an error for an empty tenant before the check. |
+| The tenant comes from the request. The PDP doesn't compare it with the tenant of the stored object. | Take the tenant from the record of the object. |
+| The code goes on after an error, or after a denial. | Return in both branches. See [Check permissions in Go web frameworks](/sdk/golang/web-frameworks#authorize). |
+
+## A change has no effect \{#old-data}
+
+You assign a role, and the next check still returns `false`. The Permit API saves the change first, and the PDP gets it a moment later. If your program checks right after a write, send the write through a container PDP and wait for it:
+
+```go
+client, err := permit.New(
+	permit.WithFactsViaPDP(),
+	permit.WithWaitForSync(10*time.Second, permit.WithSyncPolicy(permit.SyncPolicyFail)),
+)
+if err != nil {
+	return err
+}
+defer client.Close()
+
+role := models.UserRoleCreate{Role: "viewer", Tenant: "acme-corp"}
+if _, err := client.Users.AssignRole(ctx, "john@permit.io", role); err != nil {
+	return err
+}
+allowed, err := client.Check(ctx, permit.User{Key: "john@permit.io"}, "read",
+	permit.Resource{Type: "document", Tenant: "acme-corp"})
+if err != nil {
+	return err
+}
+fmt.Println("allowed:", allowed)
+```
+
+The code prints `allowed: true`.
+
+If the PDP doesn't have the change after minutes, its connection to Permit is broken, or the client writes to another environment than the one of the PDP. Read the logs of the container, and compare the scope of the client with the environment of the PDP.
+
+## Mistakes in a call \{#arguments}
+
+These errors match `permit.ErrInvalidConfig`. The SDK sent no request:
+
+| Text in the message | Fix |
+|---|---|
+| `Check: user: the user key is empty` | The request has no signed-in user, or your code reads the wrong field. Answer with status 401 before the check. |
+| `Check: resource: the resource type is empty` | Set `Type` of the `permit.Resource`. |
+| `the path parameter is empty` | The key or the ID that you pass to the call is an empty string. |
+| `the path parameter holds a /, a ?, a #, ...` | Such a key can't be a part of a URL. Pass the ID of the object. |
+| `the instance has no Tenant` | Set `Tenant` in the `models.ResourceInstanceCreate`. |
+| `the operation acts on an environment, and the client's scope has none` | The API key belongs to a project or to the organization. See [API key levels and scope](/sdk/golang/configuration#scope). |
+| `the call waits for sync, which only the PDP container does` | Create the client with `permit.WithFactsViaPDP()`. |
+
+## An unexpected reply \{#unexpected-reply}
+
+`permit: malformed decision` means that something answered with a success status, and its reply isn't a decision. Usually, another program listens at the PDP URL, or a proxy sent a web page. Open the address with `curl` to see what answers, and correct the PDP URL of the client.
+
+## The output shows [REDACTED] \{#redacted}
+
+The SDK hides the secrets that it reads, such as the secret of an API key, when you print them. The value is there, and its method `Value()` returns it. See [Values that the SDK hides](/sdk/golang/users-and-roles#secrets).
+
+## The module doesn't install or build \{#install}
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `no required module provides package github.com/permitio/permit-golang/v2` | The module isn't in your `go.mod`, or only version 1 is. | Run `go get github.com/permitio/permit-golang/v2`. |
+| `import "github.com/permitio/permit-golang" is a program, not an importable package` | The import path has no `/v2`. | Import `github.com/permitio/permit-golang/v2`. The package name is `permit`. |
+| `requires go >= 1.26.0` | Your Go version is too old, and `GOTOOLCHAIN` doesn't allow a download. | Install Go 1.26 or later. |
+| `undefined: permit.NewPermit` | The code is for version 1. | See [Upgrade the Go SDK from v1 to v2](/sdk/golang/upgrade-from-v1). |
+
+## Get help \{#support}
+
+Send these to [Permit support](https://io.permit.io/slack), or add them to an [issue of the Go SDK](https://github.com/permitio/permit-golang/issues):
+
+- The text of the error. It never has your API key. It can repeat a value that you sent, such as an email, so read it before you post it in public.
+- `RequestID` of the `*permit.Error`, if it isn't empty. Permit finds the request by this ID.
+- The output of [the program at the top of this page](#find-the-cause), and the versions of the SDK, of Go, and of the PDP container.
+
+## Related pages
+
+- [Handle errors and retries in the Go SDK](/sdk/golang/errors-and-retries)
+- [Configure the Go SDK](/sdk/golang/configuration)
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

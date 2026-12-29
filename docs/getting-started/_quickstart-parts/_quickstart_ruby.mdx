@@ -1,136 +1,146 @@
 ### Install and initialize the Ruby SDK
 
-Use Ruby 3.3.14 or later, Git, and Bundler. The [RubyGems release of `permit-sdk` 0.0.4](https://rubygems.org/gems/permit-sdk/versions/0.0.4) omits runtime dependencies such as `typhoeus` and can fail to load `Logger` on case-sensitive filesystems. This quickstart uses a [specific Git revision](https://github.com/permitio/permit-ruby/tree/cadcc45672ac6178f0873b44b500397de0569118) that fixes both problems.
+Add the `permit-sdk` gem, create a `Permit::Client` that connects to your PDP, and sync a user. The SDK needs Ruby 3.3 or later.
 
-1. Create a `Gemfile` in your app directory. If your app already uses Bundler, add only the `gem` declaration.
+1. Add the gem to your `Gemfile`:
 
    ```ruby
    source 'https://rubygems.org'
 
-   gem 'permit-sdk', git: 'https://github.com/permitio/permit-ruby.git',
-                     ref: 'cadcc45672ac6178f0873b44b500397de0569118'
+   gem 'permit-sdk', '~> 1.0'
    ```
 
-2. Install the bundle and verify that the SDK loads. The second command prints `http://localhost:7766`, the default PDP URL.
+   Install it with Bundler:
 
    ```bash
    bundle install
-   bundle exec ruby -rpermit -e 'puts Permit::DEFAULT_PDP_URL'
    ```
 
-3. Set `PERMIT_API_KEY` to your environment API key in your server's environment. Load the key when you create a `Permit` client. Run Ruby files with `bundle exec ruby` to use the pinned SDK.
+   Bundler compiles the `json` gem that the SDK uses, so the machine needs a C compiler. In a small Docker image, install one first: the package `build-essential` in `ruby:4.0-slim`, or `build-base` in Alpine Linux.
+
+   If your application uses version 0.0.4 of the gem or a Git revision of the SDK, see [Upgrade the Ruby SDK to version 1](/sdk/ruby/upgrade-to-v1).
+
+2. Set the `PERMIT_API_KEY` environment variable to your environment API key, and create a client:
 
    ```ruby
-   require 'permit'
-   permit = Permit.new(ENV.fetch('PERMIT_API_KEY'))
+   require 'permit-sdk'
+
+   # reads the API key from the PERMIT_API_KEY environment variable
+   permit = Permit::Client.new(pdp_url: 'http://localhost:7766')
    ```
 
-To send checks to the managed Cloud PDP, pass the Cloud PDP URL as the second argument.
+   Create one client for your application. All threads can use it at the same time.
 
-```ruby
-require 'permit'
-permit = Permit.new(ENV.fetch('PERMIT_API_KEY'), 'https://cloudpdp.api.permit.io')
-```
+   | Setting | Description |
+   |---|---|
+   | `api_key:` | Your environment API key. Without this setting, the client reads `PERMIT_API_KEY`. If both are missing, `Permit::Client.new` raises an `ArgumentError`. |
+   | `pdp_url:` | The URL of the PDP that evaluates checks: `http://localhost:7766` for the container PDP, or `https://cloudpdp.api.permit.io` for the Cloud PDP. Without this setting, the client reads `PERMIT_PDP_URL`, and then uses `http://localhost:7766`. |
 
-The Cloud PDP supports RBAC (role-based access control) and ReBAC (relationship-based access control) policies. ABAC (attribute-based access control) checks need a container PDP. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+   For timeouts, retries, and the other settings, see [Configure the Ruby SDK](/sdk/ruby/configuration).
+
+3. Sync a test user and assign a role. Use a test environment with a `document` resource that has a `create` action, and an `admin` role that grants `document:create`. Replace `john@permit.io` with the test user's key.
+
+   ```ruby
+   # creates the user, or updates the user with this key
+   result = permit.users.sync(
+     key: 'john@permit.io',
+     email: 'john@permit.io', # optional
+     first_name: 'John', # optional
+     last_name: 'Smith', # optional
+     # optional: ABAC policies can use the attributes in each check
+     attributes: { age: 20, subscription: 'pro' }
+   )
+   puts result.created? ? 'Created the user' : 'Updated the user'
+
+   # assigns the `admin` role to the user in the `default` tenant
+   permit.users.assign_role(result.user.key, role: 'admin', tenant: 'default')
+   ```
+
+   In your application, call [`permit.users.sync`](/sdk/ruby/user/sync) after you authenticate the user. Assign roles only from trusted application logic.
 
 ### Check permissions with the Ruby SDK
 
-Call `permit.check(user, action, resource)` with an optional fourth argument for context. The SDK returns `true` only when the PDP returns the JSON boolean `true` in `allow`.
+Call `permit.check(user, action, resource)`. The check returns `true` for an allowed action and `false` for a denied action. If the check fails, for example because the PDP can't be reached, it raises a `Permit::Error`.
 
 | Argument | Description |
 |---|---|
-| `user` | The user key as a string, or a hash with `key` and optional `first_name`, `last_name`, `email`, and `attributes`. The user key is typically the user ID from your authentication provider. |
-| `action` | The action key as a string, for example `"create"`. |
-| `resource` | A string such as `"document:report"` for the `report` instance of type `document` in the `default` tenant. A bare string such as `"document"` sets both the type and the instance key to `"document"`. To omit the instance key or choose a tenant, pass a hash with `type`, `tenant`, and optional `key` and `attributes`. |
-| `context` | An optional hash of request data. The default is an empty hash. |
+| `user` | The user key as a string, or a hash with `key` and optional `email`, `first_name`, `last_name`, and `attributes`. The user key is typically the user ID from your authentication provider. |
+| `action` | The action key as a string, for example `'create'`. |
+| `resource` | A resource type such as `'document'`, a resource instance such as `'document:report-7'`, or a hash with `type` and optional `key`, `tenant`, and `attributes`. |
+| `context:` | An optional hash with data about the request, such as an IP address. |
 
-The following examples check whether the user `john@permit.io` can `create` a `document` in the `default` tenant. For a check on a resource type without an instance key, pass the resource as a hash.
+This example checks whether the user you synced can `create` a `document` in the `default` tenant:
 
 ```ruby
-require 'permit'
-permit = Permit.new(ENV.fetch('PERMIT_API_KEY'))
+permitted = permit.check('john@permit.io', 'create', { type: 'document', tenant: 'default' })
 
-permitted = permit.check("john@permit.io", "create", { type: "document", tenant: "default" })
 if permitted
-  puts "john@permit.io is permitted to create a document"
+  puts 'John is PERMITTED to create a document'
 else
-  puts "john@permit.io is not permitted to create a document"
+  puts 'John is NOT PERMITTED to create a document'
 end
 ```
 
-This example passes the user and the resource as hashes:
+After the PDP receives the role assignment, the example prints `John is PERMITTED to create a document`. If you see `John is NOT PERMITTED to create a document`, verify the role and tenant keys, and retry after the PDP syncs.
 
-```ruby
-require 'permit'
-permit = Permit.new(ENV.fetch('PERMIT_API_KEY'))
+Write the braces around a hash. Without them, Ruby takes `type:` and `tenant:` for keywords of `check`, and raises an `ArgumentError`.
 
-user_hash = {"key": "john@permit.io", "first_name": "john", "last_name": "doe", "email": "john@permit.io"}
-resource_hash = {"type": "document", "tenant": "default"}
-permitted = permit.check(user_hash, "create" , resource_hash)
-if permitted
-  puts "john@permit.io is permitted to create a document"
-else
-  puts "john@permit.io is not permitted to create a document"
-end
-```
-
-If `john@permit.io` exists in your environment and has a role that grants `create` on `document`, both examples print `john@permit.io is permitted to create a document`. Otherwise, the examples print `john@permit.io is not permitted to create a document`. To add users and assign roles, see [Sync users](/how-to/sync-users).
-
-:::warning Block the operation when a check fails
-When the PDP returns an HTTP status other than `200`, `permit.check()` raises a `RuntimeError` that names the status code. Network failures and invalid JSON can also raise exceptions. Keep the operation blocked if the check fails.
+:::warning Deny access when a check raises
+Allow the action only when the check returns `true`. If you rescue `Permit::Error`, deny the action. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries#deny-on-failure).
 :::
 
-#### Check a permission in a specific tenant
-
-In a multi-tenant application, pass the tenant key in the `tenant` field of the resource hash, as `resource_hash` does in the hash example. To look up the keys of your tenants, call the [list tenants API](https://api.permit.io/v2/redoc#tag/Tenants/operation/list_tenants). In this example, replace `user`, `action`, `resource`, and `tenant` with a user key, action key, resource key, and tenant key from your environment:
-
-```ruby
-if permit.check("user", "action", { "type": "resource", "tenant": "tenant" })
-  # the policy allows the action in that tenant
-end
-```
+In a multi-tenant application, pass the tenant key in the `tenant` field of the resource. Take the key from the object that you stored, not from the request or a fixed value. To read the keys of your tenants, call `permit.tenants.all`.
 
 :::note Where checks run and where user data is stored
-`permit.check()` sends each check to the PDP URL you configure. A container PDP evaluates checks on your machine, using policy and data that the PDP loads from Permit. Users, roles, and attributes that you create in the dashboard or sync through the Permit API are stored in the Permit control plane.
+`permit.check` sends each check to the PDP URL you configure. A container PDP evaluates checks on your machine, using policy and data that the PDP loads from Permit. Users, roles, and attributes that you sync with `permit.users.sync` are stored in the Permit control plane.
 :::
+
+### Check ABAC permissions with the Ruby SDK
+
+An attribute-based access control (ABAC) policy grants permissions based on user and resource attributes, grouped into user sets and resource sets. See [ABAC policy components](/how-to/build-policies/abac/components). ABAC checks need a container PDP.
+
+To check an ABAC policy, pass a user and a resource with `attributes`. This example assumes that your policy uses the user attribute `department` and the resource attribute `approved`:
+
+```ruby
+user = { key: 'john@permit.io', attributes: { department: 'finance' } }
+document = { type: 'document', tenant: 'default', attributes: { approved: true } }
+
+permitted = permit.check(user, 'create', document)
+```
+
+The attributes count for this check only, and don't change what Permit has stored.
 
 ### Run a full Ruby example app
 
-This single-file WEBrick app listens on port `4000` and runs a permission check on each request. The app uses the default PDP URL, `http://localhost:7766`. The app loads the `json` library, because the response bodies call `to_json` on a hash.
+This WEBrick app listens on port `4000` and runs a permission check on each request.
 
-1. Add WEBrick to the bundle that contains `permit-sdk`.
+1. Add WEBrick to the bundle that contains `permit-sdk`:
 
    ```bash
    bundle add webrick
    ```
 
-2. Save the following code as `app.rb`. Set `PERMIT_API_KEY` in your environment and replace `john@permit.io` with the key of a user in that environment.
+2. Save the following code as `app.rb`. Set `PERMIT_API_KEY` in your environment, and replace `john@permit.io` with the key of a user in that environment. In production, take the user key from the authenticated session.
 
    ```ruby
    require 'json'
+   require 'permit-sdk'
    require 'webrick'
-   require 'permit'
 
-   permit = Permit.new(ENV.fetch('PERMIT_API_KEY'))
-
+   permit = Permit::Client.new(pdp_url: 'http://localhost:7766')
    server = WEBrick::HTTPServer.new(BindAddress: '127.0.0.1', Port: 4000)
 
    server.mount_proc '/' do |_, res|
-     res['Content-Type'] = 'application/json'
+     document = { type: 'document', tenant: 'default' }
+     permitted = permit.check('john@permit.io', 'create', document)
 
-     permitted = permit.check("john@permit.io", "read", { type: "document", tenant: "default" })
-     if permitted
-       res.status = 200
-       res.body = { result: "john@permit.io is PERMITTED to read document!" }.to_json
-       next
-     end
-     res.status = 403
-     res.body = { result: "john@permit.io is NOT PERMITTED to read document" }.to_json
+     # a check that fails raises, and the app returns 500
+     res.status = permitted ? 200 : 403
+     res['Content-Type'] = 'application/json'
+     res.body = JSON.generate(user: 'john@permit.io', permitted: permitted)
    end
 
-   trap 'INT' do server.shutdown end
-
+   trap('INT') { server.shutdown }
    server.start
    ```
 
@@ -142,24 +152,14 @@ This single-file WEBrick app listens on port `4000` and runs a permission check 
 
 4. Open `http://127.0.0.1:4000` in a browser.
 
-If the user's role grants `read` on `document`, the page returns HTTP `200` with this body:
+If the user's role grants `create` on `document`, the page returns HTTP `200` with this body:
 
 ```json
-{"result":"john@permit.io is PERMITTED to read document!"}
+{"user":"john@permit.io","permitted":true}
 ```
 
-Otherwise, the page returns HTTP `403` with `john@permit.io is NOT PERMITTED to read document`. If the page returns `is NOT PERMITTED` and you expect an allow, check that the user has a role that grants `read` on `document`, and that the container PDP runs with an API key from the same environment.
+Otherwise, the page returns HTTP `403` with `"permitted":false`. If you expect an allow, check that the user has a role that grants `create` on `document`, in the environment of your API key.
 
-### Check ABAC permissions with the Ruby SDK
+If the check fails, `permit.check` raises an error, and the page returns HTTP `500`. For example, the container PDP can't be reached, or it runs with another API key than the app.
 
-An attribute-based access control (ABAC) policy grants permissions based on user and resource attributes, grouped into user sets and resource sets. See [ABAC policy components](/how-to/build-policies/abac/components). ABAC checks need a container PDP.
-
-To check an ABAC policy, pass a resource hash with an `attributes` hash. In this example, `user` is a user key or user hash, and `close` and `resource` stand for an action key and a resource key from your environment:
-
-```ruby
-if permit.check(user, 'close', { "type": "resource", "attributes": {"hasApproval": "true"}, "tenant": "default" })
-  # the policy allows the action on a resource that has the attribute values
-end
-```
-
-For more check options, see [Check permissions with permit.check()](/how-to/enforce-permissions/check).
+For more check options, see [Permission checks with the Ruby SDK](/sdk/ruby/permission-checks).

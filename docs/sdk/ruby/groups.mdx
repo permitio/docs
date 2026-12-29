@@ -1,0 +1,268 @@
+---
+sidebar_position: 1.06
+title: Manage user groups with the Ruby SDK
+sidebar_label: Groups
+description: "Create groups with the Ruby SDK, add users, give a group a role on a resource instance, nest groups, and list groups and their members."
+---
+
+`permit.groups` gives a set of users the same access in Permit.io: give a role to a group, and every member of the group has that role, including users you add later. This page is for Ruby developers who manage relationship-based access control (ReBAC) groups from backend code.
+
+A group is a resource instance of a group resource type, in one tenant. Members get the roles of the group through role derivation. [How groups work](/api/rebac/groups#key-features) describes the objects that Permit creates for a group.
+
+## Prerequisites
+
+- Version 1 of the `permit-sdk` gem and an environment API key. See [Configure the Ruby SDK](/sdk/ruby/configuration).
+- A tenant for the group. The examples use the tenant `default`.
+- The users to add to the group. See [Sync a user with the Ruby SDK](/sdk/ruby/user/sync).
+- A resource with a resource role, and an instance of the resource in the tenant of the group. The examples use the resource `document` with the actions `read` and `update`, its role `editor`, which grants both, and the instance `doc-1`. See [Create a resource with the Ruby SDK](/sdk/ruby/resource/create) and [Manage resource instances with the Ruby SDK](/sdk/ruby/resource-instance/resource-instances).
+
+## Create a group, give it a role, and add a user \{#create-group}
+
+This program creates the group `engineering`, gives it the role `editor` on the document `doc-1`, and adds the user `john@permit.io`:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(api_key: '<YOUR_API_KEY>')
+
+permit.groups.create(group_instance_key: 'engineering', group_tenant: 'default')
+
+permit.groups.assign_role_to_group('engineering', role: 'editor', resource: 'document',
+                                                  resource_instance: 'doc-1', tenant: 'default')
+
+group = permit.groups.assign_user_to_group('john@permit.io', 'engineering', tenant: 'default')
+puts "#{group.group_instance_key} has #{group.users.size} user"
+```
+
+Replace `<YOUR_API_KEY>` with your [environment API key](/overview/get-api-key). The program prints:
+
+```text
+engineering has 1 user
+```
+
+`permit.groups.create` takes these fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `group_instance_key` | `String` | Yes | The key of the group, without a resource type, such as `engineering`. |
+| `group_tenant` | `String` | Yes | The key or ID of the tenant that the group belongs to. The tenant must exist. |
+| `group_resource_type_key` | `String` | No | The key of the resource type of the group. The default is `group`. |
+
+If the environment doesn't have the resource type yet, the Permit API creates it. If the type has no role `member`, the API creates that role too, without permissions.
+
+### Check a permission that a group grants \{#check-group-permission}
+
+After the policy decision point (PDP) has the change, a check for the user `john@permit.io`, the action `update`, and the document `doc-1` returns `true`:
+
+```ruby
+if permit.check('john@permit.io', 'update', 'document:doc-1')
+  puts 'John can update the document'
+else
+  puts "John can't update the document"
+end
+```
+
+```text
+John can update the document
+```
+
+The check has to name the document, because the group has the role on that document only. A check of the type `document` alone doesn't use the role of the group.
+
+A user who is in no group with the role gets `false`. When no PDP answers, `permit.check` raises a `Permit::ConnectionError` and never returns `true`. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries#deny-on-failure).
+
+## Name a group in a call \{#group-identifiers}
+
+`permit.groups.create` takes the key alone, and the resource type in a field of its own. The other methods name an existing group with one of these values:
+
+| Value | Example | Finds |
+|---|---|---|
+| Key | `engineering` | A group of the default resource type `group` |
+| Resource type and key | `team:marketing` | A group of any resource type |
+| ID | The `id` that `permit.groups.get` or `permit.groups.list` returns | A group of any resource type |
+
+This code creates the group `marketing` with the resource type `team`, and reads it again:
+
+```ruby
+permit.groups.create(group_instance_key: 'marketing', group_resource_type_key: 'team',
+                     group_tenant: 'default')
+
+group = permit.groups.get('team:marketing')
+puts "#{group.group_resource_type_key}:#{group.group_instance_key} in #{group.group_tenant}"
+```
+
+```text
+team:marketing in default
+```
+
+Four cases need more care:
+
+- **Lists of a group.** The methods for the users, roles, children, and parents of a group take the key, not the ID.
+- **Joining a group.** `group_instance_key` in `join_group` and `leave_group` takes the key alone or the ID, without a resource type.
+- **The key `direct`.** Name such a group as `group:direct` in the four lists.
+- **A key in the form of a UUID.** The API reads it as an ID, so put `group:` in front of it.
+
+## Add and remove users \{#group-users}
+
+`assign_user_to_group` adds a user to a group, and `remove_user_from_group` removes the user. In both, the user comes first and the group second:
+
+```ruby
+permit.groups.assign_user_to_group('jane@permit.io', 'engineering', tenant: 'default')
+permit.groups.remove_user_from_group('jane@permit.io', 'engineering', tenant: 'default')
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `user` | `String` | The key or ID of the user. The user must exist. |
+| `group` | `String` | The group, as in [Name a group in a call](#group-identifiers). |
+| `tenant:` | `String` | The key or ID of the tenant of the group. |
+
+A user who leaves the group loses the roles that come from the group. Removing a user who isn't a member also succeeds. To find out who is still in the group, read [the users of the group](#list-groups).
+
+The PDP gets each change of a group a moment after the call returns. Until then, it can still allow what `remove_user_from_group`, `remove_role_from_group`, `leave_group`, or `delete` took away. The methods of `permit.groups` can't wait for the PDP.
+
+The Permit API requires `tenant:` but doesn't use it: a membership always applies in the tenant of the group.
+
+:::danger Check the tenants of the group and the user in your app
+Permit doesn't check which tenants the user already belongs to. If the admins of a tenant can add users to groups in your app, an admin can add a user of another tenant, or add a user to the group of another tenant. The user then gets every role that the group has. Before you call `assign_user_to_group`, check in your app that the group and the user both belong to the tenant of the admin.
+:::
+
+## Give a group a role and take it away \{#group-roles}
+
+`assign_role_to_group` gives a group a role on one resource instance, and `remove_role_from_group` takes the role away. Both need these four fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `role` | `String` | The key or ID of the role. It has to be a role of the resource in `resource`. |
+| `resource` | `String` | The key or ID of the resource, such as `document`. |
+| `resource_instance` | `String` | The key of the resource instance alone, such as `doc-1`, not its ID. |
+| `tenant` | `String` | The key or ID of the tenant of the group. The role always applies in the tenant of the group. |
+
+```ruby
+permit.groups.remove_role_from_group('engineering', role: 'editor', resource: 'document',
+                                                    resource_instance: 'doc-1',
+                                                    tenant: 'default')
+```
+
+- **A misspelled instance.** If the resource instance doesn't exist, `assign_role_to_group` creates it in the tenant of the group and raises nothing. Check the key if a group has a role that no check finds.
+- **Another tenant.** If the instance belongs to another tenant than the group, the call raises a `Permit::ConflictError`.
+- **A role that the group doesn't have.** `remove_role_from_group` then succeeds or raises a `Permit::NotFoundError`, depending on the roles of other groups. Read the roles of the group when you need to know the result.
+
+## Nest groups \{#nest-groups}
+
+`join_group` gives the members of one group the roles of another group. The first argument is the group that joins, and `group_instance_key:` is the group that it joins. In this example, the members of `backend` get the roles of `engineering`:
+
+```ruby
+permit.groups.create(group_instance_key: 'backend', group_tenant: 'default')
+permit.groups.join_group('backend', group_instance_key: 'engineering')
+```
+
+The members of `engineering` get nothing from `backend`. If you swap the two groups, the members of `engineering` get the roles of `backend` instead.
+
+- **Resource type.** Both groups need the same resource type.
+- **Children and parents.** The Permit API calls `engineering` a child of `backend`, and `backend` a parent of `engineering`.
+- **Joining twice.** The second call raises a `Permit::ConflictError`.
+
+`leave_group` takes the same arguments and ends the relationship. Leaving a group that `backend` hasn't joined also succeeds:
+
+```ruby
+permit.groups.leave_group('backend', group_instance_key: 'engineering')
+```
+
+The call raises a `Permit::NotFoundError` if one of the two groups doesn't exist, or if no group of this resource type has ever joined another one.
+
+## List groups, members, and roles \{#list-groups}
+
+Each list has a method that returns one page and a method that reads every page:
+
+| Returns | One page | Every page | Fields of an item |
+|---|---|---|---|
+| The groups of the environment | `list` | `all` | `id`, `group_instance_key`, `group_resource_type_key`, `group_tenant` |
+| The users of a group | `list_users` | `all_users` | `id`, `key` |
+| The roles of a group | `list_roles` | `all_roles` | `key`, `resource`, `resource_instance` |
+| The groups that a group joined | `list_children` | `all_children` | The same as `list` |
+| The groups that joined a group | `list_parents` | `all_parents` | The same as `list` |
+
+The [Groups API](/api/rebac/groups#groups-api-endpoints) marks the endpoints for the users, roles, children, and parents of a group as early access. These endpoints can change, and the methods of the SDK with them, also in a minor release.
+
+This code prints the groups of the tenant `default`, and then the users and the roles of the group `engineering`:
+
+```ruby
+permit.groups.all(tenant: 'default').each do |group|
+  puts "Group #{group.group_resource_type_key}:#{group.group_instance_key}"
+end
+
+permit.groups.all_users('engineering').each { |user| puts "User #{user.key}" }
+
+permit.groups.all_roles('engineering').each do |role|
+  puts "Role #{role.key} on #{role.resource.key}:#{role.resource_instance.key}"
+end
+```
+
+```text
+Group group:engineering
+User john@permit.io
+Role editor on document:doc-1
+```
+
+- **Filters.** `list` and `all` take `tenant:`, `search:` (a part of the key), and `resource:` (a resource type of groups). With `resource:`, the API answers with status 400 when the type has no role `member`, for example after its last group was deleted.
+- **A group that doesn't exist.** `list_users` and `all_users` then return an empty list and raise nothing. The other three lists raise a `Permit::NotFoundError`.
+- **IDs in the lists of children and parents.** `id` is the ID of the relationship between the two groups. Name a group from these lists by its type and key.
+
+### Review everything that a group can reach \{#review-group-access}
+
+`all_roles` doesn't include the roles of the groups that the group joined, and those roles count for its members too. The relationship tuples of the group show both: each object on which the group has a role, and each group that it joined:
+
+```ruby
+permit.relationship_tuples.all(subject: 'group:engineering').each do |tuple|
+  puts "#{tuple.subject} #{tuple.relation} #{tuple.object_key}"
+end
+```
+
+## Delete a group \{#delete-group}
+
+`permit.groups.delete` deletes a group, and its members lose the roles that they had through the group. The method returns `nil`, and raises a `Permit::NotFoundError` when there is no such group:
+
+```ruby
+begin
+  permit.groups.delete('backend')
+  puts 'Deleted the group'
+rescue Permit::NotFoundError
+  puts 'There is no such group'
+end
+```
+
+:::warning Deleting the last group of a type also deletes the role member
+When no other object of the resource type is left, the Permit API also deletes the role `member` of the type, with every permission that you gave to that role. The next `permit.groups.create` makes the role again, but without permissions.
+:::
+
+## Return values and errors of the group methods \{#return-values-and-errors}
+
+`create`, `assign_user_to_group`, `assign_role_to_group`, and `join_group` return a `Permit::Models::GroupWithMembers`:
+
+| Field | Type | Description |
+|---|---|---|
+| `group_instance_key` | `String` | The key of the group, without its resource type. |
+| `group_resource_type_key` | `String` or `nil` | The key of the resource type of the group. |
+| `group_tenant` | `String` | The tenant of the group. |
+| `users` | `Array<String>` or `nil` | The IDs of the users, not their keys. |
+| `assigned_roles` | `Array<String>` or `nil` | The roles of the group. |
+
+`get` returns a `Permit::Models::GroupRead`, which has the `id` of the group and no users or roles. `remove_user_from_group`, `remove_role_from_group`, `leave_group`, and `delete` return `nil`.
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | A required field is missing, or the first arguments (the group and the user) are blank or hold a `/`. The SDK sends no request. |
+| `Permit::NotFoundError` | The group, user, role, resource, or tenant doesn't exist. |
+| `Permit::ConflictError` | The group exists already, a group joins another one twice, or the resource instance is in another tenant. |
+| `Permit::ValidationError` | The Permit API doesn't accept a field. `errors` names the field. |
+| `Permit::UnauthorizedError`, `Permit::ForbiddenError` | The API key is wrong, or it has no access to the environment. |
+
+After a server error or a lost connection, the SDK doesn't repeat `create` and `join_group`, because the first request may have worked. Read the group before you call the method again. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries#retries).
+
+## Related pages
+
+- [Groups API](/api/rebac/groups)
+- [Assign a resource role to a user with the Ruby SDK](/sdk/ruby/user/assign-resource-role)
+- [Manage resource instances with the Ruby SDK](/sdk/ruby/resource-instance/resource-instances)
+- [Role derivation in ReBAC](/how-to/build-policies/rebac/overview#role-derivation)
+- [Lists and pagination in the Ruby SDK](/sdk/ruby/lists-and-pagination)

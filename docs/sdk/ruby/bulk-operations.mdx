@@ -1,0 +1,336 @@
+---
+sidebar_position: 1.08
+title: Bulk operations with the Ruby SDK
+sidebar_label: Bulk operations
+description: "Create, replace, or delete users, tenants, roles, resource instances, role assignments, and relationship tuples in bulk with the Ruby SDK, and wait for background tasks."
+---
+
+The bulk methods of the Ruby SDK create, replace, or delete many objects in one request to the Permit.io API. This reference is for Ruby developers who sync application data into Permit, for example during a first import. The last section covers background tasks, which the Permit API runs after it answers.
+
+The examples assume an initialized `Permit::Client` named `permit`, as set up in [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby).
+
+## Bulk methods and their limits \{#limits}
+
+| Method | Effect | Returns | Maximum items per call |
+|---|---|---|---|
+| [`permit.users.bulk_create`](#bulk-users) | Creates users. | `nil` | 3,000 |
+| [`permit.users.bulk_replace`](#bulk-users) | Creates users, or updates those that exist. | `nil` | 3,000 |
+| [`permit.users.bulk_delete`](#bulk-users) | Deletes users by key or ID. | `nil` | 3,000 |
+| [`permit.tenants.bulk_create`](#bulk-tenants) | Creates tenants. | `nil` | 2,000 |
+| [`permit.tenants.bulk_delete`](#bulk-tenants) | Deletes tenants with all their data. | `nil` | 2,000 |
+| [`permit.resource_instances.bulk_replace`](#bulk-resource-instances) | Creates resource instances, or replaces their attributes. | `nil` | 3,000 |
+| [`permit.resource_instances.bulk_delete`](#bulk-resource-instances) | Deletes resource instances. | `nil` | 3,000 |
+| [`permit.role_assignments.bulk_assign`](#bulk-role-assignments) | Assigns roles. | A report with `assignments_created` | 2,000 |
+| [`permit.role_assignments.bulk_unassign`](#bulk-role-assignments) | Removes role assignments. | A report with `assignments_removed` | 2,000 |
+| [`permit.relationship_tuples.bulk_create`](#bulk-relationship-tuples) | Creates relationship tuples. | `nil` | 1,000 |
+| [`permit.relationship_tuples.bulk_delete`](#bulk-relationship-tuples) | Deletes relationship tuples. | `nil` | 1,000 |
+| [`permit.roles.bulk_replace`](#bulk-roles) | Creates or replaces roles. | A result with `created` and `updated` | 2,000 |
+
+Each method takes one array. An entry is a hash with the fields of the object, or a model such as `Permit::Models::UserCreate`. The `bulk_delete` methods for users, tenants, and resource instances take an array of strings.
+
+The SDK sends all the entries of a call in one request and doesn't split them. The Permit API rejects the whole request when it holds more entries than the limit, and the call raises a `Permit::ForbiddenError`. The limits come from [Bulk limits](/how-to/bulk-operations#bulk-limits), and bulk calls count toward the [API rate limits](/api/api-with-cli#rate-limiting).
+
+## Split a large set into several calls \{#split-a-large-set}
+
+Use `each_slice` to stay under the limit. This program creates or updates 2,500 users in three requests:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(api_key: '<YOUR_API_KEY>')
+
+users = (1..2500).map { |number| { key: "user-#{number}", email: "user-#{number}@example.com" } }
+
+users.each_slice(1000) do |slice|
+  permit.users.bulk_replace(slice)
+  puts "Replaced #{slice.size} users"
+end
+```
+
+Replace `<YOUR_API_KEY>` with your [environment API key](/overview/get-api-key). The program prints:
+
+```text
+Replaced 1000 users
+Replaced 1000 users
+Replaced 500 users
+```
+
+- **Memory.** `each_slice` also works on a lazy source, such as `find_each` of Active Record, so the program doesn't need to hold every record: `User.find_each.each_slice(1000) { |slice| … }`.
+- **A failure in the middle.** The slices before the failed one are stored. `bulk_replace` is safe to repeat, so run the whole import again.
+- **Time.** A large slice takes longer. If a call raises a `Permit::TimeoutError`, use smaller slices, or a longer time limit: `permit.with_timeout(120).users.bulk_replace(slice)`.
+
+## Bulk users \{#bulk-users}
+
+An entry has the fields of [`permit.users.create`](/sdk/ruby/user/create): `key`, and optionally `email`, `first_name`, `last_name`, `attributes`, and `role_assignments`.
+
+`permit.users.bulk_create` creates users that don't exist. When one of them exists, the call raises a `Permit::ConflictError` and creates none:
+
+```ruby
+begin
+  permit.users.bulk_create(
+    [
+      { key: 'john@permit.io', email: 'john@permit.io',
+        role_assignments: [{ role: 'editor', tenant: 'acme-corp' }] },
+      { key: 'jane@permit.io', email: 'jane@permit.io' }
+    ]
+  )
+  puts 'Created two users'
+rescue Permit::ConflictError
+  puts 'One of the users exists already, so none was created'
+end
+```
+
+`permit.users.bulk_replace` creates the users that the environment doesn't have, and updates the others. Despite its name, the method doesn't clear what an entry leaves out: a stored user keeps those fields, and keeps all roles. An entry with `role_assignments` adds roles and removes none. Each key can occur once in the array:
+
+```ruby
+permit.users.bulk_replace(
+  [
+    { key: 'john@permit.io', first_name: 'John' },
+    { key: 'jane@permit.io', first_name: 'Jane', attributes: { department: 'finance' } }
+  ]
+)
+```
+
+One `bulk_replace` call has two limits: 3,000 users, and 2,000 role assignments in all its entries together. For example, 3,000 users with one role each are over the second limit: the call raises a `Permit::ForbiddenError` and stores nothing. With one role per user, send at most 2,000 users in a call. With two roles per user, send at most 1,000.
+
+`permit.users.bulk_delete` takes keys or IDs, and skips a user that doesn't exist:
+
+```ruby
+permit.users.bulk_delete(['john@permit.io', 'jane@permit.io'])
+```
+
+To sync one user, for example at login, use [`permit.users.sync`](/sdk/ruby/user/sync).
+
+## Bulk tenants \{#bulk-tenants}
+
+`permit.tenants.bulk_create` creates all the tenants or none. `key` and `name` are required, and `description` and `attributes` are optional. The call raises a `Permit::ConflictError` when one of the tenants exists:
+
+```ruby
+permit.tenants.bulk_create(
+  [
+    { key: 'acme-corp', name: 'Acme Corp', attributes: { tier: 'gold' } },
+    { key: 'example-corp', name: 'Example Corp' }
+  ]
+)
+```
+
+`permit.tenants.bulk_delete` takes keys or IDs. When one of them names no tenant, the call raises a `Permit::NotFoundError` and deletes none.
+
+:::danger Deleting a tenant deletes its data
+`permit.tenants.bulk_delete` also deletes the resource instances, role assignments, and relationship tuples of each tenant. The Ruby SDK has no method that restores them.
+:::
+
+```ruby
+permit.tenants.bulk_delete(%w[acme-corp example-corp])
+```
+
+After a server error or a lost connection, the SDK sends the delete again. If the first request deleted the tenants, the second one finds none of them, and the call raises a `Permit::NotFoundError` although the tenants are gone. Read the tenants with `permit.tenants.get` when you need to know.
+
+## Bulk resource instances \{#bulk-resource-instances}
+
+`permit.resource_instances.bulk_replace` creates each instance that the environment doesn't have. `key`, `resource`, and `tenant` are required. For an instance that exists, the call replaces all of its attributes, so name every attribute that the instance keeps. An instance never moves to another tenant:
+
+```ruby
+permit.resource_instances.bulk_replace(
+  [
+    { key: 'budget', resource: 'document', tenant: 'acme-corp' },
+    { key: 'roadmap', resource: 'document', tenant: 'acme-corp',
+      attributes: { classification: 'internal' } }
+  ]
+)
+```
+
+`permit.resource_instances.bulk_delete` names each instance as `<resource>:<key>`. IDs don't work in this call. It skips an instance that doesn't exist, and raises a `Permit::NotFoundError` when the resource type doesn't exist:
+
+```ruby
+permit.resource_instances.bulk_delete(%w[document:budget document:roadmap])
+```
+
+## Bulk role assignments \{#bulk-role-assignments}
+
+`permit.role_assignments.bulk_assign` assigns roles in a tenant or on a resource instance. The report has the number of assignments that are new:
+
+```ruby
+report = permit.role_assignments.bulk_assign(
+  [
+    { user: 'john@permit.io', role: 'admin', tenant: 'acme-corp' },
+    { user: 'jane@permit.io', role: 'editor', tenant: 'acme-corp',
+      resource_instance: 'document:budget' }
+  ],
+  missing_users: 'create'
+)
+
+puts "New role assignments: #{report.assignments_created}"
+```
+
+When neither user has the role yet, the code prints:
+
+```text
+New role assignments: 2
+```
+
+`missing_users:` says what happens to an assignment whose user doesn't exist:
+
+| Value | Effect |
+|---|---|
+| `'fail'` | The call raises a `Permit::NotFoundError` and assigns nothing. This is the default. |
+| `'ignore'` | The Permit API skips the assignment. The call succeeds, and the report doesn't say what was skipped. A resource instance that a skipped assignment names is still created if it doesn't exist. |
+| `'create'` | The Permit API creates the user, and then assigns the role. |
+
+An assignment that exists already isn't an error and doesn't count as new. With `'ignore'`, a count that is lower than the number of entries can mean either.
+
+`permit.role_assignments.bulk_unassign` removes roles. `user`, `role`, and `tenant` are required, and `resource_instance` is needed for a role on one object:
+
+```ruby
+report = permit.role_assignments.bulk_unassign(
+  [
+    { user: 'john@permit.io', role: 'admin', tenant: 'acme-corp' },
+    { user: 'jane@permit.io', role: 'editor', tenant: 'acme-corp',
+      resource_instance: 'document:budget' }
+  ]
+)
+
+puts "Removed role assignments: #{report.assignments_removed}"
+```
+
+```text
+Removed role assignments: 2
+```
+
+The call skips an assignment that doesn't exist. It raises a `Permit::NotFoundError` and removes nothing when a resource instance doesn't exist in the tenant of its entry. Deleting an instance removes the roles on it, so leave out the instances that you deleted.
+
+## Bulk relationship tuples \{#bulk-relationship-tuples}
+
+Relationship tuples link resource instances for relationship-based access control (ReBAC) policies. `permit.relationship_tuples.bulk_create` takes the subject, the relation, and the object of each tuple. The field for the object is named `object_key`. A tuple that exists already stays as it is:
+
+```ruby
+permit.relationship_tuples.bulk_create(
+  [
+    { subject: 'folder:finance', relation: 'parent', object_key: 'document:budget',
+      tenant: 'acme-corp' },
+    { subject: 'folder:finance', relation: 'parent', object_key: 'document:roadmap',
+      tenant: 'acme-corp' }
+  ]
+)
+```
+
+`permit.relationship_tuples.bulk_delete` takes the same three fields, without the tenant. It skips a tuple that doesn't exist between two existing instances, and raises a `Permit::NotFoundError` when one of the instances or the relation doesn't exist:
+
+```ruby
+permit.relationship_tuples.bulk_delete(
+  [
+    { subject: 'folder:finance', relation: 'parent', object_key: 'document:budget' },
+    { subject: 'folder:finance', relation: 'parent', object_key: 'document:roadmap' }
+  ]
+)
+```
+
+For the rules of a tuple, such as when a tenant is required, see [Manage relationship tuples with the Ruby SDK](/sdk/ruby/relationship-tuple/relationship-tuples).
+
+## Create or replace roles in bulk \{#bulk-roles}
+
+`permit.roles.bulk_replace` writes tenant roles and resource roles. `key` and `name` are required:
+
+```ruby
+result = permit.roles.bulk_replace(
+  [
+    { key: 'viewer', name: 'Viewer', permissions: ['document:read'] },
+    { key: 'editor', name: 'Editor', extended_roles: ['viewer'],
+      permissions: ['document:update'] },
+    { key: 'owner', name: 'Owner', resource: 'document', permissions: %w[read update] }
+  ]
+)
+
+puts "Created: #{result.created.join(', ')}"
+puts "Updated: #{result.updated.join(', ')}"
+```
+
+In an environment that has only the role `viewer`, the code prints:
+
+```text
+Created: editor, document#owner
+Updated: viewer
+```
+
+A role with a `resource` is a role of that resource, and its permissions are action keys. In the result, such a role is written as `document#owner`. A role without a `resource` is a tenant role, and its permissions have the form `<resource>:<action>`.
+
+:::warning A replaced role loses what the entry leaves out
+When the role exists, the call removes the description, the attributes, and the permissions to single actions that the entry doesn't name. The role keeps the roles that it extends, its derivations, and its action groups. To add a permission to a role, use [`permit.roles.assign_permissions`](/sdk/ruby/role/assign-permissions).
+:::
+
+## Results and errors of bulk calls \{#results-and-errors}
+
+Most bulk methods return `nil` and report nothing about each entry. To confirm what a call changed, read the objects with a [list method](/sdk/ruby/lists-and-pagination).
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | An entry has no required field, an unknown field, or a `nil` that the field doesn't take. The SDK sends no request. |
+| `Permit::ForbiddenError` | The call has more entries than the limit, the entries of `users.bulk_replace` have more than 2,000 role assignments together, or the API key may not change the environment. |
+| `Permit::ConflictError` | `users.bulk_create` or `tenants.bulk_create` got an object that exists. Or a role assignment names a resource instance of another tenant, in `bulk_assign` or in an entry of `users.bulk_create` or `users.bulk_replace`. |
+| `Permit::NotFoundError` | An entry names an object that doesn't exist, such as the role of an assignment. |
+| `Permit::ValidationError` | The Permit API doesn't accept a field. `errors` names the field. |
+| `Permit::ApiError` with `status` 400 | The array is empty, or a relationship tuple isn't valid, for example because its two objects are in different tenants. |
+
+The SDK sends an empty array as it is, so skip the call when there is nothing to do: `permit.users.bulk_delete(keys) unless keys.empty?`.
+
+When the Permit API refuses a bulk call, for example with status 403, 404, 409, or 422, it stores none of the entries. After a `Permit::ServerError` or a `Permit::ConnectionError`, the API can have stored all of them.
+
+This code shows the message for an entry without its key:
+
+```ruby
+begin
+  permit.users.bulk_replace([{ key: 'john@permit.io' }, { email: 'jane@permit.io' }])
+rescue ArgumentError => e
+  puts e.message
+end
+```
+
+```text
+users[1]: missing keyword: :key
+```
+
+After a server error or a lost connection, the SDK repeats every bulk call except `permit.users.bulk_create` and `permit.tenants.bulk_create`, because the first request may have created the objects. After a repeated `bulk_assign` or `bulk_unassign`, the report doesn't count what an earlier request did. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries#retries).
+
+A policy decision point (PDP) gets bulk changes after the call returns, so a permission check right after a bulk call can miss them, and can still allow what the call took away. Bulk methods can't wait for the PDP. A bulk method on a copy of a service that [`wait_for_sync`](/sdk/ruby/configuration#facts-via-pdp) returned raises a `Permit::StateError`.
+
+## Wait for a background task \{#background-tasks}
+
+Some operations take longer than one request, so the Permit API runs them as [background tasks](/api/background-tasks). These methods of the Ruby SDK return a task:
+
+| Method | Task |
+|---|---|
+| [`permit.environments.start_copy`](/sdk/ruby/environment-administration#copy-an-environment) | Copies an environment. `permit.environments.get_copy_result` reads the task again. |
+| [`permit.policy_guards.associate_project`](/sdk/ruby/early-access#policy-guards) | Applies a Policy Guard to a project. |
+| [`permit.policy_guards.create_rule`](/sdk/ruby/early-access#policy-guards) | Applies a Policy Guard rule to the guarded projects. |
+
+A task has a `status`, a `task_id`, a `result`, and an `error`. `status` is `processing`, `success`, `failure`, or `cancelled`. `wait:` is how long the Permit API holds its answer for the task to end, from 0 to 60 seconds. Without `wait:`, the API answers at once. The wait is added to the time limit of the call.
+
+This code copies the environment `staging` into a new environment, and reads the task until it ends or ten minutes are over:
+
+```ruby
+task = permit.environments.start_copy(
+  'my-project', 'staging',
+  target_environment: { new_environment: { key: 'qa', name: 'QA' } }, wait: 10
+)
+
+20.times do
+  break unless task.status == 'processing'
+
+  task = permit.environments.get_copy_result('my-project', 'staging', task.task_id, wait: 30)
+end
+
+if task.status == 'success'
+  puts 'The copy is done'
+else
+  puts "The copy has the status #{task.status}: #{task.error&.message}"
+end
+```
+
+A task that failed isn't an error of the call: the method raises nothing and returns a task with the status `failure`. Check `status`, and read the cause from `error`.
+
+## Related pages
+
+- [Perform bulk operations with the Permit API](/how-to/bulk-operations)
+- [Lists and pagination in the Ruby SDK](/sdk/ruby/lists-and-pagination)
+- [Sync a user with the Ruby SDK](/sdk/ruby/user/sync)
+- [Administer environments with the Ruby SDK](/sdk/ruby/environment-administration)

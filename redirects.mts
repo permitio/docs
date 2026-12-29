@@ -19,17 +19,27 @@ const redirects: PluginOptions["redirects"] = [
   },
   {
     from: "/reference/sdks/python/sync_resources/",
-    to: "/sdk/python/quickstart_python_sync",
+    to: "/sdk/python/resource/create",
   },
   {
-    from: [
-      "/sdk/python/role/create-role/",
-      "/sdk/python/role/get-role/",
-      "/sdk/python/resource/update-resource/",
-      "/sdk/python/tenant/update-tenant/",
-      "/reference/SDKs/Python/sync_user",
-    ],
-    to: "/sdk/python/usage-example",
+    from: "/sdk/python/role/create-role/",
+    to: "/sdk/python/role/create",
+  },
+  {
+    from: "/sdk/python/role/get-role/",
+    to: "/sdk/python/role/get",
+  },
+  {
+    from: "/sdk/python/resource/update-resource/",
+    to: "/sdk/python/resource/update",
+  },
+  {
+    from: "/sdk/python/tenant/update-tenant/",
+    to: "/sdk/python/tenant/update",
+  },
+  {
+    from: "/reference/SDKs/Python/sync_user",
+    to: "/sdk/python/user/sync",
   },
   {
     from: "/reference/sdks/java/sync_user/",
@@ -42,6 +52,10 @@ const redirects: PluginOptions["redirects"] = [
   {
     from: ["/reference/sdks/dotnet/sync_user/"],
     to: "/sdk/dotnet/user/SyncUser",
+  },
+  {
+    from: "/sdk/ruby/user/sync_user",
+    to: "/sdk/ruby/user/sync",
   },
   {
     from: [

@@ -1,0 +1,857 @@
+---
+sidebar_position: 8
+title: Test your permission checks in Python
+sidebar_label: Testing
+description: "Test Python code that uses the Permit SDK without a real PDP: mocks, a fake client, and a stub PDP, with tests that prove access is denied and that find a missing await."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Your tests can answer permission checks themselves, so they need no Permit.io account, no policy decision point (PDP), and no network. This guide is for Python developers who test an application that uses the `permit` package with pytest or `unittest`.
+
+These tests prove what your code does with a decision. They don't prove that your policy gives the right decision. For that, see [Test authorization policies](/how-to/SDLC/authz-testing).
+
+## Decide what to test \{#what-to-test}
+
+Test three outcomes for each place that protects something:
+
+| Outcome | The test answers with | Your code must |
+|---|---|---|
+| Allowed | `True` | Do the action |
+| Denied | `False` | Not do the action |
+| No decision | A `PermitConnectionError` | Not do the action |
+
+The second test finds a check without `await`, and the third test finds code that opens access when the PDP can't be reached. A test of the first outcome alone passes with both mistakes.
+
+If the tenant comes from a record, also test a record without one. The SDK checks it in the default tenant, where the user can have other roles, so your code has to refuse it.
+
+The examples on this page test this function. It takes the client as an argument, so a test can pass something else:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+# report_access.py
+import logging
+
+from permit import Permit, PermitError
+
+
+async def may_read(permit: Permit, user: str, report: dict) -> bool:
+    """`report` is the stored record. Its tenant never comes from the request of the user."""
+    if not report["tenant"]:
+        return False
+    resource = {"type": "document", "key": report["key"], "tenant": report["tenant"]}
+    try:
+        return await permit.check(user, "read", resource)
+    except PermitError as error:
+        logging.error("No access, because the check failed: %s", error)
+        return False
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+# report_access.py
+import logging
+
+from permit import PermitError
+from permit.sync import Permit
+
+
+def may_read(permit: Permit, user: str, report: dict) -> bool:
+    """`report` is the stored record. Its tenant never comes from the request of the user."""
+    if not report["tenant"]:
+        return False
+    resource = {"type": "document", "key": report["key"], "tenant": report["tenant"]}
+    try:
+        return permit.check(user, "read", resource)
+    except PermitError as error:
+        logging.error("No access, because the check failed: %s", error)
+        return False
+```
+
+</TabItem>
+</Tabs>
+
+## Choose a way to answer checks \{#choose}
+
+| Way | What runs | Use it for |
+|---|---|---|
+| [A mock of the client](#mock) | Your code | Most unit tests |
+| [A fake client](#fake) | Your code | Many tests with the same rules, and web frameworks |
+| [A stub PDP](#stub-pdp) | Your code, the SDK, and HTTP | Error handling, and tests of an application in another process |
+| [A real PDP](#real-pdp) | Everything | Tests of your policy |
+
+## Set up pytest \{#pytest}
+
+The asyncio client needs a plugin that runs `async def` tests. The sync client needs only pytest:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```bash
+pip install pytest pytest-asyncio
+```
+
+```toml
+# pyproject.toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+```
+
+- **`asyncio_mode = "auto"`** runs each `async def` test. Without it, mark each test with `@pytest.mark.asyncio`.
+- **`filterwarnings = ["error"]`** turns each warning into a failed test, also the warning about [a check without `await`](#unawaited).
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```bash
+pip install pytest
+```
+
+```toml
+# pyproject.toml
+[tool.pytest.ini_options]
+filterwarnings = ["error"]
+```
+
+`filterwarnings = ["error"]` turns each warning into a failed test, also the warnings about deprecated methods.
+
+</TabItem>
+</Tabs>
+
+## Use a mock of the client \{#mock}
+
+`create_autospec(Permit, instance=True)` accepts only methods and arguments that the client has:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+# test_report_access.py
+from unittest.mock import create_autospec
+
+import pytest
+from permit import Permit, PermitConnectionError
+
+from report_access import may_read
+
+REPORT = {"key": "report-7", "tenant": "acme-corp"}
+
+
+@pytest.fixture
+def permit():
+    return create_autospec(Permit, instance=True)
+
+
+async def test_allows_a_user_whom_the_pdp_allows(permit):
+    permit.check.return_value = True
+    assert await may_read(permit, "john@permit.io", REPORT) is True
+
+    resource = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+    permit.check.assert_awaited_once_with("john@permit.io", "read", resource)
+
+
+async def test_denies_a_user_whom_the_pdp_denies(permit):
+    permit.check.return_value = False
+    assert await may_read(permit, "jane@permit.io", REPORT) is False
+
+
+async def test_denies_without_a_decision(permit):
+    permit.check.side_effect = PermitConnectionError("the PDP is down")
+    assert await may_read(permit, "john@permit.io", REPORT) is False
+
+
+async def test_denies_a_report_without_a_tenant(permit):
+    permit.check.return_value = True
+    assert await may_read(permit, "john@permit.io", {**REPORT, "tenant": None}) is False
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+# test_report_access.py
+from unittest.mock import create_autospec
+
+import pytest
+from permit import PermitConnectionError
+from permit.sync import Permit
+
+from report_access import may_read
+
+REPORT = {"key": "report-7", "tenant": "acme-corp"}
+
+
+@pytest.fixture
+def permit():
+    return create_autospec(Permit, instance=True)
+
+
+def test_allows_a_user_whom_the_pdp_allows(permit):
+    permit.check.return_value = True
+    assert may_read(permit, "john@permit.io", REPORT) is True
+
+    resource = {"type": "document", "key": "report-7", "tenant": "acme-corp"}
+    permit.check.assert_called_once_with("john@permit.io", "read", resource)
+
+
+def test_denies_a_user_whom_the_pdp_denies(permit):
+    permit.check.return_value = False
+    assert may_read(permit, "jane@permit.io", REPORT) is False
+
+
+def test_denies_without_a_decision(permit):
+    permit.check.side_effect = PermitConnectionError("the PDP is down")
+    assert may_read(permit, "john@permit.io", REPORT) is False
+
+
+def test_denies_a_report_without_a_tenant(permit):
+    permit.check.return_value = True
+    assert may_read(permit, "john@permit.io", {**REPORT, "tenant": None}) is False
+```
+
+</TabItem>
+</Tabs>
+
+`pytest -q` ends with a line like this one:
+
+```text
+4 passed in 0.05s
+```
+
+- **Check the arguments once.** The last line of the first test fails if your code asks about another action or another tenant. Without it, a check of the wrong object passes the test.
+- **Compare with `is True` and `is False`.** A bare `assert` accepts every object that counts as true, such as a coroutine.
+- **Set an answer in each test.** A mock without a `return_value` returns another mock, which counts as true. A forgotten answer then looks like an allowed user.
+- **Don't use a plain `Mock()` or `AsyncMock()`.** It accepts a method that the SDK doesn't have, so the test passes and the application fails.
+- **To see that the third test works,** return `True` from the `except` block for a moment. The test has to fail.
+
+### Mock calls to the Permit API \{#mock-api}
+
+A part of the API, such as `permit.api.users`, is an object of its own. Create its mock from a real client. A client sends nothing until you call a method:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+# test_login.py
+from unittest.mock import create_autospec
+
+from permit import Permit
+
+
+async def log_in(permit: Permit, key: str, first_name: str) -> None:
+    await permit.api.users.sync({"key": key, "first_name": first_name})
+
+
+async def test_login_syncs_the_user():
+    permit = create_autospec(Permit, instance=True)
+    permit.api.users = create_autospec(Permit(token="test").api.users)
+
+    await log_in(permit, "john@permit.io", "John")
+
+    user = {"key": "john@permit.io", "first_name": "John"}
+    permit.api.users.sync.assert_awaited_once_with(user)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+# test_login.py
+from unittest.mock import create_autospec
+
+from permit.sync import Permit
+
+
+def log_in(permit: Permit, key: str, first_name: str) -> None:
+    permit.api.users.sync({"key": key, "first_name": first_name})
+
+
+def test_login_syncs_the_user():
+    permit = create_autospec(Permit, instance=True)
+    permit.api.users = create_autospec(Permit(token="test").api.users)
+
+    log_in(permit, "john@permit.io", "John")
+
+    user = {"key": "john@permit.io", "first_name": "John"}
+    permit.api.users.sync.assert_called_once_with(user)
+```
+
+</TabItem>
+</Tabs>
+
+A mock doesn't check the fields of a dictionary, so it accepts a misspelled field name too. Compare the fields with [the table of user fields](/sdk/python/users-and-roles#fields), or test the call [with an environment for tests](#real-pdp).
+
+## Find a check without await \{#unawaited}
+
+`permit.check()` of the asyncio client returns a coroutine, and a coroutine always counts as true. This function lets every user in:
+
+```python
+# wrong_access.py
+from permit import Permit
+
+
+async def may_read_wrong(permit: Permit, user: str) -> bool:
+    if permit.check(user, "read", "document"):  # Wrong: the await is missing.
+        return True
+    return False
+```
+
+Three tools find the mistake. Use all of them, because each one finds cases that the others miss.
+
+**1. A test with a denied user.** The PDP says no, and the function returns `True`:
+
+```python
+# test_wrong_access.py
+from unittest.mock import create_autospec
+
+from permit import Permit
+
+from wrong_access import may_read_wrong
+
+
+async def test_denies_a_user_whom_the_pdp_denies():
+    permit = create_autospec(Permit, instance=True)
+    permit.check.return_value = False
+    assert await may_read_wrong(permit, "jane@permit.io") is False
+```
+
+```text
+FAILED test_wrong_access.py::test_denies_a_user_whom_the_pdp_denies - assert True is False
+```
+
+**2. Warnings as errors.** Python warns about a coroutine that nobody awaited: `RuntimeWarning: coroutine 'Permit.check' was never awaited`. With `filterwarnings = ["error"]` in the [settings of pytest](#pytest), each test that runs such a line fails, also a test that expects access.
+
+**3. A type checker.** The `permit` package has type hints, so mypy finds the mistake without a test:
+
+```bash
+pip install mypy
+mypy --enable-error-code truthy-bool wrong_access.py
+```
+
+```text
+wrong_access.py:6: error: "check" returns "Coroutine[Any, Any, bool]" which does not implement __bool__ or __len__ so it could always be true in boolean context  [truthy-bool]
+Found 1 error in 1 file (checked 1 source file)
+```
+
+mypy checks only functions with type hints, unless you also set `--check-untyped-defs`. The client in the function needs the type `Permit`.
+
+The sync client has no such mistake, because its methods return the answer itself.
+
+## Use a fake client \{#fake}
+
+A small class with the method `check()` can take the place of the client. This one allows only what a test names, and denies everything else:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+# fake_permit.py
+class FakePermit:
+    """Answers permission checks from a list of (user, action, key, tenant)."""
+
+    def __init__(self, *allowed, error=None):
+        self.allowed = allowed
+        self.error = error
+
+    async def check(self, user, action, resource, context=None):
+        if self.error:
+            raise self.error
+        return (user, action, resource["key"], resource["tenant"]) in self.allowed
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+# fake_permit.py
+class FakePermit:
+    """Answers permission checks from a list of (user, action, key, tenant)."""
+
+    def __init__(self, *allowed, error=None):
+        self.allowed = allowed
+        self.error = error
+
+    def check(self, user, action, resource, context=None):
+        if self.error:
+            raise self.error
+        return (user, action, resource["key"], resource["tenant"]) in self.allowed
+```
+
+</TabItem>
+</Tabs>
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+# test_with_fake.py
+from permit import PermitConnectionError
+
+from fake_permit import FakePermit
+from report_access import may_read
+
+REPORT = {"key": "report-7", "tenant": "acme-corp"}
+
+
+async def test_asks_about_the_report_in_its_tenant():
+    permit = FakePermit(("john@permit.io", "read", "report-7", "acme-corp"))
+
+    assert await may_read(permit, "john@permit.io", REPORT) is True
+    assert await may_read(permit, "jane@permit.io", REPORT) is False
+    assert await may_read(permit, "john@permit.io", {**REPORT, "tenant": "globex"}) is False
+
+
+async def test_denies_without_a_decision():
+    permit = FakePermit(error=PermitConnectionError("the PDP is down"))
+    assert await may_read(permit, "john@permit.io", REPORT) is False
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+# test_with_fake.py
+from permit import PermitConnectionError
+
+from fake_permit import FakePermit
+from report_access import may_read
+
+REPORT = {"key": "report-7", "tenant": "acme-corp"}
+
+
+def test_asks_about_the_report_in_its_tenant():
+    permit = FakePermit(("john@permit.io", "read", "report-7", "acme-corp"))
+
+    assert may_read(permit, "john@permit.io", REPORT) is True
+    assert may_read(permit, "jane@permit.io", REPORT) is False
+    assert may_read(permit, "john@permit.io", {**REPORT, "tenant": "globex"}) is False
+
+
+def test_denies_without_a_decision():
+    permit = FakePermit(error=PermitConnectionError("the PDP is down"))
+    assert may_read(permit, "john@permit.io", REPORT) is False
+```
+
+</TabItem>
+</Tabs>
+
+```text
+2 passed in 0.05s
+```
+
+A check in another tenant is denied, because the rule names the tenant. Nothing compares the fake with the SDK. When you update the package, compare the arguments of `check()` in the fake with [Check access to one resource](/sdk/python/permission-checks#check).
+
+## Test a web app \{#web-apps}
+
+These tests use the apps of [Use the Python SDK with FastAPI, Django, and Flask](/sdk/python/web-frameworks). The apps create the client when Python imports them, so set the environment first. Use an address where no PDP listens, so that a test without an answer gets an error, and not the decision of the PDP on your machine:
+
+```python
+# conftest.py
+import os
+
+os.environ["PERMIT_API_KEY"] = "test"
+os.environ["PERMIT_PDP_URL"] = "http://127.0.0.1:1"
+os.environ["DEMO_PASSWORD"] = "test"
+```
+
+### FastAPI \{#fastapi}
+
+Replace the client in the module that checks, and the login with `dependency_overrides`. The test client of FastAPI needs the package `httpx2`. This test uses the asyncio version of `FakePermit`:
+
+```python
+# test_main.py
+import pytest
+from fastapi.testclient import TestClient
+from permit import PermitConnectionError
+
+import main
+from fake_permit import FakePermit
+from login import current_user
+
+ALLOWED = ("john@permit.io", "read", "report-7", "acme-corp")
+
+
+def status(monkeypatch, permit, user, method="GET"):
+    monkeypatch.setattr(main, "permit", permit)
+    monkeypatch.setitem(main.app.dependency_overrides, current_user, lambda: user)
+    with TestClient(main.app) as client:
+        return client.request(method, "/reports/7").status_code
+
+
+def test_allowed(monkeypatch):
+    assert status(monkeypatch, FakePermit(ALLOWED), "john@permit.io") == 200
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_denied(monkeypatch, method):
+    assert status(monkeypatch, FakePermit(ALLOWED), "jane@permit.io", method) == 403
+
+
+def test_no_decision(monkeypatch):
+    permit = FakePermit(error=PermitConnectionError("the PDP is down"))
+    assert status(monkeypatch, permit, "john@permit.io") == 503
+
+
+def test_nobody_is_logged_in():
+    with TestClient(main.app) as client:
+        assert client.get("/reports/7").status_code == 401
+```
+
+```text
+5 passed in 0.30s
+```
+
+Add each route of the app to `test_denied`. A route without a check then answers 200, and the test fails.
+
+### Flask \{#flask}
+
+The Flask app uses the sync client, so this test needs the sync version of `FakePermit`:
+
+```python
+# test_app.py
+import app as web
+from fake_permit import FakePermit
+from permit import PermitConnectionError
+
+ALLOWED = ("john@permit.io", "read", "report-7", "acme-corp")
+
+
+def status(monkeypatch, permit, user):
+    monkeypatch.setattr(web, "permit", permit)
+    return web.app.test_client().get("/reports/7", auth=(user, "test")).status_code
+
+
+def test_allows_and_denies(monkeypatch):
+    permit = FakePermit(ALLOWED)
+    assert status(monkeypatch, permit, "john@permit.io") == 200
+    assert status(monkeypatch, permit, "jane@permit.io") == 403
+
+
+def test_no_decision(monkeypatch):
+    permit = FakePermit(error=PermitConnectionError("the PDP is down"))
+    assert status(monkeypatch, permit, "john@permit.io") == 503
+
+
+def test_nobody_is_logged_in():
+    assert web.app.test_client().get("/reports/7").status_code == 401
+```
+
+```text
+3 passed in 0.10s
+```
+
+### Django \{#django}
+
+The test runner of Django doesn't read `conftest.py`, so set `PERMIT_API_KEY` in the environment of `manage.py`. Patch the method `check` of the client. `autospec=True` keeps its arguments:
+
+```python
+# reports/tests.py
+from unittest.mock import patch
+
+from django.contrib.auth.models import User
+from django.test import TestCase
+from permit import PermitConnectionError
+
+from reports.models import Report
+
+
+class ShowReportTest(TestCase):
+    def setUp(self):
+        self.report = Report.objects.create(title="Budget", account_key="acme-corp")
+        self.user = User.objects.create_user("john")
+        self.client.force_login(self.user)
+
+    def status(self, **answer):
+        with patch("reports.access.permit.check", autospec=True, **answer) as check:
+            response = self.client.get(f"/reports/{self.report.pk}")
+        resource = {
+            "type": "document",
+            "key": f"report-{self.report.pk}",
+            "tenant": "acme-corp",
+        }
+        check.assert_called_once_with(str(self.user.pk), "read", resource)
+        return response.status_code
+
+    def test_allowed(self):
+        self.assertEqual(self.status(return_value=True), 200)
+
+    def test_denied(self):
+        self.assertEqual(self.status(return_value=False), 403)
+
+    def test_no_decision(self):
+        error = PermitConnectionError("the PDP is down")
+        self.assertEqual(self.status(side_effect=error), 503)
+```
+
+Run the tests from the folder of your project:
+
+```bash
+PERMIT_API_KEY=test python manage.py test reports
+```
+
+## Run a stub PDP \{#stub-pdp}
+
+With a stub PDP, the real client sends real requests. This server uses only the standard library, and answers checks from a list:
+
+```python
+# stub_pdp.py
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# The user, the action, the resource type, and the tenant of each allowed check.
+ALLOWED = {("john@permit.io", "read", "document", "acme-corp")}
+
+
+class StubPDP(BaseHTTPRequestHandler):
+    def do_POST(self):
+        check = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path != "/allowed":
+            self.send_error(500)
+            return
+        resource = check["resource"]
+        asked = (check["user"]["key"], check["action"], resource["type"], resource["tenant"])
+        reply = json.dumps({"allow": asked in ALLOWED}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *args):
+        """Keeps the output of the tests short."""
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("127.0.0.1", 7766), StubPDP).serve_forever()
+```
+
+A fixture starts it on a free port. The last test uses an address for which the stub answers with the status 500, and one where nothing listens:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+# test_with_stub_pdp.py
+import threading
+from http.server import ThreadingHTTPServer
+
+import pytest
+from permit import Permit
+
+from report_access import may_read
+from stub_pdp import StubPDP
+
+REPORT = {"key": "report-7", "tenant": "acme-corp"}
+
+
+@pytest.fixture
+def pdp_url():
+    with ThreadingHTTPServer(("127.0.0.1", 0), StubPDP) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+async def test_allows_and_denies(pdp_url):
+    async with Permit(token="test", pdp=pdp_url) as permit:
+        assert await may_read(permit, "john@permit.io", REPORT) is True
+        assert await may_read(permit, "jane@permit.io", REPORT) is False
+        assert await may_read(permit, "john@permit.io", {**REPORT, "tenant": "globex"}) is False
+
+
+async def test_denies_without_a_decision(pdp_url):
+    for url in (f"{pdp_url}/broken", "http://127.0.0.1:1"):
+        async with Permit(token="test", pdp=url) as permit:
+            assert await may_read(permit, "john@permit.io", REPORT) is False
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+# test_with_stub_pdp.py
+import threading
+from http.server import ThreadingHTTPServer
+
+import pytest
+from permit.sync import Permit
+
+from report_access import may_read
+from stub_pdp import StubPDP
+
+REPORT = {"key": "report-7", "tenant": "acme-corp"}
+
+
+@pytest.fixture
+def pdp_url():
+    with ThreadingHTTPServer(("127.0.0.1", 0), StubPDP) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+def test_allows_and_denies(pdp_url):
+    with Permit(token="test", pdp=pdp_url) as permit:
+        assert may_read(permit, "john@permit.io", REPORT) is True
+        assert may_read(permit, "jane@permit.io", REPORT) is False
+        assert may_read(permit, "john@permit.io", {**REPORT, "tenant": "globex"}) is False
+
+
+def test_denies_without_a_decision(pdp_url):
+    for url in (f"{pdp_url}/broken", "http://127.0.0.1:1"):
+        with Permit(token="test", pdp=url) as permit:
+            assert may_read(permit, "john@permit.io", REPORT) is False
+```
+
+</TabItem>
+</Tabs>
+
+```text
+2 passed in 0.10s
+```
+
+If your tests start the application as a process of its own, run the stub as a process too, and point the application to it:
+
+```bash
+python stub_pdp.py
+```
+
+```bash
+export PERMIT_API_KEY=test
+export PERMIT_PDP_URL=http://127.0.0.1:7766
+```
+
+The stub answers only `permit.check()`, and every other call raises an error. It doesn't look at the API key, so never use it outside of tests.
+
+## Test without pytest \{#unittest}
+
+`unittest` needs no plugin. `IsolatedAsyncioTestCase` runs `async def` tests:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+# test_access_unittest.py
+import unittest
+from unittest.mock import create_autospec
+
+from permit import Permit
+
+from report_access import may_read
+
+REPORT = {"key": "report-7", "tenant": "acme-corp"}
+
+
+class MayReadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_denies_a_user_whom_the_pdp_denies(self):
+        permit = create_autospec(Permit, instance=True)
+        permit.check.return_value = False
+        self.assertIs(await may_read(permit, "jane@permit.io", REPORT), False)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+# test_access_unittest.py
+import unittest
+from unittest.mock import create_autospec
+
+from permit.sync import Permit
+
+from report_access import may_read
+
+REPORT = {"key": "report-7", "tenant": "acme-corp"}
+
+
+class MayReadTest(unittest.TestCase):
+    def test_denies_a_user_whom_the_pdp_denies(self):
+        permit = create_autospec(Permit, instance=True)
+        permit.check.return_value = False
+        self.assertIs(may_read(permit, "jane@permit.io", REPORT), False)
+```
+
+</TabItem>
+</Tabs>
+
+Run it with `python -m unittest test_access_unittest`.
+
+## Test with a real PDP \{#real-pdp}
+
+A test that uses your real policy needs an environment of its own, so that its users and roles don't mix with your other data. Run a container PDP with the API key of that environment, and send the writes of the test through the PDP. A check right after a write then sees it:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+import asyncio
+import os
+
+from permit import Permit
+
+
+async def main() -> None:
+    async with Permit(token=os.environ["PERMIT_API_KEY"], proxy_facts_via_pdp=True) as permit:
+        with permit.wait_for_sync(timeout=10, policy="fail") as synced:
+            await synced.api.users.sync({"key": "test-user"})
+            await synced.api.users.assign_role(
+                {"user": "test-user", "role": "viewer", "tenant": "default"}
+            )
+        if not await permit.check("test-user", "read", "document"):
+            raise SystemExit("A viewer has to read")
+        if await permit.check("test-user", "delete", "document"):
+            raise SystemExit("A viewer must not delete")
+        print("The policy is as expected")
+
+
+asyncio.run(main())
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+import os
+
+from permit.sync import Permit
+
+
+def main() -> None:
+    with Permit(token=os.environ["PERMIT_API_KEY"], proxy_facts_via_pdp=True) as permit:
+        with permit.wait_for_sync(timeout=10, policy="fail") as synced:
+            synced.api.users.sync({"key": "test-user"})
+            synced.api.users.assign_role(
+                {"user": "test-user", "role": "viewer", "tenant": "default"}
+            )
+        if not permit.check("test-user", "read", "document"):
+            raise SystemExit("A viewer has to read")
+        if permit.check("test-user", "delete", "document"):
+            raise SystemExit("A viewer must not delete")
+        print("The policy is as expected")
+
+
+main()
+```
+
+</TabItem>
+</Tabs>
+
+```text
+The policy is as expected
+```
+
+With `policy="fail"`, a write that doesn't reach the PDP in time raises an error, and the test doesn't check old data. See [Send facts through the PDP](/sdk/python/configuration#facts-via-pdp). To create the environment from a script, see [Copy an environment](/sdk/python/environment-administration#copy-an-environment).
+
+## Next steps
+
+- [Use the Python SDK with FastAPI, Django, and Flask](/sdk/python/web-frameworks)
+- [Handle errors and retries in the Python SDK](/sdk/python/errors-and-retries)
+- [Test authorization policies](/how-to/SDLC/authz-testing)
+- [Manage the policy life cycle with CI/CD](/how-to/SDLC/CI-CD)

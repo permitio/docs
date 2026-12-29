@@ -329,7 +329,19 @@ const config: Config = {
     prism: {
       theme: prismTheme,
       darkTheme: prismTheme,
-      additionalLanguages: ["java", "ruby", "csharp", "groovy", "go", "hcl", "php", "bash"],
+      additionalLanguages: [
+        "java",
+        "ruby",
+        "csharp",
+        "groovy",
+        "go",
+        "hcl",
+        "php",
+        "bash",
+        "erlang",
+        "elixir",
+        "cmake",
+      ],
     },
     colorMode: {
       defaultMode: "light",

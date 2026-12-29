@@ -1,0 +1,314 @@
+---
+sidebar_position: 1.05
+title: Manage users and roles with the Node.js SDK
+sidebar_label: Users and roles
+description: "Create tenants, users, roles, and resources from Node.js code, assign roles in a tenant or on one object, and clear or keep a stored value."
+---
+
+The Permit.io Node.js SDK has a group of methods for each part of the Permit API, such as `permit.api.users` and `permit.api.roles`. This page is for Node.js and TypeScript developers who create users, tenants, roles, and resources from code. It describes `permitio` 3.2.0.
+
+The examples assume a `Permit` client named `permit`, as set up in [Check permissions with the Node.js SDK](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+
+| Group | Holds | Pages |
+|---|---|---|
+| `permit.api.users` | The users of your application | [Sync](/sdk/nodejs/user/sync-user), [create](/sdk/nodejs/user/create-user), [get](/sdk/nodejs/user/get-user), [list](/sdk/nodejs/user/list-users), [update](/sdk/nodejs/user/update-user), [delete](/sdk/nodejs/user/delete-user) |
+| `permit.api.tenants` | The customers or teams that users belong to | [Create](/sdk/nodejs/tenant/create-tenant), [get](/sdk/nodejs/tenant/get-tenant), [list](/sdk/nodejs/tenant/list-tenants), [update](/sdk/nodejs/tenant/update-tenant), [delete](/sdk/nodejs/tenant/delete-tenant), [add a user](/sdk/nodejs/tenant/add-tenant-user), [list users](/sdk/nodejs/tenant/list-all-tenant-users), [remove a user](/sdk/nodejs/tenant/remove-tenant-user) |
+| `permit.api.roles` | The roles that apply in a tenant | [Create](/sdk/nodejs/role/create-role), [get](/sdk/nodejs/role/get-role), [list](/sdk/nodejs/role/list-roles), [update](/sdk/nodejs/role/update-role), [change permissions](/sdk/nodejs/role/assign-permissions), [delete](/sdk/nodejs/role/delete-role) |
+| `permit.api.roleAssignments` | Which user has which role, and where | [Assign in a tenant](/sdk/nodejs/role/assign-role), [assign on one object](/sdk/nodejs/role/assign-resource-role), [unassign](/sdk/nodejs/role/unassign-role), [read](/sdk/nodejs/role/get-assigned-roles) |
+| `permit.api.resources` | The types of objects that you protect, with their actions | [Create](/sdk/nodejs/resource/create-resource), [get](/sdk/nodejs/resource/get-resource), [list](/sdk/nodejs/resource/list-resources), [update](/sdk/nodejs/resource/update-resource), [replace](/sdk/nodejs/resource/replace-resource), [delete](/sdk/nodejs/resource/delete-resource) |
+| `permit.api.resourceInstances` | Single objects | [Create](/sdk/nodejs/resource-instance/create-resource-instance), [get](/sdk/nodejs/resource-instance/get-resource-instance), [list](/sdk/nodejs/resource-instance/list-resource-instances), [update](/sdk/nodejs/resource-instance/update-resource-instance), [delete](/sdk/nodejs/resource-instance/delete-resource-instance) |
+| `permit.api.relationshipTuples` | How single objects belong together | [Create](/sdk/nodejs/relationship-tuple/create-relationship-tuple), [list](/sdk/nodejs/relationship-tuple/list-relationship-tuples), [delete](/sdk/nodejs/relationship-tuple/delete-relationship-tuple) |
+| `permit.api.groups` | Groups of users that share roles | [Groups](/sdk/nodejs/groups) |
+
+For every method, see [Reference of calls in the Node.js SDK](/sdk/nodejs/reference-of-calls).
+
+## Assign roles in a tenant \{#roles-in-a-tenant}
+
+Create the tenant once, for example when a customer signs up. Sync the user, and assign a role in the tenant:
+
+```ts
+await permit.api.tenants.create({ key: "acme-corp", name: "Acme Corp" });
+
+await permit.api.users.sync({ key: "john@permit.io", email: "john@permit.io" });
+await permit.api.users.assignRole({
+  user: "john@permit.io",
+  role: "viewer",
+  tenant: "acme-corp",
+});
+
+for (const assignment of await permit.api.users.getAssignedRoles({ user: "john@permit.io" })) {
+  console.log(`${assignment.role} in ${assignment.tenant}`);
+}
+```
+
+In an environment with the role `viewer`, the code prints:
+
+```text
+viewer in acme-corp
+```
+
+- **`tenants.create()`** throws a `PermitApiError` with status 409 if the tenant exists.
+- **`users.sync()`** creates the user, or updates the user with this key. Call it at each sign-in. If the key is an email, as in this example, confirm the email first. Otherwise a visitor can sign up with the email of somebody else, and gets that person's access. See [Sync a user with the Node.js SDK](/sdk/nodejs/user/sync-user).
+- **`users.assignRole()`** succeeds also when the user has the role already. The role, the user, and the tenant must exist. Otherwise the call throws a `PermitApiError` with status 404.
+
+The policy decision point (PDP) gets the role from Permit a moment after `assignRole()` resolves. If your program checks at once, see [See a change in the next check](#read-your-writes).
+
+### Create a tenant only if it doesn't exist \{#create-once}
+
+A sign-up can run twice, for example when a user sends a form again. Treat status 409 as a success:
+
+```ts
+import { PermitApiError } from "permitio";
+
+async function ensureTenant(key: string, name: string) {
+  try {
+    await permit.api.tenants.create({ key, name });
+    return "created";
+  } catch (error) {
+    if (!(error instanceof PermitApiError) || error.status !== 409) throw error;
+    return "exists already";
+  }
+}
+
+console.log(await ensureTenant("acme-corp", "Acme Corp"));
+```
+
+For a tenant that exists, the code prints:
+
+```text
+exists already
+```
+
+:::warning Take the tenant key from your own database
+Status 409 doesn't say who created the tenant. If a visitor can choose the tenant key, the visitor can enter the key of another customer. Code that goes on after `exists already` and assigns a role then gives the visitor access to that customer's tenant.
+:::
+
+### Remove a user \{#remove-a-user}
+
+Choose the call by what the user loses:
+
+| Call | What the user loses |
+|---|---|
+| [`permit.api.users.unassignRole({ user, role, tenant })`](/sdk/nodejs/role/unassign-role) | One role in one tenant. After the last role there, also counting roles on single objects, the user is no longer a member of the tenant. |
+| [`permit.api.tenants.deleteTenantUser(tenant, user)`](/sdk/nodejs/tenant/remove-tenant-user) | The membership in one tenant, with all roles there. A user who is in no other tenant is deleted. |
+| [`permit.api.users.delete(user)`](/sdk/nodejs/user/delete-user) | Everything. The user no longer exists in Permit. |
+
+This code removes the user from the tenant, with all roles there:
+
+```ts
+await permit.api.tenants.deleteTenantUser("acme-corp", "john@permit.io");
+```
+
+Use one of the calls, and not one after the other. When `unassignRole()` has removed the last role in the tenant, `deleteTenantUser()` finds no member and throws a `PermitApiError` with status 404.
+
+The PDP can still allow the user for a moment after each of these calls, until the change reaches it. Only `unassignRole()` can wait for a container PDP.
+
+To assign or remove many roles in one request, use `permit.api.roleAssignments.bulkAssign()` and `bulkUnassign()`. See [Bulk role assignments](/sdk/nodejs/bulk-requests-examples#bulk-role-assignments).
+
+## Assign a role on one object \{#roles-on-objects}
+
+A resource role applies to one resource instance, such as one document, and not to the whole tenant. The resource `document` and its role `editor` must exist:
+
+```ts
+await permit.api.resourceInstances.create({
+  key: "report-9",
+  resource: "document",
+  tenant: "acme-corp",
+});
+const resourceInstance = "document:report-9";
+
+await permit.api.users.assignRole({
+  user: "john@permit.io",
+  role: "editor",
+  resource_instance: resourceInstance,
+  tenant: "acme-corp",
+});
+
+for (const found of await permit.api.roleAssignments.list({ resourceInstance })) {
+  console.log(`${found.user} is ${found.role} of ${found.resource_instance}`);
+}
+```
+
+```text
+john@permit.io is editor of document:report-9
+```
+
+A check has to name the object and its tenant, so that the role counts:
+
+```ts
+const report = { type: "document", key: "report-9", tenant: "acme-corp" };
+
+console.log("John: ", await permit.check("john@permit.io", "write", report));
+console.log("Jane: ", await permit.check("jane@permit.io", "write", report));
+```
+
+For Jane, who has no role that grants `write`, the code prints:
+
+```text
+John:  true
+Jane:  false
+```
+
+To give one role to many users, put them in a [group](/sdk/nodejs/groups). To let a role on a folder reach the documents in it, connect them with [relationship tuples](/sdk/nodejs/relationship-tuple/create-relationship-tuple).
+
+## Create resources and roles \{#resources-and-roles}
+
+You can create resources and roles in the Policy Editor of the Permit dashboard or in code. A permission of a role is a resource and one of its actions:
+
+```ts
+await permit.api.resources.create({
+  key: "invoice",
+  name: "Invoice",
+  actions: { read: {}, pay: {} },
+});
+
+await permit.api.roles.create({
+  key: "accountant",
+  name: "Accountant",
+  permissions: ["invoice:read"],
+});
+const role = await permit.api.roles.assignPermissions("accountant", ["invoice:pay"]);
+
+console.log(role.permissions);
+```
+
+```text
+[ 'invoice:read', 'invoice:pay' ]
+```
+
+| Call | Effect on the permissions of the role |
+|---|---|
+| `permit.api.roles.assignPermissions()` | Adds permissions, and keeps the others. |
+| `permit.api.roles.removePermissions()` | Removes permissions, and keeps the others. |
+| `permit.api.roles.update()` with `permissions` | Replaces all permissions. |
+
+The resource must exist before a role names it. A permission with an unknown resource or action throws a `PermitApiError`.
+
+### Run the setup more than once \{#setup-as-code}
+
+`create()` throws in the second run. For a script that sets up each environment, use the calls that create or replace:
+
+```ts
+await permit.api.resources.replace("invoice", {
+  name: "Invoice",
+  actions: { read: {}, pay: {} },
+});
+
+const result = await permit.api.roles.bulkCreateOrReplace([
+  { key: "accountant", name: "Accountant", permissions: ["invoice:read", "invoice:pay"] },
+  { key: "auditor", name: "Auditor", permissions: ["invoice:read"] },
+]);
+
+console.log("Created:", result.created);
+console.log("Updated:", result.updated);
+```
+
+In an environment that has only the role `accountant`, the code prints:
+
+```text
+Created: [ 'auditor' ]
+Updated: [ 'accountant' ]
+```
+
+:::warning A replace removes what you leave out
+`permit.api.resources.replace()` deletes every action that the definition doesn't name, together with the permissions that use it. If the definition has `attributes`, `roles`, or `relations`, the call also deletes the ones that it doesn't name, [with the data that depends on them](/sdk/nodejs/resource/update-resource#replace-a-collection). When it deletes an attribute, it also deletes the resource sets of this resource that use the attribute, and their rules. `permit.api.roles.bulkCreateOrReplace()` removes the permissions that the entry of a role doesn't name.
+:::
+
+For a complete script, see [Create resources and roles with a Node.js policy script](/sdk/nodejs/sync-policy-script/sync-policy).
+
+## Update, clear, or keep a value \{#clear-a-value}
+
+In an update, a field that you leave out keeps its stored value, and `null` clears it:
+
+```ts
+// Changes the first name, clears the last name, and keeps the email.
+const user = await permit.api.users.update("john@permit.io", {
+  first_name: "Johnny",
+  last_name: null,
+});
+
+console.log(user.first_name, user.last_name, user.email);
+```
+
+```text
+Johnny null john@permit.io
+```
+
+A field that is `undefined` counts as left out. A result can have `null` for a field without a value, so compare with `user.last_name == null`, which is true for `null` and for `undefined`.
+
+### Attributes \{#attributes}
+
+Attributes are a JSON object. To read them with a type, name it in the call:
+
+```ts
+interface Profile {
+  level: number;
+  teams: string[];
+}
+
+const attributes: Profile = { level: 3, teams: ["finance", "audit"] };
+await permit.api.users.sync({ key: "john@permit.io", attributes });
+
+const john = await permit.api.users.get<Profile>("john@permit.io");
+console.log(john.attributes?.level, john.attributes?.teams);
+```
+
+```text
+3 [ 'finance', 'audit' ]
+```
+
+The type is a promise to the compiler. The SDK doesn't compare it with the data.
+
+New attributes in a `sync()` or an `update()` replace all stored attributes, so send every attribute that has to stay. To change one attribute, read the user first:
+
+```ts
+const user = await permit.api.users.get("john@permit.io");
+const changed = await permit.api.users.update("john@permit.io", {
+  attributes: { ...user.attributes, level: 4 },
+});
+
+console.log(changed.attributes);
+```
+
+```text
+{ teams: [ 'finance', 'audit' ], level: 4 }
+```
+
+If two programs do this at the same moment, the second one can overwrite the change of the first. Attributes that attribute-based access control (ABAC) rules read need a definition. See [Manage user attributes and invites](/sdk/nodejs/user/user-attributes-and-invites).
+
+## See a change in the next check \{#read-your-writes}
+
+By default, a write goes to the Permit API, and the PDP gets it a moment later. A client with `proxyFactsViaPdp: true` sends its writes through your container PDP, and some of them wait until the PDP has the change:
+
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit({ pdp: "http://localhost:7766", proxyFactsViaPdp: true });
+
+await permit.api.users
+  .waitForSync(5, "fail")
+  .assignRole({ user: "jane@permit.io", role: "editor", tenant: "acme-corp" });
+
+const report = { type: "document", key: "report-7", tenant: "acme-corp" };
+const allowed = await permit.check("jane@permit.io", "write", report);
+console.log(allowed ? "Jane may write the report" : "No access");
+```
+
+```text
+Jane may write the report
+```
+
+- **`waitForSync(5, "fail")`** waits up to 5 seconds. If the PDP doesn't have the change by then, the call throws a `PermitApiError` with status 424. The role is assigned in any case. With `"ignore"`, the call resolves as if the PDP had the change.
+- **These writes wait:** `create()`, `update()`, `sync()`, `assignRole()`, and `unassignRole()` of `permit.api.users`, `tenants.create()`, `roleAssignments.assign()` and `unassign()`, `resourceInstances.create()` and `update()`, and `relationshipTuples.create()`.
+- **All other writes don't wait**, also after `waitForSync()`. That includes every `delete()`, `tenants.deleteTenantUser()`, and every bulk call.
+- **Several PDPs.** The wait covers only the PDP that got the write.
+
+The Cloud PDP doesn't serve these calls. For the options, see [Constructor options](/sdk/nodejs/configuration#options) and [Local facts uploader](/how-to/manage-data/local-facts-uploader).
+
+## Next steps
+
+- [Sync a user with the Node.js SDK](/sdk/nodejs/user/sync-user).
+- [Lists and pagination in the Node.js SDK](/sdk/nodejs/lists-and-pagination).
+- [Bulk requests with the Node.js SDK](/sdk/nodejs/bulk-requests-examples).
+- [Permission checks with the Node.js SDK](/sdk/nodejs/permission-checks).
+- [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries).

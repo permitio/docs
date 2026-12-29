@@ -1,0 +1,563 @@
+---
+sidebar_position: 8
+title: Test code that uses the Java SDK
+sidebar_label: Testing
+description: "Test your Java or Kotlin code without a real PDP: Mockito and MockK mocks, WireMock replies, a stub PDP, and Spring Boot and Ktor tests that prove access is denied."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Your tests can answer permission checks themselves, so they need no Permit.io account, no policy decision point (PDP), and no network. This guide is for Java and Kotlin developers who test an application that uses the `io.permit:permit-java` SDK with JUnit, Spring Boot, or Ktor.
+
+These tests prove what your code does with a decision. They don't prove that your policy gives the right decision. For that, see [Test authorization policies](/how-to/SDLC/authz-testing).
+
+## Decide what to test \{#what-to-test}
+
+Test these outcomes for each place that protects something:
+
+| Outcome | The test answers with | Your code must |
+|---|---|---|
+| Allowed | `true` | Do the action |
+| Denied | `false` | Not do the action |
+| No decision | A `PermitException`, such as a `PermitConnectionException` | Not do the action |
+| Nobody is logged in | Nothing, because your code must not ask | Not do the action, and send no check |
+
+The test without a decision finds the most dangerous mistake: code that opens access when the PDP can't be reached. The test without a login needs a request, so you find it in the tests for [Spring Boot](#spring-boot) and [Ktor](#ktor).
+
+The examples on this page test this class. It takes the client as an argument, so a test can pass something else:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java title="ReportAccess.java"
+import io.permit.client.*;
+
+public class ReportAccess {
+    private static final System.Logger LOG = System.getLogger("access");
+    private final Permit permit;
+
+    public ReportAccess(Permit permit) {
+        this.permit = permit;
+    }
+
+    /** The report is the stored record, and not a claim of the caller. */
+    public boolean mayRead(String user, Report report) {
+        Resource resource = Resource.of("document", report.key()).inTenant(report.tenant());
+        try {
+            return permit.check(User.of(user), "read", resource);
+        } catch (PermitException e) {
+            LOG.log(System.Logger.Level.ERROR, "No access, because the check failed", e);
+            return false;
+        }
+    }
+
+    public record Report(String key, String tenant) {}
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin title="ReportAccess.kt"
+import io.permit.client.*
+
+data class Report(val key: String, val tenant: String)
+
+class ReportAccess(private val permit: Permit) {
+    private val log = System.getLogger("access")
+
+    /** The report is the stored record, and not a claim of the caller. */
+    fun mayRead(user: String, report: Report): Boolean {
+        val resource = Resource.of("document", report.key).inTenant(report.tenant)
+        return try {
+            permit.check(User.of(user), "read", resource)
+        } catch (e: PermitException) {
+            log.log(System.Logger.Level.ERROR, "No access, because the check failed", e)
+            false
+        }
+    }
+}
+```
+
+</TabItem>
+</Tabs>
+
+## Choose a way to answer checks \{#choose}
+
+| Way | What runs | Use it for |
+|---|---|---|
+| [A mock of the client](#mock) | Your code | Most unit tests |
+| [WireMock](#wiremock) | Your code and the SDK | Error handling, and calls to the Permit API |
+| [A stub PDP](#stub-pdp) | Your code, the SDK, and HTTP | Tests of a whole application in another process |
+
+## Mock the client \{#mock}
+
+`Permit` is a final class, and has no interface. Mockito 5 for Java and MockK for Kotlin mock final classes without more settings.
+
+### Add the test libraries \{#dependencies}
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```kotlin title="build.gradle.kts"
+dependencies {
+    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
+    testImplementation("org.mockito:mockito-core:5.25.0")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
+}
+```
+
+From Java 21 on, the JVM prints a warning when Mockito loads its agent. To set the agent yourself, see the [Mockito documentation](https://javadoc.io/doc/org.mockito/mockito-core/latest/org.mockito/org/mockito/Mockito.html#0.3).
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin title="build.gradle.kts"
+dependencies {
+    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
+    testImplementation("io.mockk:mockk:1.14.13")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
+}
+```
+
+</TabItem>
+</Tabs>
+
+### Test the three answers of a check \{#mock-check}
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java title="ReportAccessTest.java"
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+import io.permit.client.*;
+import org.junit.jupiter.api.Test;
+
+class ReportAccessTest {
+    private static final ReportAccess.Report REPORT =
+        new ReportAccess.Report("report-7", "acme-corp");
+
+    private final Permit permit = mock(Permit.class);
+    private final ReportAccess access = new ReportAccess(permit);
+
+    @Test
+    void allowsAUserWhomThePdpAllows() {
+        Resource resource = Resource.of("document", "report-7").inTenant("acme-corp");
+        when(permit.check(User.of("john@permit.io"), "read", resource)).thenReturn(true);
+        assertTrue(access.mayRead("john@permit.io", REPORT));
+    }
+
+    @Test
+    void deniesAUserWhomThePdpDenies() {
+        when(permit.check(any(), any(), any())).thenReturn(false);
+        assertFalse(access.mayRead("jane@permit.io", REPORT));
+    }
+
+    @Test
+    void deniesWithoutADecision() {
+        PermitException noReply = mock(PermitConnectionException.class);
+        when(permit.check(any(), any(), any())).thenThrow(noReply);
+        assertFalse(access.mayRead("john@permit.io", REPORT));
+    }
+}
+```
+
+- **An answer that you didn't set.** A Mockito mock returns `false` from `check()`, `null` for an object, and an empty list for a list.
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin title="ReportAccessTest.kt"
+import io.mockk.every
+import io.mockk.mockk
+import io.permit.client.*
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+
+class ReportAccessTest {
+    private val report = Report("report-7", "acme-corp")
+    private val permit = mockk<Permit>()
+    private val access = ReportAccess(permit)
+
+    @Test
+    fun `allows a user whom the PDP allows`() {
+        val resource = Resource.of("document", "report-7").inTenant("acme-corp")
+        every { permit.check(User.of("john@permit.io"), "read", resource) } returns true
+        assertTrue(access.mayRead("john@permit.io", report))
+    }
+
+    @Test
+    fun `denies a user whom the PDP denies`() {
+        every { permit.check(any(), any(), any()) } returns false
+        assertFalse(access.mayRead("jane@permit.io", report))
+    }
+
+    @Test
+    fun `denies without a decision`() {
+        val noReply = mockk<PermitConnectionException>(relaxed = true)
+        every { permit.check(any(), any(), any()) } throws noReply
+        assertFalse(access.mayRead("john@permit.io", report))
+    }
+}
+```
+
+- **An answer that you didn't set.** A MockK mock throws a `MockKException`, so the test fails.
+
+</TabItem>
+</Tabs>
+
+- **Check the arguments once.** The first test compares the whole user and the whole resource, because `User` and `Resource` have an `equals()` method. It fails if your code asks about another action or another tenant. With `any()`, a check of the wrong object passes the test.
+- **Mock the exceptions too.** The exceptions of the SDK have no public constructor. A mock of an exception returns null or an empty text from `getMessage()`, so don't test the message with it.
+- **To see that the third test works,** return `true` from the `catch` block for a moment. The test has to fail.
+- **Mock the method with the context.** If your code passes a context to `check()`, it calls a method with four arguments. Set the answer for that one.
+
+### Mock the services \{#mock-services}
+
+A service such as `permit.users()` is an object of its own, so it needs a second mock. This test proves that a login syncs the user:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java title="LoginTest.java"
+import static org.mockito.Mockito.*;
+
+import io.permit.client.*;
+import io.permit.client.model.UserCreate;
+import org.junit.jupiter.api.Test;
+
+class LoginTest {
+    @Test
+    void syncsTheUser() {
+        UsersService users = mock(UsersService.class);
+        Permit permit = mock(Permit.class);
+        when(permit.users()).thenReturn(users);
+
+        UserCreate john = UserCreate.builder("john@permit.io").firstName("John").build();
+        permit.users().sync(john);
+
+        verify(users).sync(UserCreate.builder("john@permit.io").firstName("John").build());
+    }
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin title="LoginTest.kt"
+import io.mockk.*
+import io.permit.client.*
+import io.permit.client.model.UserCreate
+import org.junit.jupiter.api.Test
+
+class LoginTest {
+    @Test
+    fun `syncs the user`() {
+        val users = mockk<UsersService>(relaxed = true)
+        val permit = mockk<Permit>()
+        every { permit.users() } returns users
+
+        val john = UserCreate.builder("john@permit.io").firstName("John").build()
+        permit.users().sync(john)
+
+        verify { users.sync(UserCreate.builder("john@permit.io").firstName("John").build()) }
+    }
+}
+```
+
+</TabItem>
+</Tabs>
+
+In your test, call the method of your application in place of `permit.users().sync(john)`. The models compare by their values, so the `verify` line fails when a field differs.
+
+The objects that the SDK returns, such as `UserRead`, have no public constructor either. If your code reads one, mock it, or let a real client read it from a reply of [WireMock](#wiremock).
+
+## Answer the requests of a real client \{#wiremock}
+
+[WireMock](https://wiremock.org/) starts an HTTP server in the test. The SDK then checks your arguments, sends the request, and reads the reply. `permit.check()` sends `POST /allowed` to the PDP. Add `org.wiremock:wiremock:3.13.3` to your test dependencies:
+
+```java title="ReportAccessHttpTest.java"
+import static com.github.tomakehurst.wiremock.client.WireMock.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.github.tomakehurst.wiremock.http.Fault;
+import com.github.tomakehurst.wiremock.junit5.*;
+import io.permit.client.*;
+import org.junit.jupiter.api.Test;
+
+@WireMockTest
+class ReportAccessHttpTest {
+    private static boolean johnMayRead(WireMockRuntimeInfo pdp) {
+        try (Permit permit = Permit.builder().apiKey("test").pdpUrl(pdp.getHttpBaseUrl())
+                .retry(RetryPolicy.none()).build()) {
+            return new ReportAccess(permit)
+                .mayRead("john@permit.io", new ReportAccess.Report("report-7", "acme-corp"));
+        }
+    }
+
+    @Test
+    void asksAboutTheTenantOfTheReport(WireMockRuntimeInfo pdp) {
+        stubFor(post("/allowed").willReturn(okJson("{\"allow\": false}")));
+        stubFor(post("/allowed")
+            .withRequestBody(matchingJsonPath("$.resource.tenant", equalTo("acme-corp")))
+            .willReturn(okJson("{\"allow\": true}")));
+        assertTrue(johnMayRead(pdp));
+    }
+
+    @Test
+    void deniesWhenThePdpFails(WireMockRuntimeInfo pdp) {
+        stubFor(post("/allowed").willReturn(serverError()));
+        assertFalse(johnMayRead(pdp));
+        stubFor(post("/allowed")
+            .willReturn(aResponse().withFault(Fault.CONNECTION_RESET_BY_PEER)));
+        assertFalse(johnMayRead(pdp));
+    }
+}
+```
+
+- **Set `RetryPolicy.none()`.** Otherwise the client sends a failed check again, up to three times, and waits between the attempts.
+- **The last stub wins.** WireMock looks at the stubs from the last one to the first one, so the first stub answers every check that the second one doesn't match.
+
+### Answer calls to the Permit API \{#wiremock-api}
+
+Set `apiUrl()` to the address of WireMock, and give the client a `scope()`. Without the scope, the client first asks the Permit API for the project and the environment of the API key, and the test needs a stub for that too:
+
+```java title="RemoveUserTest.java"
+import static com.github.tomakehurst.wiremock.client.WireMock.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.github.tomakehurst.wiremock.junit5.*;
+import io.permit.client.*;
+import org.junit.jupiter.api.Test;
+
+@WireMockTest
+class RemoveUserTest {
+    @Test
+    void reportsAUserWhoDoesNotExist(WireMockRuntimeInfo api) {
+        stubFor(delete("/v2/facts/shop/test/users/jane")
+            .willReturn(jsonResponse("{\"error_code\": \"NOT_FOUND\"}", 404)));
+
+        try (Permit permit = Permit.builder().apiKey("test").scope("shop", "test")
+                .apiUrl(api.getHttpBaseUrl()).build()) {
+            NotFoundException e =
+                assertThrows(NotFoundException.class, () -> permit.users().delete("jane"));
+            assertEquals("NOT_FOUND", e.code());
+        }
+    }
+}
+```
+
+A reply with an object needs every required field of the object, and the client throws an `UnexpectedResponseException` for a reply without them. For the paths and the replies, see the [Permit API reference](https://api.permit.io/v2/redoc).
+
+## Run a stub PDP \{#stub-pdp}
+
+If your tests start the application as a process of its own, a mock can't reach it. The standalone version of WireMock answers checks from a file. This file allows John to `read` the documents of the tenant `acme-corp`, and denies every other check:
+
+```json title="stub-pdp/mappings/checks.json"
+{
+  "mappings": [
+    {
+      "priority": 1,
+      "request": {
+        "method": "POST",
+        "url": "/allowed",
+        "bodyPatterns": [{
+          "equalToJson": {
+            "user": { "key": "john@permit.io" },
+            "action": "read",
+            "resource": { "type": "document", "tenant": "acme-corp" }
+          },
+          "ignoreExtraElements": true
+        }]
+      },
+      "response": { "jsonBody": { "allow": true } }
+    },
+    {
+      "priority": 10,
+      "request": { "method": "POST", "url": "/allowed" },
+      "response": { "jsonBody": { "allow": false } }
+    }
+  ]
+}
+```
+
+Download the [standalone JAR](https://repo1.maven.org/maven2/org/wiremock/wiremock-standalone/3.13.3/wiremock-standalone-3.13.3.jar), start it, and point your application to it:
+
+```bash
+java -jar wiremock-standalone-3.13.3.jar \
+  --port 7766 --bind-address 127.0.0.1 --root-dir stub-pdp
+```
+
+```bash
+export PERMIT_API_KEY=test
+export PERMIT_PDP_URL=http://127.0.0.1:7766
+```
+
+The second mapping denies everything that the first one doesn't name, also the same check in another tenant. The stub answers only `permit.check()`, and every other call throws a `NotFoundException`. It doesn't look at the API key, so never use it outside of tests.
+
+## Test a Spring Boot application \{#spring-boot}
+
+`@MockitoBean` replaces the `Permit` bean of the application with a mock. The bean method doesn't run, so the test needs no API key. This test is for the controller of [Check permissions with Spring Security](/sdk/java/web-frameworks#spring-boot), and needs the starters `spring-boot-starter-webmvc-test` and `spring-boot-starter-security-test`:
+
+```java title="DocumentControllerTest.java"
+package com.example.documents;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+import io.permit.client.*;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.security.test.context.support.*;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.assertj.MockMvcTester;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@WithMockUser("john@permit.io")
+class DocumentControllerTest {
+    @Autowired private MockMvcTester web;
+    @MockitoBean private Permit permit;
+
+    @Test
+    void showsTheDocumentToAUserWithThePermission() {
+        Resource report = Resource.of("document", "report-7").inTenant("acme-corp");
+        when(permit.check(User.of("john@permit.io"), "read", report)).thenReturn(true);
+        assertThat(web.get().uri("/documents/report-7"))
+            .hasStatus(200).hasBodyTextEqualTo("Report 7");
+    }
+
+    @Test
+    void answers403WithoutThePermission() {
+        assertThat(web.get().uri("/documents/report-7")).hasStatus(403);
+    }
+
+    @Test
+    void answers503WithoutADecision() {
+        PermitException noReply = mock(PermitConnectionException.class);
+        when(permit.check(any(), any(), any())).thenThrow(noReply);
+        assertThat(web.get().uri("/documents/report-7")).hasStatus(503);
+    }
+
+    @Test
+    @WithAnonymousUser
+    void answers401WithoutALogin() {
+        assertThat(web.get().uri("/documents/report-7")).hasStatus(401);
+        verifyNoInteractions(permit);
+    }
+}
+```
+
+- **Use the real security configuration.** `@SpringBootTest` loads your `SecurityConfiguration`, so the test fails if `@EnableMethodSecurity` is missing.
+- **Write the test with status 403 for each method of each controller.** It finds a method without `@PreAuthorize`.
+- **Requests that change data.** A `POST`, `PUT`, or `DELETE` in a test needs a token against cross-site request forgery (CSRF): `web.delete().uri("/documents/report-7").with(csrf())`. Without it, Spring Security refuses the request before your check runs, and the test proves nothing about the check.
+
+## Test a Ktor application \{#ktor}
+
+`testApplication` runs the routes without a server. This test is for the routes of [Check permissions in Ktor](/sdk/java/web-frameworks#ktor), and needs the artifact `ktor-server-test-host`:
+
+```kotlin title="DocumentsTest.kt"
+package com.example.documents
+
+import io.ktor.client.request.*
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.install
+import io.ktor.server.auth.*
+import io.ktor.server.testing.testApplication
+import io.mockk.*
+import io.permit.client.*
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Test
+
+class DocumentsTest {
+    private val permit = mockk<Permit>()
+
+    private fun answers(status: HttpStatusCode, user: String? = "john@permit.io") = testApplication {
+        application {
+            install(Authentication) { basic { validate { UserIdPrincipal(it.name) } } }
+            documents(permit) { id -> Document(id, "acme-corp", "Report 7") }
+        }
+        val reply = client.get("/documents/report-7") { user?.let { basicAuth(it, "any") } }
+        assertEquals(status, reply.status)
+    }
+
+    @Test
+    fun `shows the document to a user with the permission`() {
+        val report = Resource.of("document", "report-7").inTenant("acme-corp")
+        every { permit.check(User.of("john@permit.io"), "read", report) } returns true
+        answers(HttpStatusCode.OK)
+    }
+
+    @Test
+    fun `answers 403 without the permission`() {
+        every { permit.check(any(), any(), any()) } returns false
+        answers(HttpStatusCode.Forbidden)
+    }
+
+    @Test
+    fun `answers 503 without a decision`() {
+        val noReply = mockk<PermitConnectionException>(relaxed = true)
+        every { permit.check(any(), any(), any()) } throws noReply
+        answers(HttpStatusCode.ServiceUnavailable)
+    }
+
+    @Test
+    fun `answers 401 without a login`() {
+        answers(HttpStatusCode.Unauthorized, user = null)
+        verify { permit wasNot Called }
+    }
+}
+```
+
+## Test with a real PDP \{#real-pdp}
+
+A test that uses your real policy needs an environment of its own, so that its users and roles don't mix with your other data. Run a container PDP with the API key of that environment, and send the writes of the test through the PDP. A check right after a write then sees it:
+
+```java
+import io.permit.client.*;
+import io.permit.client.model.*;
+import java.time.Duration;
+
+try (Permit permit = Permit.builder()
+        .factsViaPdp(true)
+        .waitForSync(Duration.ofSeconds(10), SyncPolicy.FAIL)
+        .build()) {
+    User user = User.of("test-user");
+    Resource document = Resource.of("document").inTenant("default");
+
+    permit.users().sync(UserCreate.builder("test-user").build());
+    permit.users().assignRole(
+        "test-user", UserRoleCreate.builder("viewer").tenant("default").build());
+
+    if (!permit.check(user, "read", document)) throw new AssertionError("A viewer can't read");
+    if (permit.check(user, "delete", document)) throw new AssertionError("A viewer can delete");
+    System.out.println("The policy is as expected");
+}
+```
+
+```text
+The policy is as expected
+```
+
+With `SyncPolicy.FAIL`, a write that doesn't reach the PDP in time throws an exception, and the test doesn't check old data. See [Facts through the PDP](/sdk/java/configuration#facts-via-pdp). To create the environment from a program, see [Copy an environment](/sdk/java/environment-administration#copy-an-environment).
+
+## Next steps
+
+- [Check permissions in Spring Boot, Ktor, and servlet apps](/sdk/java/web-frameworks)
+- [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries)
+- [Test authorization policies](/how-to/SDLC/authz-testing)
+- [Manage the policy life cycle with CI/CD](/how-to/SDLC/CI-CD)

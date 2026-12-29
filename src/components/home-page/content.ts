@@ -80,8 +80,14 @@ export const homeSdks: readonly SdkItem[] = [
   {
     name: "Java",
     registry: "Maven",
-    pkg: "io.permit:permit-sdk-java",
+    pkg: "io.permit:permit-java",
     href: "/sdk/java/quickstart-java",
+  },
+  {
+    name: "Kotlin",
+    registry: "Maven (Java SDK)",
+    pkg: "io.permit:permit-java",
+    href: "/sdk/kotlin/quickstart-kotlin",
   },
   { name: ".NET", registry: "NuGet", pkg: "Permit", href: "/sdk/dotnet/quickstart-dotnet" },
   {
@@ -90,13 +96,20 @@ export const homeSdks: readonly SdkItem[] = [
     pkg: "github.com/permitio/permit-golang/v2",
     href: "/sdk/golang/quickstart-golang",
   },
-  { name: "Ruby", registry: "Bundler (Git)", pkg: "permit-sdk", href: "/sdk/ruby/quickstart-ruby" },
+  { name: "Ruby", registry: "RubyGems", pkg: "permit-sdk", href: "/sdk/ruby/quickstart-ruby" },
   {
     name: "PHP",
     registry: "Composer",
     pkg: "permitio/permit-php",
     href: "/sdk/php/quickstart-php",
   },
+  {
+    name: "Erlang",
+    registry: "Hex",
+    pkg: "permitio",
+    href: "/sdk/erlang/quickstart-erlang",
+  },
+  { name: "C++", registry: "CMake", pkg: "permit-cpp", href: "/sdk/cpp/quickstart-cpp" },
   {
     name: "Terraform",
     registry: "Terraform provider",

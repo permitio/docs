@@ -1,0 +1,336 @@
+---
+sidebar_position: 1.12
+title: Early access APIs in the C++ SDK
+sidebar_label: Early access APIs
+description: "Use the early access APIs of Permit from C++: access requests, operation approvals, Permit Elements configurations and sessions, and Policy Guards."
+---
+
+The C++ SDK has typed methods for the parts of the Permit.io API that are in early access: access requests, operation approvals, the configurations of Permit Elements, and Policy Guards. This reference is for C++ developers who build approval flows, set up Permit Elements (embeddable UI components) from code, or lock permissions across projects.
+
+No call on this page needs a policy decision point (PDP). The requests go to the Permit API.
+
+## What early access means for the C++ API \{#what-early-access-means}
+
+Permit marks some API endpoints as early access (EAP) in the [API reference](https://api.permit.io/v2/redoc), and can change them before they are generally available. The headers of the SDK mark each method and each type for them with "Early access: it can change in any version". Before you depend on an early access method in production, test it with the SDK version that you deploy, and handle its errors.
+
+These parts of the SDK call early access endpoints:
+
+| Part | What it does | API key and identity |
+| --- | --- | --- |
+| [`client.access_requests()`](#access-requests) | Creates, lists, and reviews access requests. | An API key that reaches the environment. Each call names the user that it acts as. |
+| [`client.elements()`](#elements-session), except `login_as` | Creates, lists, and reviews access requests and operation approvals as a logged-in user. | The token of the user's login replaces the API key. |
+| [`client.elements_configs()`](#elements-configs) | Manages the configurations of Permit Elements. | An API key that reaches the environment. |
+| [`client.policy_guards()`](#policy-guards) | Manages Policy Guards. | An organization API key with admin access. |
+| [Lists of one group](/sdk/cpp/groups#list-groups) in `client.groups()` | List the users, the roles, the child groups, and the parent groups of a group. | An API key that reaches the environment. |
+
+With a project or organization API key, [select the environment](/sdk/cpp/environment-administration#select-an-environment) with `client.with_scope()`. Policy Guards belong to the organization and don't use the environment.
+
+## Access requests \{#access-requests}
+
+A user who lacks a role can request it. When a reviewer approves the request, Permit assigns the role to the user. The requests belong to an Elements configuration of the type `permit::ElementsType::approval_flow`, which you create in the Permit dashboard or with [`client.elements_configs()`](#elements-configs). For the flow in an application, see [Access Request element](/embeddable-uis/element/access-request).
+
+Each method of `client.access_requests()` takes the key of the configuration, the user that the call acts as, and the tenant. The user must be in the tenant. The [permission level](/embeddable-uis/permission-levels) of the user's role in the configuration decides what the user can do.
+
+In this program, John requests the role `editor`, and Jane approves the request. Replace `access-requests` with the key of your configuration:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+    const permit::AccessRequestsService requests = client.access_requests();
+
+    permit::AccessRequestUserCreate wish(
+        permit::AccessRequestCreateDetails("acme-corp", "editor"));
+    wish.reason = "I edit the product pages";
+    const permit::AccessRequestRead request =
+        requests.create("access-requests", "john@permit.io", "acme-corp", wish);
+
+    permit::AccessRequestReview review;
+    review.reviewer_comment = "Approved for the launch";
+    const permit::AccessRequestRead approved =
+        requests.approve("access-requests", "jane@permit.io", "acme-corp", request.id, review);
+    std::cout << approved.id << " is " << approved.status << '\n';
+  } catch (const permit::ForbiddenError& error) {
+    std::cerr << "Jane can't review the request: " << error.what() << '\n';
+    return 1;
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The program prints the ID of the request and its status:
+
+```text title="Output"
+3f0c2a52-6a5e-4a5c-8d0e-0b1f7f5f5a10 is approved
+```
+
+The other samples on this page use the `client` of this program.
+
+:::warning Take the user from the session of your application
+`client.access_requests()` uses your API key and trusts the user that you pass. Take the user from the authenticated session of your application, never from the body or the query of a request. Otherwise a user can act as a reviewer.
+:::
+
+| Method | Who can do it |
+| --- | --- |
+| `create(config, user, tenant, request)` | A user in the tenant. |
+| `list(config, user, tenant, options)`, `all(…)` | A user with Level 1 or Level 2 sees the requests of other users too. A user with Level 3 sees only their own. |
+| `get(config, user, tenant, request)` | A user who can review the request. The API refuses the user who made it, who can use `list()`. |
+| `approve(config, user, tenant, request, review)`, `deny(…)` | A reviewer: a user with Level 1, or with Level 2 if the requested role isn't at Level 1. The API refuses reviewers of their own request. |
+| `cancel(config, user, tenant, request)` | The user who made the request, while it is pending, if the user can manage users in the configuration. For another user, call [`client.elements().cancel_access_request()`](#elements-session). |
+
+- **To request a role on one object**, set `resource` and `resource_instance` of `permit::AccessRequestCreateDetails`.
+- **A review of a request that isn't pending** throws a `permit::ForbiddenError`.
+- **`approve` can't change the role.** If `permit::AccessRequestReview::role` is set, the call throws a `std::invalid_argument`. To give another role, change the request first with `client.elements().update_access_request_reviewer()`, which needs a [session](#elements-session). After this change, `client.access_requests().list()` leaves the request out, and `client.elements().list_access_requests()` still returns it. The approval then doesn't call the webhook of the configuration.
+- **`client.access_requests().update_reviewer()`** has the endpoint of the API, which refuses the call with status 403. Use `client.elements().update_access_request_reviewer()`.
+- **A review isn't repeated after a failure.** After a `permit::ConnectionError` or a `permit::ServerError`, the API can have the review. Read the status of the request before you call again.
+
+This code lists the pending requests that Jane can see:
+
+```cpp
+permit::AccessRequestListOptions pending;
+pending.status = permit::RequestStatus::pending;
+for (const permit::AccessRequestListItem& request :
+     client.access_requests().all("access-requests", "jane@permit.io", "acme-corp", pending)) {
+  std::cout << request.requesting_user_email.value_or("someone") << ": "
+            << request.reason.value_or("no reason") << '\n';
+}
+```
+
+```text title="Output"
+john@permit.io: I edit the product pages
+```
+
+`details.role`, `details.tenant`, and `details.resource` of a request have the ID or the key of the object. `permit::AccessRequestListOptions` also filters by `role`, `resource`, and `resource_instance`. For a configuration for the instances of a resource, set `resource_instance`: without it, the API answers with status 400.
+
+## Get the session of an Elements user \{#elements-session}
+
+The methods of `client.elements()` act as a user who is logged in to Permit Elements. Call `login_as()` with the user and the tenant, and pass `elements_token` of the login to the other methods:
+
+```cpp
+const permit::ElementsService elements = client.elements();
+const permit::ElementsLogin login = elements.login_as("jane@permit.io", "acme-corp");
+if (login.error || !login.elements_token) {
+  throw std::runtime_error("the login failed: " + login.error.value_or("no token"));
+}
+
+permit::ElementsAccessRequestListOptions in_acme;
+in_acme.tenant = "acme-corp";
+for (const permit::AccessRequestListItem& request :
+     elements.all_access_requests("access-requests", *login.elements_token, in_acme)) {
+  std::cout << request.requesting_user_email.value_or("someone") << " asked, and the request is "
+            << request.status << '\n';
+}
+```
+
+```text title="Output"
+john@permit.io asked, and the request is pending
+```
+
+- **Check `login.error`.** A login that Permit refuses doesn't throw. The reply has `error` and `error_code`, such as for a user without a role in the tenant.
+- **Use an environment API key with write or admin access.** `login_as` acts in the environment of the API key, and `client.with_scope()` doesn't change it.
+- **Pass the tenant to each list of access requests**, also if it is the tenant that the user logged in to.
+- **Log in again when the token expires.** A call with an expired token throws a `permit::UnauthorizedError`.
+- **Use `elements_token`, not `token`.** `token` is a part of `redirect_url`, works once, and belongs to the browser.
+
+The session token replaces your API key in each call, so the Permit API enforces what the user can do. `elements_token`, `token`, and `redirect_url` are `permit::Secret` values, which don't print. To send one to a browser, read it with `reveal()`, and keep it out of your logs, because it logs the user in.
+
+What a login route of your application returns depends on the login method in the browser. For `cookie`, redirect to `redirect_url`. For `bearer` and `header`, return the JSON object `{"url": "<redirect_url>"}`. For `supportsPrivateBrowser`, return the same object with `elements_token` as the `url`. See [Log users in to Permit Elements](/embeddable-uis/element-login).
+
+## Operation approvals \{#operation-approvals}
+
+An operation approval lets a user perform one sensitive operation on a resource instance after a reviewer approves it. When the reviewer approves, Permit assigns the role `_Approved_` on the instance to the user, who keeps it until you [unassign it](#remove-approval). For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+
+The methods need a [session](#elements-session) and a configuration of the type `permit::ElementsType::operation_approval`. The resource of the configuration needs the roles `_Reviewer_` with the actions `review`, `approve`, and `deny`, and `_Approved_` with the action `operate`. Permit adds them when you create the configuration. Before you use the configuration, check that its resource has both roles, and create a role that is missing.
+
+This function requests an approval for the transfer `transfer-1` as one user, makes Jane a reviewer, and approves the request as Jane:
+
+```cpp
+void approve_transfer(const permit::Client& client, const permit::Secret& requester,
+                      const permit::Secret& reviewer) {
+  permit::OperationApprovalCreateDetails transfer("acme-corp", "transfer");
+  transfer.resource_instance = "transfer-1";
+  permit::OperationApprovalUserCreate wish(transfer);
+  wish.reason = "Pay the supplier";
+  const permit::OperationApprovalRead approval =
+      client.elements().create_operation_approval("transfers", requester, wish);
+
+  permit::RoleAssignmentCreate role("_Reviewer_", "jane@permit.io");
+  role.tenant = "acme-corp";
+  role.resource_instance = "transfer:transfer-1";
+  client.role_assignments().assign(role);
+
+  permit::OperationApprovalReview review;
+  review.reviewer_comment = "Checked the invoice";
+  const permit::OperationApprovalRead reviewed = client.elements().approve_operation_approval(
+      "transfers", reviewer, approval.id, review);
+  std::cout << "the transfer is " << reviewed.status << '\n';
+}
+```
+
+```text title="Output"
+the transfer is approved
+```
+
+`requester` is the `elements_token` of the user who wants to make the transfer, and `reviewer` is the `elements_token` of Jane. If the resource instance doesn't exist, `create_operation_approval` creates it. Before your application makes the transfer, check the permission `operate` of the user. See [Use an approval once](#remove-approval).
+
+- **`assign()` also succeeds if Jane is a reviewer of the transfer already.** It throws a `permit::ConflictError` if the transfer is in another tenant, or if another call for the same role assignment runs at the same moment.
+- **Only a user with the role `_Reviewer_` on the instance** can approve or deny, and not their own request. Otherwise the call throws a `permit::ForbiddenError`.
+- **`list_operation_approvals()`** returns the approvals that the user of the session can review, in the tenant of the login. A page can be empty while a later page has approvals, so there is no `all` method for them. To read them all, set `per_page`, and read the next page while the page number times `per_page` is less than `total_count`.
+
+This code reads all approvals that Jane can review:
+
+```cpp
+const permit::ElementsLogin login = client.elements().login_as("jane@permit.io", "acme-corp");
+if (!login.elements_token) throw std::runtime_error("the login failed");
+
+permit::OperationApprovalListOptions options;
+options.per_page = 100;
+for (bool more = true; more; ++options.page) {
+  const auto page =
+      client.elements().list_operation_approvals("transfers", *login.elements_token, options);
+  for (const permit::OperationApprovalListItem& approval : page.items) {
+    std::cout << approval.resource_instance_key.value_or("an object") << " is " << approval.status
+              << '\n';
+  }
+  more = options.page * 100 < page.total_count;
+}
+```
+
+```text title="Output"
+transfer-1 is pending
+```
+
+### Use an approval once \{#remove-approval}
+
+:::warning The approval stays until you remove it
+The user keeps the role `_Approved_` after the operation, and can do it again without another approval. Your application has to take the role away.
+:::
+
+This function checks the permission `operate`, removes the role, and only then makes the transfer:
+
+```cpp
+void make_transfer(const permit::Client& client, const std::string& user) {
+  permit::Resource transfer("transfer", "transfer-1");
+  transfer.tenant = "acme-corp";
+  if (!client.check(user, "operate", transfer)) {
+    throw std::runtime_error(user + " needs an approval");
+  }
+
+  permit::RoleAssignmentRemove approval("_Approved_", user, "acme-corp");
+  approval.resource_instance = "transfer:transfer-1";
+  client.role_assignments().unassign(approval);
+  std::cout << "Make the transfer\n";  // your own code
+}
+```
+
+```text title="Output"
+Make the transfer
+```
+
+If the removal fails, `unassign()` throws, and the function doesn't make the transfer. It throws a `permit::NotFoundError` when the user doesn't have the role anymore. So a second call makes no transfer, also while the PDP still has the old role and allows the check.
+
+## Elements configurations \{#elements-configs}
+
+An Elements configuration holds the settings of one element: its type, the [permission level](/embeddable-uis/permission-levels) of each role, and its webhook. This code creates a User Management element in which the role `admin` has Level 1:
+
+```cpp
+const permit::ElementsConfigsService configs = client.elements_configs();
+const permit::ElementsConfigCreate members("team-members", "Team members",
+                                           permit::ElementsType::user_management,
+                                           permit::JsonObject{},
+                                           {{"LEVEL_1", {"admin"}}, {"LEVEL_4", {"viewer"}}});
+try {
+  configs.create(members);
+} catch (const permit::ConflictError&) {
+  std::cout << "the environment has a configuration team-members already\n";
+}
+
+const permit::ElementsConfigRead saved = configs.get("team-members");
+for (const auto& [level, roles] : saved.roles_to_levels) {
+  for (const permit::PermissionLevelRoleRead& role : roles) {
+    std::cout << role.key << " has " << level << '\n';
+  }
+}
+```
+
+```text title="Output"
+admin has LEVEL_1
+viewer has LEVEL_4
+```
+
+| Argument of `permit::ElementsConfigCreate` | Description |
+| --- | --- |
+| `key`, `name` | The key of the configuration, and the name in the dashboard. |
+| `elements_type` | `user_management`, `audit_log`, `approval_flow`, `operation_approval`, or `approval_management` of `permit::ElementsType`. |
+| `settings` | A JSON object with the options of the element, such as its colors. |
+| `roles_to_levels` | The roles of each level. The levels are `LEVEL_1` to `LEVEL_4`, `HIDDEN`, and `UNCONFIGURED`. The roles must exist in the environment. |
+
+- **`create` returns `roles_to_levels` without the roles of the new configuration**, so read the levels with `get()`.
+- **`update` keeps the level of a role that you leave out.** To take a level away, list the role under `HIDDEN`.
+- **To send the events of the element to your backend**, set `webhook` to a `permit::WebhookCreateWithElements` with the URL of your endpoint and a `bearer_token`. An update with a webhook replaces the URL and the token, so a webhook without a token removes the token. See [Element webhooks](/embeddable-uis/webhooks).
+
+## Policy Guards \{#policy-guards}
+
+A Policy Guard applies the same permission rules to every environment of several projects and locks those permissions. A scope names the projects, and its rules name the permissions. An organization has at most one scope.
+
+:::warning What a scope locks
+While a project is in a scope, a change to a permission that a rule covers fails with status 403, and you can't delete the project or its environments. For the full list of what Permit locks, see [How Permit applies a Policy Guard](/how-to/policy-guard/policy_guard#how-permit-applies-a-policy-guard).
+:::
+
+`client.policy_guards()` needs an organization API key with admin access. This code creates a scope for the project `my-project`, and lets the role `viewer` read documents in every environment of the project:
+
+```cpp
+const permit::PolicyGuardsService guards = client.policy_guards();
+permit::PolicyGuardScopeCreate baseline("baseline");
+baseline.policy_guard_scope_details = {permit::PolicyGuardScopeDetailCreate("my-project")};
+guards.create_scope(baseline);
+
+permit::PolicyGuardRuleCreate viewers_read("document", "read", true);
+viewers_read.role_key = "viewer";
+const permit::TaskResultPolicyGuardScopeRead task =
+    guards.create_rule("baseline", viewers_read, std::chrono::seconds(5));
+std::cout << "the task that applies the rule is " << task.status << '\n';
+
+for (const permit::PolicyGuardRuleRead& rule : guards.all_rules("baseline")) {
+  std::cout << rule.role_key.value_or("a user set") << (rule.is_allowed ? " can " : " can't ")
+            << rule.action_key << " a " << rule.resource_key << '\n';
+}
+```
+
+```text title="Output"
+the task that applies the rule is success
+viewer can read a document
+```
+
+- **The API applies a rule in a background task.** The last argument of `create_rule` and `associate_project` is the longest time that the API waits for the task, at most 60 seconds. If the task takes longer, `status` is `processing`. A failed task doesn't throw, so check `status`. The SDK has no method that reads the task later, so check the permissions in the guarded environments before you rely on the rule.
+- **A rule needs a role or a user set**, not both. For a user set, set `user_set`, and also `resource_set` for a part of the objects.
+- **A rule exists once.** `create_rule` throws a `permit::ConflictError` if the scope has the rule, also with another value of `is_allowed`. Delete that rule first.
+- **`delete_rule` needs the role, or both the user set and the resource set, as the rule has them.** If you leave out a set, Permit can delete a rule that has one.
+- **`delete_rule`, `disassociate_project`, and `delete_scope` don't take permissions away.** What the rules gave stays in the projects. Remove it with `client.roles().remove_permissions()` or `client.condition_set_rules().remove()` in each environment.
+- **With a project or environment API key**, `list_scopes()` returns an empty page and doesn't throw, also when the organization has a scope.
+
+## Errors of early access calls \{#errors}
+
+| Exception | HTTP status | Cause |
+| --- | --- | --- |
+| `permit::UnauthorizedError` | 401 | For `client.access_requests()`, the user or the tenant doesn't exist, or the user isn't in the tenant. For a session, the token isn't valid or is expired. |
+| `permit::ForbiddenError` | 403 | The user's permission level or role doesn't allow the action, the request isn't pending, or the API key has the wrong level. |
+| `permit::NotFoundError` | 404 | The configuration, the request, the project, or the scope doesn't exist. |
+| `permit::ConflictError` | 409 | The key of the configuration or the rule exists, or the organization has a scope. |
+| `std::invalid_argument` | No request | A key or an ID is blank or has a slash, a token is empty or has a space, or the wait is negative or longer than 60 seconds. |
+
+A failed login and a failed task aren't in the table, because they don't throw: check `error` of `permit::ElementsLogin`, and `status` of the task. For all exceptions and the retry rules, see [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries).
+
+## Related pages
+
+- [Permit Elements overview](/embeddable-uis/overview)
+- [Policy Guard API guide](/how-to/policy-guard/policy_guard_api)
+- [Administer an environment with the C++ SDK](/sdk/cpp/environment-administration)
+- [Manage user groups with the C++ SDK](/sdk/cpp/groups)

@@ -1,0 +1,322 @@
+---
+sidebar_position: 8
+title: Test code that uses the Ruby SDK
+sidebar_label: Testing
+description: "Test your Ruby code without a real PDP: RSpec doubles, a fake client for Minitest, WebMock replies, a stub PDP, and Rails tests that prove access is denied."
+---
+
+Your tests can answer permission checks themselves, so they need no Permit.io account, no policy decision point (PDP), and no network. This guide is for Ruby developers who test an application that uses the `permit-sdk` gem with RSpec, Minitest, or Rails.
+
+These tests prove what your code does with a decision. They don't prove that your policy gives the right decision. For that, see [Test authorization policies](/how-to/SDLC/authz-testing).
+
+## Decide what to test \{#what-to-test}
+
+Test three outcomes for each place that protects something:
+
+| Outcome | The test answers with | Your code must |
+|---|---|---|
+| Allowed | `true` | Do the action |
+| Denied | `false` | Not do the action |
+| No decision | A `Permit::Error`, such as `Permit::ConnectionError` | Not do the action |
+
+The third test finds the most dangerous mistake: code that opens access when the PDP can't be reached.
+
+The examples on this page test this class. It takes the client as an argument, so a test can pass something else:
+
+```ruby
+# report_access.rb
+require 'permit-sdk'
+
+class ReportAccess
+  def initialize(permit)
+    @permit = permit
+  end
+
+  # `report` is the stored record. Its tenant never comes from the request of the user.
+  def read?(user, report)
+    @permit.check(user, 'read', { type: 'document', key: report[:key], tenant: report[:tenant] })
+  rescue Permit::Error => e
+    warn "No access, because the check failed: #{e.message}"
+    false
+  end
+end
+```
+
+## Choose a way to answer checks \{#choose}
+
+| Way | What runs | Use it for |
+|---|---|---|
+| [A double of the client](#rspec) | Your code | Most unit tests |
+| [A fake client](#minitest) | Your code | Minitest, or many tests with the same rules |
+| [WebMock](#webmock) | Your code and the SDK | Error handling, and calls to the Permit API |
+| [A stub PDP](#stub-pdp) | Your code, the SDK, and HTTP | Tests of a whole application in another process |
+
+## Use a double in RSpec \{#rspec}
+
+`instance_double(Permit::Client)` accepts only methods and arguments that the client has:
+
+```ruby
+# report_access_spec.rb
+require_relative 'report_access'
+
+RSpec.describe ReportAccess do
+  subject(:access) { described_class.new(permit) }
+
+  let(:permit) { instance_double(Permit::Client) }
+  let(:report) { { key: 'report-7', tenant: 'acme-corp' } }
+
+  it 'allows a user whom the PDP allows' do
+    resource = { type: 'document', key: 'report-7', tenant: 'acme-corp' }
+    allow(permit).to receive(:check).with('john@permit.io', 'read', resource).and_return(true)
+    expect(access.read?('john@permit.io', report)).to be(true)
+  end
+
+  it 'denies a user whom the PDP denies' do
+    allow(permit).to receive(:check).and_return(false)
+    expect(access.read?('jane@permit.io', report)).to be(false)
+  end
+
+  it 'denies without a decision' do
+    allow(permit).to receive(:check).and_raise(Permit::ConnectionError, 'no reply')
+    expect(access.read?('john@permit.io', report)).to be(false)
+  end
+end
+```
+
+`rspec report_access_spec.rb` ends with this line:
+
+```text
+3 examples, 0 failures
+```
+
+- **Check the arguments once.** `with(...)` in the first test fails if your code asks about another action or another tenant. Without it, a check of the wrong object passes the test.
+- **Don't use `double('permit')`.** A plain double accepts a method that the SDK doesn't have, so the test passes and the application fails.
+- **To see that the third test works,** return `true` from the `rescue` for a moment. The test has to fail.
+
+### Doubles for the services \{#rspec-services}
+
+A service such as `permit.users` is an object of its own, so it needs a second double:
+
+```ruby
+require 'permit-sdk'
+
+RSpec.describe 'a login' do
+  it 'syncs the user' do
+    users = instance_double(Permit::Services::Users, sync: nil)
+    permit = instance_double(Permit::Client, users: users)
+
+    permit.users.sync(key: 'john@permit.io', first_name: 'John')
+
+    expect(users).to have_received(:sync).with(key: 'john@permit.io', first_name: 'John')
+  end
+end
+```
+
+A double doesn't check the fields of a hash. To find a field that doesn't exist, such as `firstname:`, use [WebMock](#webmock) with a real client.
+
+## Use a fake client in Minitest \{#minitest}
+
+A small class with the method `check` can take the place of the client. The block has the rules of the test:
+
+```ruby
+# report_access_test.rb
+require 'minitest/autorun'
+require_relative 'report_access'
+
+class FakePermit
+  def initialize(&rule) = @rule = rule
+  def check(user, action, resource, context: {}) = @rule.call(user, action, resource, context)
+end
+
+class ReportAccessTest < Minitest::Test
+  REPORT = { key: 'report-7', tenant: 'acme-corp' }.freeze
+
+  def test_asks_about_the_report_in_its_tenant
+    resource = { type: 'document', **REPORT }
+    permit = FakePermit.new { |*asked, _| asked == ['john@permit.io', 'read', resource] }
+
+    assert ReportAccess.new(permit).read?('john@permit.io', REPORT)
+    refute ReportAccess.new(permit).read?('jane@permit.io', REPORT)
+    refute ReportAccess.new(permit).read?('john@permit.io', { **REPORT, tenant: 'globex' })
+  end
+
+  def test_denies_without_a_decision
+    permit = FakePermit.new { raise Permit::TimeoutError, 'no reply' }
+
+    refute ReportAccess.new(permit).read?('john@permit.io', REPORT)
+  end
+end
+```
+
+`ruby report_access_test.rb` ends with this line:
+
+```text
+2 runs, 4 assertions, 0 failures, 0 errors, 0 skips
+```
+
+The rule of the first test compares the whole resource, so a check in another tenant is denied. Nothing compares the fake with the SDK. When you update the gem, compare the arguments of `check` in the fake with [Check access to one resource](/sdk/ruby/permission-checks#check).
+
+## Answer the requests of a real client \{#webmock}
+
+[WebMock](https://github.com/bblimke/webmock) answers HTTP requests in the process of the test. The SDK then checks your arguments, builds the request, and reads the reply. `permit.check` sends `POST /allowed` to the PDP:
+
+```ruby
+require 'webmock/rspec'
+require_relative 'report_access'
+
+RSpec.describe ReportAccess do
+  let(:permit) do
+    Permit::Client.new(api_key: 'test', pdp_url: 'http://pdp.test', max_retries: 0)
+  end
+  let(:check) { stub_request(:post, 'http://pdp.test/allowed') }
+  let(:report) { { key: 'report-7', tenant: 'acme-corp' } }
+
+  it 'allows and denies' do
+    check.to_return_json({ body: { allow: true } }, { body: { allow: false } })
+
+    answers = Array.new(2) { described_class.new(permit).read?('john@permit.io', report) }
+    expect(answers).to eq([true, false])
+  end
+
+  it 'denies when the PDP fails' do
+    check.to_return(status: 500).then.to_timeout
+
+    answers = Array.new(2) { described_class.new(permit).read?('john@permit.io', report) }
+    expect(answers).to eq([false, false])
+  end
+end
+```
+
+- **Set `max_retries: 0`.** Otherwise the client sends a failed check again, up to three times, and waits between the attempts.
+- **No request leaves the test.** WebMock raises for a request that has no stub.
+
+### Answer calls to the Permit API \{#webmock-api}
+
+Give the client a `project:` and an `environment:`. Without them, it first asks the Permit API for the scope of the API key, and the test needs a stub for that too:
+
+```ruby
+require 'permit-sdk'
+require 'webmock/rspec'
+
+RSpec.describe 'removing a user' do
+  let(:permit) { Permit::Client.new(api_key: 'test', project: 'shop', environment: 'test') }
+
+  it 'reports a user who does not exist' do
+    stub_request(:delete, 'https://api.permit.io/v2/facts/shop/test/users/jane')
+      .to_return_json(status: 404, body: { error_code: 'NOT_FOUND' })
+
+    expect { permit.users.delete('jane') }
+      .to raise_error(Permit::NotFoundError) { |error| expect(error.code).to eq('NOT_FOUND') }
+  end
+end
+```
+
+A reply with an object needs every required field of the object, and the client raises a `Permit::UnexpectedResponseError` for a reply without them. For the paths and the replies, see the [Permit API reference](https://api.permit.io/v2/redoc).
+
+## Run a stub PDP \{#stub-pdp}
+
+If your tests start the application as a process of its own, a double can't reach it. This Rack app answers checks from a list:
+
+```ruby
+# stub_pdp.ru
+require 'json'
+
+# The user, the action, the resource type, and the tenant of each allowed check.
+ALLOWED = [%w[john@permit.io read document acme-corp]].freeze
+
+run(lambda do |env|
+  return [404, {}, []] unless env['PATH_INFO'] == '/allowed'
+
+  check = JSON.parse(env['rack.input'].read)
+  resource = check['resource']
+  asked = [check.dig('user', 'key'), check['action'], resource['type'], resource['tenant']]
+  [200, { 'content-type' => 'application/json' }, [JSON.generate(allow: ALLOWED.include?(asked))]]
+end)
+```
+
+Start it, and point your application to it:
+
+```bash
+gem install rackup webrick
+rackup --host 127.0.0.1 --port 7766 stub_pdp.ru
+```
+
+```bash
+export PERMIT_API_KEY=test
+export PERMIT_PDP_URL=http://127.0.0.1:7766
+```
+
+The list denies everything that it doesn't name, also the same check in another tenant. The stub answers only `permit.check`, and every other call raises a `Permit::NotFoundError`. It doesn't look at the API key, so never use it outside of tests.
+
+## Test a Rails application \{#rails}
+
+### Set the environment of the tests \{#rails-environment}
+
+The initializer creates the client when Rails starts, so it needs an API key in the tests too. Set an address where no PDP listens, so that a test without an answer gets an error and not the decision of the PDP on your machine:
+
+```ruby
+# config/environments/test.rb, before Rails.application.configure
+ENV['PERMIT_API_KEY'] = 'test'
+ENV['PERMIT_PDP_URL'] = 'http://127.0.0.1:1'
+```
+
+### Replace the constant \{#rails-constant}
+
+The controllers use the constant `PERMIT`, as in [Check permissions in Rails controllers](/sdk/ruby/web-frameworks#rails). `stub_const` replaces it for one test. In the tests that Rails generates, it takes a block:
+
+```ruby
+class ReportsTest < ActionDispatch::IntegrationTest
+  test 'shows the report to a user with the permission' do
+    stub_const(Object, :PERMIT, FakePermit.new { true }) { get '/reports/7' }
+    assert_response :ok
+  end
+
+  test 'answers 403 to a user without the permission' do
+    stub_const(Object, :PERMIT, FakePermit.new { false }) { get '/reports/7' }
+    assert_response :forbidden
+  end
+
+  test 'answers 503 without a decision' do
+    get '/reports/7'
+    assert_response :service_unavailable
+  end
+end
+```
+
+`FakePermit` is the class from [Use a fake client in Minitest](#minitest). The last test uses the real client, which finds no PDP at the address of the test environment.
+
+In RSpec, `stub_const` takes the name of the constant and holds until the end of the example:
+
+```ruby
+before { stub_const('PERMIT', instance_double(Permit::Client, check: false)) }
+```
+
+## Test with a real PDP \{#real-pdp}
+
+A test that uses your real policy needs an environment of its own, so that its users and roles don't mix with your other data. Run a container PDP with the API key of that environment, and send the writes of the test through the PDP. A check right after a write then sees it:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(facts_via_pdp: true, wait_for_sync: 10, sync_policy: :fail)
+
+permit.users.sync(key: 'test-user')
+permit.users.assign_role('test-user', role: 'viewer', tenant: 'default')
+
+abort 'A viewer has to read' unless permit.check('test-user', 'read', 'document')
+abort 'A viewer must not delete' if permit.check('test-user', 'delete', 'document')
+puts 'The policy is as expected'
+```
+
+```text
+The policy is as expected
+```
+
+With `sync_policy: :fail`, a write that doesn't reach the PDP in time raises an error, and the test doesn't check old data. See [Facts through the PDP](/sdk/ruby/configuration#facts-via-pdp). To create the environment from a script, see [Copy an environment](/sdk/ruby/environment-administration#copy-an-environment).
+
+## Next steps
+
+- [Check permissions in Rails, Rack, and Sinatra apps](/sdk/ruby/web-frameworks)
+- [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries)
+- [Test authorization policies](/how-to/SDLC/authz-testing)
+- [Manage the policy life cycle with CI/CD](/how-to/SDLC/CI-CD)

@@ -1,0 +1,375 @@
+---
+sidebar_position: 1.05
+title: Manage users and roles with the PHP SDK
+sidebar_label: Users and roles
+description: "Create tenants, users, roles, and resources from PHP code, assign roles, read lists page by page, and clear or keep a stored value."
+---
+
+The Permit.io PHP SDK has a service for each part of the Permit API, such as `$permit->users()` and `$permit->roles()`. This page is for PHP developers who create users, tenants, roles, and resources from code. It describes version 1 of the `permitio/permit-php` package.
+
+The examples assume an initialized `Permit` client in `$permit`, as set up in [Check permissions with the PHP SDK](/sdk/php/quickstart-php). The classes that the calls take and return are in the namespace `Permit\Model`.
+
+## What to create first \{#order}
+
+In role-based access control (RBAC), a user has access when a role that the user has in a tenant grants an action on a resource. A role needs the resources whose actions it grants, and a role assignment needs the user, the role, and the tenant. If one of them doesn't exist, the call throws a `NotFoundException` that names what is missing:
+
+| Step | Object | How often | Call |
+|---|---|---|---|
+| 1 | Resource with its actions, such as `document` with `read` | Once for each environment | [`$permit->resources()->create()`](/sdk/php/resource/create) |
+| 2 | Role with permissions, such as `document:read` | Once for each environment | [`$permit->roles()->create()`](/sdk/php/role/create) |
+| 3 | Tenant, such as one of your customers | When a customer signs up | [`$permit->tenants()->create()`](/sdk/php/tenant/create) |
+| 4 | User | When a user signs up or signs in | [`$permit->users()->sync()`](/sdk/php/user/sync) |
+| 5 | Role assignment | When a user gets access | [`$permit->users()->assignRole()`](/sdk/php/user/assign-role) |
+
+Most applications do steps 1 and 2 in the Permit dashboard or in a deployment script, and steps 3 to 5 in the code that serves requests. Every environment has the tenant `default`.
+
+### Choose the keys \{#keys}
+
+- **User key.** Use an ID that never changes, such as the ID in your database or in your authentication provider. You can't change the key of a user. A key can have letters, digits, and the characters `|`, `@`, `+`, `-`, `.`, and `_`. The examples use an email, so that you can tell the users apart. If you use the email as the key, confirm it before the first check. Otherwise a visitor can sign up with the email of another person, and gets that person's access.
+- **Tenant key.** Use the ID of the customer in your database, and not a name that the customer chose.
+- **Same key in the check.** `$permit->check()` takes the keys that you create here. A key that differs in one character is another user, and the check denies.
+
+## Sync a user when they sign in \{#sync-a-user}
+
+`$permit->users()->sync()` creates the user, or updates the user with this key. Call it when a user signs up or signs in:
+
+```php
+use Permit\Model\UserCreate;
+
+$result = $permit->users()->sync(new UserCreate(
+    'john@permit.io',
+    email: 'john@permit.io',
+    firstName: 'John',
+    attributes: ['department' => 'finance'],
+));
+
+echo $result->user->key, $result->created ? " is a new user\n" : " was updated\n";
+```
+
+At the first sign-in, the sample prints:
+
+```text
+john@permit.io is a new user
+```
+
+At each later sign-in, it prints `john@permit.io was updated`.
+
+A field that you leave out keeps its stored value. `sync()` never removes a role. The client sends the request again after a lost reply, and `$result->created` can then be `false` for a user that the first request created. Don't use `created` alone to decide whether to assign a role.
+
+With an RBAC policy, a user without a role can do nothing. To give a role in the same request, add `roleAssignments`, as in [Set up a customer](#customer). For what happens to a sign-in when the sync fails, see [Sync a user with the PHP SDK](/sdk/php/user/sync#sync-fails).
+
+## Assign roles in a tenant \{#roles-in-a-tenant}
+
+Create the tenant once, for example when a customer signs up. Then assign a role in the tenant:
+
+```php
+use Permit\Model\TenantCreate;
+use Permit\Model\UserRoleCreate;
+
+$permit->tenants()->create(new TenantCreate('acme-corp', 'Acme Corp'));
+
+$viewer = new UserRoleCreate('viewer', tenant: 'acme-corp');
+$permit->users()->assignRole('john@permit.io', $viewer);
+
+foreach ($permit->users()->getAssignedRoles('john@permit.io') as $assignment) {
+    echo $assignment->role, ' in ', $assignment->tenant, "\n";
+}
+```
+
+```text
+viewer in acme-corp
+```
+
+`$permit->tenants()->create()` throws a `ConflictException` if the tenant exists. `$permit->users()->assignRole()` succeeds when the user already has the role.
+
+Remove the role when the user leaves the tenant:
+
+```php
+use Permit\Model\UserRoleRemove;
+
+$permit->users()->unassignRole('john@permit.io', new UserRoleRemove('viewer', 'acme-corp'));
+```
+
+`unassignRole()` throws a `NotFoundException` if the user doesn't have the role.
+
+To assign or remove many roles in one request, use `$permit->roleAssignments()->bulkAssign()` and `$permit->roleAssignments()->bulkUnassign()`. See [Bulk operations with the PHP SDK](/sdk/php/bulk-operations#bulk-role-assignments).
+
+### Set up a customer \{#customer}
+
+This function creates a tenant and its first administrator. You can run it again after a failure, because each step accepts what an earlier run created:
+
+```php
+use Permit\Exception\ConflictException;
+use Permit\Model\TenantCreate;
+use Permit\Model\UserCreate;
+use Permit\Model\UserRoleCreate;
+use Permit\Permit;
+
+function addCustomer(Permit $permit, string $tenant, string $name, string $owner): void
+{
+    try {
+        $permit->tenants()->create(new TenantCreate($tenant, $name));
+    } catch (ConflictException) {
+        // An earlier run created the tenant.
+    }
+
+    $permit->users()->sync(new UserCreate(
+        $owner,
+        email: $owner,
+        roleAssignments: [new UserRoleCreate('admin', tenant: $tenant)],
+    ));
+}
+
+addCustomer($permit, 'customer-1042', 'Initech', 'emma@permit.io');
+```
+
+:::warning Take the tenant key from your own database
+If a visitor can choose the tenant key, the visitor can enter the key of another customer. The tenant exists already, and this function then makes the visitor an administrator of it.
+:::
+
+A check shows the result. Emma is an administrator of this customer, and has no access to the tenant `acme-corp`:
+
+```php
+use Permit\CheckResource;
+
+foreach (['customer-1042', 'acme-corp'] as $tenant) {
+    $documents = new CheckResource('document', tenant: $tenant);
+    $permitted = $permit->check('emma@permit.io', 'create', $documents);
+    echo $tenant, ': ', $permitted ? 'allowed' : 'denied', "\n";
+}
+```
+
+```text
+customer-1042: allowed
+acme-corp: denied
+```
+
+### Change the role of a user \{#change-a-role}
+
+A user can have several roles in one tenant, and a second role doesn't replace the first one. To change a role, assign one and remove the other:
+
+```php
+use Permit\Model\UserRoleCreate;
+use Permit\Model\UserRoleRemove;
+
+$user = 'jane@permit.io';
+$permit->users()->assignRole($user, new UserRoleCreate('editor', tenant: 'acme-corp'));
+$permit->users()->unassignRole($user, new UserRoleRemove('viewer', 'acme-corp'));
+
+foreach ($permit->users()->getAssignedRoles($user, 'acme-corp') as $assignment) {
+    echo $assignment->role, "\n";
+}
+```
+
+```text
+editor
+```
+
+These are two requests, and the second one can fail. When the new role allows more, assign it first, as in the sample, so that the user is never without a role. When the new role allows less, remove the old role first, so that a failure leaves the user with too little access and not with too much.
+
+### Give a role on one object \{#role-on-one-object}
+
+A role in a tenant counts for every object in it. For one object, define the role on the resource and name the resource instance:
+
+```php
+use Permit\CheckResource;
+use Permit\Model\UserRoleCreate;
+
+$permit->users()->assignRole('jane@permit.io', new UserRoleCreate(
+    'editor',
+    resourceInstance: 'document:report-7',
+    tenant: 'acme-corp',
+));
+
+foreach (['report-7', 'report-8'] as $key) {
+    $document = new CheckResource('document', $key, tenant: 'acme-corp');
+    $permitted = $permit->check('jane@permit.io', 'write', $document);
+    echo $key, ': ', $permitted ? 'allowed' : 'denied', "\n";
+}
+```
+
+```text
+report-7: allowed
+report-8: denied
+```
+
+See [Assign a resource role to a user](/sdk/php/user/assign-resource-role), [Resource instances](/sdk/php/resource-instance/resource-instances), and [Relationship tuples](/sdk/php/relationship-tuple/relationship-tuples) for roles that a folder passes on to its documents.
+
+### Remove access \{#remove-access}
+
+| What ends | Call | What it removes |
+|---|---|---|
+| One role | [`$permit->users()->unassignRole()`](/sdk/php/user/unassign-role) | This role only. The user keeps every other role. If it was the last role in the tenant, also counting roles on single objects, the user is no longer a member of the tenant. |
+| The access to one tenant | [`$permit->tenants()->removeUser()`](/sdk/php/tenant/remove-user) | The membership and all roles in the tenant, also the ones on single objects. A user with no other tenant is deleted. |
+| The account of a user | [`$permit->users()->delete()`](/sdk/php/user/delete) | The user, with the roles in every tenant. |
+| A customer | [`$permit->tenants()->delete()`](/sdk/php/tenant/delete) | The tenant, with its role assignments and resource instances. |
+
+The next sign-in creates a deleted user again if your sign-in code calls `sync()`. Block the sign-in first.
+
+## Create resources and roles \{#resources-and-roles}
+
+You can create resources and roles in the Policy Editor of the Permit dashboard or in code. A permission of a role is a resource and one of its actions:
+
+```php
+use Permit\Model\ActionBlockEditable;
+use Permit\Model\ResourceCreate;
+use Permit\Model\RoleCreate;
+
+$permit->resources()->create(new ResourceCreate('invoice', 'Invoice', [
+    'read' => new ActionBlockEditable(),
+    'pay' => new ActionBlockEditable(),
+]));
+
+$permit->roles()->create(
+    new RoleCreate('accountant', 'Accountant', permissions: ['invoice:read']),
+);
+$accountant = $permit->roles()->assignPermissions('accountant', ['invoice:pay']);
+
+echo implode(', ', $accountant->permissions), "\n";
+```
+
+```text
+invoice:read, invoice:pay
+```
+
+A second run throws a `ConflictException`, because the resource exists. For a script that you run with each deployment, see [Create a role with the PHP SDK](/sdk/php/role/create#implementation), which catches it.
+
+`assignPermissions()` and `removePermissions()` change some permissions of a role. `$permit->roles()->update()` with `permissions` replaces all of them. See [Change the permissions of a role](/sdk/php/role/assign-permissions).
+
+For access that depends on more than a role in a tenant, see these pages:
+
+- [Assign a resource role to a user](/sdk/php/user/assign-resource-role): a role on one object.
+- [Resource instances](/sdk/php/resource-instance/resource-instances) and [relationship tuples](/sdk/php/relationship-tuple/relationship-tuples): objects, and the relations between them.
+- [Manage user groups](/sdk/php/groups): the same roles for a set of users.
+- [Condition sets and their rules](/sdk/php/environment-administration#condition-sets): access by attributes.
+
+The SDK repository has an [example program](https://github.com/permitio/permit-php/tree/main/examples) for each service.
+
+## Update, clear, or keep a value \{#clear-a-value}
+
+In an update, a field that you leave out keeps its stored value, and `null` clears it:
+
+```php
+use Permit\Model\UserUpdate;
+
+// changes the first name, clears the last name, and keeps the email
+$user = $permit->users()->update(
+    'john@permit.io',
+    new UserUpdate(firstName: 'Johnny', lastName: null),
+);
+
+echo $user->firstName, ', ', $user->lastName ?? 'no last name', ', ', $user->email, "\n";
+```
+
+```text
+Johnny, no last name, john@permit.io
+```
+
+If a variable is null when there is nothing to change, pass `$email ?? NotSet::Value` with `Permit\NotSet`. In a field that an update can't clear, `null` throws a `\TypeError`.
+
+In a create or a sync, `null` leaves out the `email`, `firstName`, or `lastName` of a `UserCreate`, and the `description` when you create one object, such as a `RoleCreate`. In most other fields, `null` throws a `\TypeError`, also in the `description` of a `RoleCreateBulk` for `$permit->roles()->bulkReplace()`. A `UserRoleCreate` without a resource instance gives the role in the whole tenant, so a null `resourceInstance` throws too. To send no value for such a field, leave out its argument or pass `NotSet::Value`.
+
+## Attributes \{#attributes}
+
+Attributes are arrays with names. A value is a string, a number, a boolean, null, a list, or another array with names:
+
+```php
+use Permit\Model\UserCreate;
+
+$permit->users()->sync(new UserCreate('john@permit.io', attributes: [
+    'level' => 3,
+    'teams' => ['finance', 'audit'],
+]));
+
+$attributes = $permit->users()->get('john@permit.io')->attributes;
+echo $attributes['level'], ' ', implode(' and ', $attributes['teams']), "\n";
+```
+
+```text
+3 finance and audit
+```
+
+An attribute-based access control (ABAC) policy can read an attribute after you define it. See [User attributes and invites](/sdk/php/user/user-attributes-and-invites).
+
+New attributes in a `sync()` or an `update()` replace all stored attributes, so send every attribute that has to stay. `attributes: []` removes all of them. Inside the attributes, an empty array is an empty list. For an empty object there, write `new \stdClass()`.
+
+## Read lists \{#lists}
+
+`list()` returns one page, and `all()` reads every page. `all()` asks for the next page when your loop gets there, so any step of the loop can throw a `PermitException`:
+
+```php
+use Permit\Filter\UserFilter;
+
+$page = $permit->users()->list(new UserFilter(role: 'viewer'), page: 1, perPage: 50);
+echo count($page), ' of ', $page->totalCount, "\n";
+
+foreach ($permit->users()->all() as $user) {
+    echo $user->key, ': ', $user->email ?? 'no email', "\n";
+}
+```
+
+```text
+1 of 1
+john@permit.io: john@permit.io
+jane@permit.io: jane@permit.io
+```
+
+A page has 30 items unless you set `perPage`, up to 100. A page is an object, so `empty($page)` is always `false`. Use `count($page)`. For every filter, the limits, and a page number in a URL, see [Read lists with the PHP SDK](/sdk/php/lists-and-pagination).
+
+If your loop deletes the items that `all()` returns, read the whole list first with `iterator_to_array()`. Otherwise the later items move to pages that the loop has read already.
+
+Null as a filter throws a `\TypeError`, because it would list everything. A blank filter throws an `\InvalidArgumentException`. Only the `role` of a `UserFilter` and of a `TenantUserFilter` can be empty: `role: ''` lists the users who have no role. If a filter is optional, pass `NotSet::Value`:
+
+```php
+use Permit\Filter\UserFilter;
+use Permit\NotSet;
+
+$role = $_GET['role'] ?? '';
+$users = $permit->users()->list(new UserFilter(role: $role === '' ? NotSet::Value : $role));
+```
+
+## Personal data and secrets in logs \{#hidden-values}
+
+The text form of a result, `var_dump()`, and `print_r()` show `[REDACTED]` for names, emails, and attributes. `json_encode()`, `var_export()`, and `dd()` show every value, so log single fields.
+
+A credential in a result, such as the secret of an API key or a login URL, is a `Permit\Secret`. Read it with `reveal()`. The credential of a proxy configuration is a `Permit\ProxyConfigSecret`, which has `revealText()` and `revealHeaders()`. This sample reads a login URL:
+
+```php
+$login = $permit->elements()->loginAs('john@permit.io', 'default');
+
+if ($login->error !== null) {
+    throw new RuntimeException("Permit refused the login: {$login->error}");
+}
+$loginUrl = $login->redirectUrl->reveal();
+```
+
+Redirect only the user who signed in to this URL, because it signs them in to [Permit Elements](/embeddable-uis/overview).
+
+## When a check sees a change \{#when-checks-change}
+
+The calls on this page change data in the Permit API, and Permit then sends the change to each policy decision point (PDP). The call returns before the change has reached the PDP, so a check in the same moment can still give the old answer. The outputs on this page show the answers after the change has arrived.
+
+- **Most applications need nothing.** The next request of the user comes later than the change.
+- **When the next check needs the change,** send the call through a container PDP and wait. See [Facts through the PDP](/sdk/php/configuration#facts-via-pdp).
+- **In a test,** wait in the same way, and not with `sleep()`.
+
+## What often goes wrong \{#common-problems}
+
+| Problem | Cause | What to do |
+|---|---|---|
+| `assignRole()` throws a `NotFoundException`. | The user, the role, or the tenant doesn't exist. The message says which one. | Create it first. See [What to create first](#order). |
+| The user has the role, and the check denies. | The check names no tenant, so it asks about the tenant `default`. | Name the tenant with `new CheckResource('document', tenant: $tenant)`. |
+| A `create()` throws a `ConflictException`. | An object with this key exists. For a role, it can also be a resource with the same key. | Update the object, or choose another key. |
+| The attributes of a user disappear. | `sync()` and `update()` replace all attributes. | Send every attribute, or leave `attributes` out. |
+| A removed role comes back. | The sign-in code sends the role in `roleAssignments` each time. | Send the role at sign-up only. |
+| The message says "needs the environment". | The API key is for a project or an organization. | Use an environment API key, or [set the scope](/sdk/php/configuration#scope). |
+
+For other messages, see [Troubleshoot the PHP SDK](/sdk/php/troubleshooting).
+
+## Next steps
+
+- [Permission checks with the PHP SDK](/sdk/php/permission-checks).
+- [Facts through the PDP](/sdk/php/configuration#facts-via-pdp), to see a change in the next check.
+- [Sync users](/how-to/sync-users).
+- [All calls of the PHP SDK](/sdk/php/reference-of-calls): every service and its methods, each with its page.
+- [PHP SDK API reference](https://permitio.github.io/permit-php/): the types of every parameter and result.

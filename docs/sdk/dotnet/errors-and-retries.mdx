@@ -1,0 +1,277 @@
+---
+sidebar_position: 1.3
+title: Handle errors and retries in the .NET SDK
+sidebar_label: Errors and retries
+description: "Tell a failed check from a denial in the .NET SDK, catch exceptions by type, read PermitApiException, set timeouts, and control retries."
+---
+
+A call of the Permit.io .NET SDK that fails throws an exception. This page is for .NET developers who decide what their application does when a permission check or a write fails. It describes version 2 of the SDK.
+
+The examples use a client named `permit`. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet).
+
+## A failed check is not a denial \{#check-errors}
+
+`permit.CheckAsync()` returns a decision of the PDP, or throws:
+
+| Result | Meaning | What to do |
+|---|---|---|
+| `true` | The PDP allows the action. | Continue. |
+| `false` | The PDP denies the action. | Deny the action, for example with HTTP status 403. |
+| A `PermitException` | There is no decision, because the check failed. | Don't allow the action. Log the exception, and answer with a server error, for example HTTP status 503. |
+
+This function gives each result its own HTTP status:
+
+```csharp
+using PermitSDK;
+
+static async Task<int> StatusForRead(Permit permit, string userKey, CancellationToken stop)
+{
+    try
+    {
+        bool allowed = await permit.CheckAsync(
+            userKey,
+            "read",
+            "document",
+            cancellationToken: stop
+        );
+        return allowed ? 200 : 403;
+    }
+    catch (PermitException error)
+    {
+        Console.Error.WriteLine($"Permission check failed: {error.Message}");
+        return 503;
+    }
+}
+```
+
+When the PDP doesn't run, the function prints a line such as this one:
+
+```text
+Permission check failed: CheckAsync: no reply from the PDP at http://localhost:7766 (HttpRequestException: Connection refused (localhost:7766)). Check that the PDP is running, and that the PDP address is right. Inside a container, localhost is that container and not its host.
+```
+
+`permit.BulkCheckAsync()`, `permit.FilterObjectsAsync()`, and the other permission queries follow the same rule: a failed request throws, and never returns an empty result. For the same rule in an authorization handler, see [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core).
+
+`permit.CheckAsync()` throws in these cases:
+
+| Failure | Exception |
+|---|---|
+| The key of the user, the action, or the resource is blank. | `ArgumentException`. The client sends no request. |
+| The PDP can't be reached. | `PermitConnectionException` |
+| The PDP gives no complete reply within the timeout. | `PermitTimeoutException` |
+| The PDP answers with an error status. | `PermitApiException`, or its type for the status |
+| The PDP answers with a success status other than 200, or the reply holds no decision. | `PermitUnexpectedResponseException` |
+| Your code cancels the `CancellationToken`. | `OperationCanceledException` |
+
+:::warning ArgumentException isn't a PermitException
+A key that gets lost in your code, such as an empty ID in `$"document:{id}"`, throws an `ArgumentException`, which `catch (PermitException)` doesn't catch. Leave such an exception to the error handler of your application, so that the action stays denied.
+:::
+
+## Catch an exception by its type \{#exception-types}
+
+Every exception for a failed call is a `PermitException`. The types for an HTTP status are also a `PermitApiException`:
+
+| Type | HTTP status | What failed |
+|---|---|---|
+| `PermitUnauthorizedException` | 401 | The Permit API or the PDP doesn't accept the API key. |
+| `PermitForbiddenException` | 403 | The API key isn't allowed to do what the request asks, or a bulk call has too many items. |
+| `PermitNotFoundException` | 404 | The object doesn't exist. |
+| `PermitConflictException` | 409 | The object exists already, or the request conflicts with another object. |
+| `PermitValidationException` | 422 | A value in the request isn't valid. See [Validation errors](#validation-errors). |
+| `PermitRateLimitedException` | 429 | Too many requests, after the retries. |
+| `PermitServerException` | 500-599 | The Permit API or the PDP failed, after the retries. |
+| `PermitApiException` | Any other error status, such as 400 | Read `StatusCode` and `Detail`. |
+| `PermitConnectionException` | No reply | The server can't be reached, or the connection broke. |
+| `PermitTimeoutException`, which is also a `PermitConnectionException` | No complete reply | The call took longer than its timeout. |
+| `PermitUnexpectedResponseException` | 200-299 | The reply doesn't have the content that the SDK expects, or the PDP answers a permission query with a status other than 200. |
+
+This function treats a missing user as a normal result, and leaves every other failure to its caller:
+
+```csharp
+using PermitSDK;
+
+static async Task<string?> EmailOf(Permit permit, string userKey)
+{
+    try
+    {
+        var user = await permit.Users.GetAsync(userKey);
+        return user.Email;
+    }
+    catch (PermitNotFoundException)
+    {
+        return null;
+    }
+}
+```
+
+These exceptions don't come from a failed call, and none of them is a `PermitException`:
+
+| Type | Cause |
+|---|---|
+| `ArgumentException` | An option of the client or an argument of the call isn't valid. The client sends no request. |
+| `InvalidOperationException` | The call needs a project and an environment, and the API key and the client name none. See [API key levels and scope](/sdk/dotnet/configuration#scope). Or a write can't go through the PDP or can't wait for it. See [Facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp). |
+| `ObjectDisposedException` | The client is disposed. |
+| `OperationCanceledException` | Your code canceled the call. |
+
+## Properties of PermitApiException \{#permit-api-exception}
+
+An exception for an error status holds what the reply says:
+
+| Property | Content |
+|---|---|
+| `Operation` | The method that failed, such as `CheckAsync` or `Users.GetAsync`. Every `PermitException` has it. |
+| `StatusCode` | The HTTP status of the reply. |
+| `Code` | The error code of the Permit API, such as `NOT_FOUND`. |
+| `Detail` | What went wrong, up to 1,024 characters. |
+| `RequestId` | The ID of the request. Quote it to Permit support. |
+| `AdditionalInfo` | Other data that the API adds to some errors. |
+
+A `PermitRateLimitedException` also has `RetryAfter`: how long the server asks you to wait before the next request, or `null` when the reply doesn't say it.
+
+`Message` holds the operation, the status, the code, the detail, the request ID, and for some failures a hint. Don't compare the message in your code: use the type, `StatusCode`, or `Code`. No property holds the API key, a request header, or the raw reply, so the exception is safe to log.
+
+### Validation errors \{#validation-errors}
+
+When the Permit API or the PDP rejects a value, `Errors` of the `PermitValidationException` lists each field. This example creates a user and prints the fields that the Permit API rejects:
+
+```csharp
+using PermitSDK;
+using PermitSDK.Api;
+
+try
+{
+    await permit.Users.CreateAsync(new UserCreate { Key = "john", Email = "not an email" });
+}
+catch (PermitValidationException error)
+{
+    foreach (var field in error.Errors)
+    {
+        Console.WriteLine($"{field.Location}: {field.Message}");
+    }
+}
+```
+
+The example prints a line that names the field, such as `body.email: value is not a valid email address: An email address must have an @-sign.`
+
+### Hints in the message \{#hints}
+
+For these failures, `Message` says what to check:
+
+| Failure | What to check |
+|---|---|
+| A PDP that you run can't be reached. | The PDP runs, and the PDP URL is right. Inside a container, `localhost` is that container and not its host. |
+| The Cloud PDP can't be reached. | The PDP URL is right, and the machine of your application can reach it. |
+| A container PDP answers with status 401 or 403. | The PDP might run with the API key of another environment. Compare its `PDP_API_KEY` with the API key of the client. |
+| The Cloud PDP answers with status 401 or 403. | The API key of the client is right. |
+| The Cloud PDP doesn't serve a call. | The call needs a container PDP. See [Container PDP queries](/sdk/dotnet/container-pdp-queries). |
+| A bulk check gets no decisions. | A container PDP older than 0.9.0 answers so until its policy has loaded. |
+| The PDP or the Permit API answers with status 413, or a request to the PDP of more than 2 MB gets no reply. | The request is too long. Split it into several calls. |
+| A write through the PDP answers with status 424. | Permit made the change, and it didn't reach the PDP within the wait. |
+| A proxy answers with status 407. | The proxy needs a user name and a password. See [Proxy, certificates, and connections](/sdk/dotnet/configuration#connections). |
+
+The Cloud PDP evaluates neither attribute-based access control (ABAC) policies nor [custom policy code](/integrations/gitops/custom_policy/), and no call throws because of that. A check there denies what only they allow, and allows what only your code forbids. Use a container PDP if your policy has either. See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+## Timeouts and cancellation \{#timeouts}
+
+Each call takes at most 30 seconds by default, including its retries. Change the default with the options `Timeout`, `ApiTimeout`, and `PdpTimeout`. See [Timeouts](/sdk/dotnet/configuration#timeouts).
+
+`permit.WithTimeout()` returns a client with another timeout, which shares the connections of the first one. This example gives one check 200 milliseconds:
+
+```csharp
+using PermitSDK;
+
+var quick = permit.WithTimeout(TimeSpan.FromMilliseconds(200));
+try
+{
+    bool allowed = await quick.CheckAsync("john@permit.io", "read", "document");
+    Console.WriteLine(allowed ? "Allowed" : "Denied");
+}
+catch (PermitTimeoutException)
+{
+    Console.WriteLine("The PDP gave no decision in 200 ms");
+}
+```
+
+Every method that sends a request takes a `CancellationToken` as its last argument. When your code cancels the token, for example because the browser closed the connection, the call throws an `OperationCanceledException`, not a `PermitTimeoutException`.
+
+## Retries \{#retries}
+
+The client sends a failed request again, up to 3 times by default. What the client retries depends on whether a second request is safe:
+
+| Failure | Which calls are retried |
+|---|---|
+| Status 429 (too many requests) | Every call except `permit.ApiKeys.RotateSecretAsync` |
+| Status 500 to 599, or no complete reply, such as a failed connection | Calls that have the same result when they are sent twice: permission checks and other reads, deletes, role assignments, relationship tuples, `permit.Resources.ReplaceAsync`, bulk replaces, PDP refreshes, and `permit.Users.SyncAsync` |
+| Status 409 (conflict) | `permit.Users.SyncAsync`, and a call whose earlier attempt might still run |
+| Any other status, such as 400, 401, 403, or 404 | None |
+
+Most other calls that create or update something, such as `permit.Users.CreateAsync`, `permit.Users.UpdateAsync`, `permit.Users.BulkCreateAsync`, or `permit.Tenants.BulkCreateAsync`, are retried only after status 429. After another failure, Permit might have done the write, so the call throws instead of writing twice. Read the object to find out, or use `permit.Users.SyncAsync`, which you can send again.
+
+If your application retries calls itself, for example with Polly, remove these retries or turn off those of the client.
+
+### How long the client waits between retries \{#retry-waits}
+
+- With a `Retry-After` header in the reply, the client waits as long as the header says.
+- Without the header, the client waits a random time: up to 200 milliseconds before the first retry, and up to twice the previous limit before each later retry, with a maximum of 5 seconds.
+- The waits count toward the timeout of the call. When a wait would pass the timeout, or when `Retry-After` is more than 60 seconds, the call throws the exception of its last attempt at once.
+
+### Change the retries \{#max-retries}
+
+`MaxRetries` sets how often the client sends a request again. Zero turns retries off:
+
+```csharp
+using PermitSDK;
+
+using var permit = new Permit(new PermitClientOptions { MaxRetries = 0 });
+```
+
+.NET itself also sends a GET request again when the server closes the connection without a reply, up to 3 times for each attempt. `MaxRetries` doesn't change that.
+
+To see each attempt, give the client a logger at the debug level. See [Logging](/sdk/dotnet/configuration#logging).
+
+## Delete an object that doesn't exist \{#delete-missing}
+
+A method that deletes one object, such as `permit.Users.DeleteAsync` or `permit.Tenants.DeleteAsync`, throws a `PermitNotFoundException` when the object doesn't exist. When a retry after a server error or a lost reply finds that the object is gone, the call succeeds, because the earlier attempt might have deleted it. Some deletes that take a model, such as `permit.Users.UnassignRoleAsync` or `permit.ConditionSetRules.DeleteAsync`, throw a `PermitNotFoundException` then. To delete an object whether or not it exists, catch the exception:
+
+```csharp
+using PermitSDK;
+
+try
+{
+    await permit.Users.DeleteAsync("john@permit.io");
+}
+catch (PermitNotFoundException)
+{
+    Console.WriteLine("The user doesn't exist.");
+}
+```
+
+## Test your error handling \{#test-errors}
+
+The methods of `Permit` and of its services are virtual, so a test can replace them. The exceptions have public constructors. This client fails each check as if the PDP didn't run:
+
+```csharp
+using PermitSDK;
+
+internal sealed class PermitWithoutPdp : Permit
+{
+    public override Task<bool> CheckAsync(
+        User user,
+        string action,
+        Resource resource,
+        IReadOnlyDictionary<string, object?>? context = null,
+        CancellationToken cancellationToken = default
+    ) => throw new PermitConnectionException("CheckAsync", "no reply from the PDP");
+}
+```
+
+Pass a `PermitWithoutPdp` to your code in place of the `Permit` client, and assert that the action is denied. A method that the class doesn't override throws an `InvalidOperationException`. For fakes that allow and deny, a stub PDP, and tests of ASP.NET Core endpoints, see [Test code that uses the .NET SDK](/sdk/dotnet/testing).
+
+## Next steps
+
+- [Troubleshoot the .NET SDK](/sdk/dotnet/troubleshooting): messages with their causes and fixes.
+- [Configure the .NET SDK](/sdk/dotnet/configuration): timeouts, connections, and logging.
+- [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core).
+- [Check permissions with permit.check()](/how-to/enforce-permissions/check).
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+- [PermitException in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.PermitException.html).

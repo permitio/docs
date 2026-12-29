@@ -1,0 +1,327 @@
+---
+sidebar_position: 15
+title: Test code that uses the .NET SDK
+sidebar_label: Testing
+description: "Test your .NET code without a real PDP: a fake client, fakes of the services, a stub PDP, and ASP.NET Core tests that prove access is denied."
+---
+
+Your tests can answer permission checks themselves, so they need no Permit.io account, no policy decision point (PDP), and no network. This guide is for .NET developers who test an application that uses version 2 of the SDK.
+
+These tests prove what your code does with a decision. They don't prove that your policy gives the right decision. For that, see [Test authorization policies](/how-to/SDLC/authz-testing).
+
+## Decide what to test \{#what-to-test}
+
+Test three outcomes for each place that protects something:
+
+| Outcome | The test answers with | Your code must |
+|---|---|---|
+| Allowed | `true` | Do the action |
+| Denied | `false` | Not do the action |
+| No decision | A `PermitException`, such as `PermitConnectionException` | Not do the action |
+
+The third test finds the most dangerous mistake: code that opens access when the PDP can't be reached.
+
+## Choose a way to answer checks \{#choose}
+
+| Way | What runs | Use it for |
+|---|---|---|
+| [A fake client](#fake-client) | Your code | Most unit tests |
+| [A fake service](#fake-service) | Your code | Code that writes users, roles, or tenants |
+| [A stub PDP](#stub-pdp) | Your code, the SDK, and HTTP | Error handling, and tests of a whole application |
+| [A fake client in ASP.NET Core](#aspnet-core) | Your application with its routes and its authorization | Endpoints |
+| [A real PDP](#real-pdp) | Your code, the SDK, and your policy | A few tests before a release |
+
+The examples on this page are console programs, so that they run without a test framework. In xUnit, NUnit, or MSTest, put each call into a test method, and assert the result in place of printing it.
+
+## Use a fake client \{#fake-client}
+
+The methods of `Permit` are virtual, and the class has a constructor without arguments for a subclass. Such a subclass takes the place of the client in a test.
+
+The example tests this class. It takes the client as an argument, so a test can pass something else:
+
+```csharp title="ReportAccess.cs"
+using PermitSDK;
+
+public sealed record Report(string Key, string Tenant);
+
+public sealed class ReportAccess(Permit permit)
+{
+    // The report is the stored record. Its tenant never comes from the request of the user.
+    public async Task<bool> CanReadAsync(string user, Report report)
+    {
+        var resource = new Resource("document") { Key = report.Key, Tenant = report.Tenant };
+        try
+        {
+            return await permit.CheckAsync(user, "read", resource);
+        }
+        catch (PermitException error)
+        {
+            Console.WriteLine($"No access, because the check failed: {error.Message}");
+            return false;
+        }
+    }
+}
+```
+
+The fake client answers each check with a rule of the test:
+
+```csharp continues title="FakePermit.cs"
+using PermitSDK;
+
+public sealed class FakePermit(Func<User, string, Resource, bool> rule) : Permit
+{
+    public override Task<bool> CheckAsync(
+        User user,
+        string action,
+        Resource resource,
+        IReadOnlyDictionary<string, object?>? context = null,
+        CancellationToken cancellationToken = default
+    ) => Task.FromResult(rule(user, action, resource));
+}
+```
+
+The first rule allows one user, one action, and one report. The second rule throws, as the client does when no PDP answers:
+
+```csharp continues title="Program.cs"
+var stored = new Resource("document") { Key = "report-7", Tenant = "acme" };
+var access = new ReportAccess(
+    new FakePermit((user, action, resource) =>
+        user.Key == "john@permit.io" && action == "read" && resource == stored)
+);
+var report = new Report("report-7", "acme");
+var elsewhere = new Report("report-7", "example-corp");
+Console.WriteLine($"allowed: {await access.CanReadAsync("john@permit.io", report)}");
+Console.WriteLine($"another user: {await access.CanReadAsync("jane@permit.io", report)}");
+Console.WriteLine($"another tenant: {await access.CanReadAsync("john@permit.io", elsewhere)}");
+
+var withoutPdp = new ReportAccess(
+    new FakePermit((_, _, _) => throw new PermitConnectionException("CheckAsync", "no reply"))
+);
+Console.WriteLine($"no decision: {await withoutPdp.CanReadAsync("john@permit.io", report)}");
+```
+
+```text
+allowed: True
+another user: False
+another tenant: False
+No access, because the check failed: CheckAsync: no reply
+no decision: False
+```
+
+- **Compare the whole resource in one test.** The rule above fails the test if your code asks about another object or another tenant. A rule that always returns `true` doesn't find that mistake.
+- **To see that the last test works,** return `true` from the `catch` for a moment. The last line has to change.
+- **A method that the subclass doesn't override** throws an `InvalidOperationException`, so a test never gets an answer that nobody chose.
+- **A mocking library** can make the fake too, such as `new Mock<Permit>()` of Moq or `Substitute.For<Permit>()` of NSubstitute. There, a `CheckAsync` that you didn't set up returns `false`. Set up `BulkCheckAsync` in each test that reaches it: otherwise Moq returns `null`, and NSubstitute returns an empty list, for which `All(allowed => allowed)` is `true`.
+
+Every exception of the SDK has a public constructor. For the types, see [Catch an exception by its type](/sdk/dotnet/errors-and-retries#exception-types).
+
+## Use a fake service \{#fake-service}
+
+A service such as `permit.Users` is an object of its own, with virtual methods too. This example tests that a sign-in syncs the user:
+
+```csharp
+using PermitSDK;
+using PermitSDK.Api;
+
+static Task SignIn(Permit permit, string key, string firstName) =>
+    permit.Users.SyncAsync(new UserCreate { Key = key, FirstName = firstName });
+
+var users = new FakeUsers();
+await SignIn(new PermitWithUsers(users), "john@permit.io", "John");
+foreach (var user in users.Synced)
+{
+    Console.WriteLine($"synced {user.Key}, {user.FirstName}");
+}
+
+public sealed class PermitWithUsers(UsersService users) : Permit
+{
+    public override UsersService Users { get; } = users;
+}
+
+public sealed class FakeUsers : UsersService
+{
+    public List<UserCreate> Synced { get; } = [];
+
+    public override Task<UserSyncResult> SyncAsync(
+        UserCreate user,
+        CancellationToken cancellationToken = default
+    )
+    {
+        Synced.Add(user);
+        var stored = new UserRead { Key = user.Key, FirstName = user.FirstName };
+        return Task.FromResult(new UserSyncResult { Created = true, User = stored });
+    }
+}
+```
+
+```text
+synced john@permit.io, John
+```
+
+## Run a stub PDP \{#stub-pdp}
+
+A stub PDP is a small HTTP server that answers `POST /allowed`, the request of `CheckAsync`. The client is a real one, so the test also runs the options, the request, and the exceptions of the SDK. This program needs a project from `dotnet new web`, or a test project with a reference to the framework `Microsoft.AspNetCore.App`:
+
+```csharp web title="Program.cs"
+using System.Text.Json;
+using PermitSDK;
+
+// The user, the action, the resource type, and the tenant of each check that is allowed.
+string[] rules = ["john@permit.io read document acme"];
+var broken = false;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Logging.ClearProviders();
+await using var pdp = builder.Build();
+pdp.Urls.Add("http://127.0.0.1:0");
+pdp.MapPost("/allowed", (JsonElement check) =>
+{
+    if (broken)
+    {
+        return Results.StatusCode(500);
+    }
+    var user = check.GetProperty("user").GetProperty("key");
+    var resource = check.GetProperty("resource");
+    var asked = $"{user} {check.GetProperty("action")}"
+        + $" {resource.GetProperty("type")} {resource.GetProperty("tenant")}";
+    return Results.Ok(new { allow = rules.Contains(asked) });
+});
+await pdp.StartAsync();
+
+var address = new Uri(pdp.Urls.First());
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        ApiKey = "test",
+        PdpUrl = address,
+        ApiUrl = address,
+        MaxRetries = 0,
+    }
+);
+var report = new Resource("document") { Key = "report-7", Tenant = "acme" };
+Console.WriteLine($"john: {await permit.CheckAsync("john@permit.io", "read", report)}");
+Console.WriteLine($"jane: {await permit.CheckAsync("jane@permit.io", "read", report)}");
+
+broken = true;
+await ShowFailure("status 500");
+await pdp.StopAsync();
+await ShowFailure("no PDP");
+
+async Task ShowFailure(string name)
+{
+    try
+    {
+        await permit.CheckAsync("john@permit.io", "read", report);
+        Console.WriteLine($"{name}: a decision, which is wrong");
+    }
+    catch (PermitException error)
+    {
+        Console.WriteLine($"{name}: no decision, {error.GetType().Name}");
+    }
+}
+```
+
+```text
+john: True
+jane: False
+status 500: no decision, PermitServerException
+no PDP: no decision, PermitConnectionException
+```
+
+- **Port 0** lets the system choose a free port, so that tests can run at the same time.
+- **`ApiUrl`** is the stub too. Without it, a call such as `permit.Users.GetAsync` goes to the Permit API.
+- **`MaxRetries = 0`** makes a failure quick. Otherwise the client sends a failed check again, and waits between the attempts.
+- **An application in another process** can use the stub too. Start the stub on a fixed port, and set `PERMIT_PDP_URL` and `PERMIT_API_URL` to its address, and `PERMIT_API_KEY` to any text, such as `test`.
+- **Tests only.** The stub doesn't look at the API key. It answers only `CheckAsync`, and every other call throws an exception.
+
+## Test an ASP.NET Core application \{#aspnet-core}
+
+`WebApplicationFactory` of the package `Microsoft.AspNetCore.Mvc.Testing` starts your application in the process of the test. Replace the registered client with a fake one, and send requests to your endpoints. The example uses the class [`FakePermit`](#fake-client) and the application from [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core):
+
+```csharp web title="FakePermitServices.cs"
+using PermitSDK;
+
+public static class FakePermitServices
+{
+    public static void Allow(IServiceCollection services) =>
+        services.AddSingleton<Permit>(new FakePermit((_, _, _) => true));
+
+    public static void Deny(IServiceCollection services) =>
+        services.AddSingleton<Permit>(new FakePermit((_, _, _) => false));
+
+    public static void Fail(IServiceCollection services) =>
+        services.AddSingleton<Permit>(
+            new FakePermit((_, _, _) => throw new PermitConnectionException("CheckAsync", "no reply"))
+        );
+}
+
+public sealed class FakePermit(Func<User, string, Resource, bool> rule) : Permit
+{
+    public override Task<bool> CheckAsync(
+        User user,
+        string action,
+        Resource resource,
+        IReadOnlyDictionary<string, object?>? context = null,
+        CancellationToken cancellationToken = default
+    ) => Task.FromResult(rule(user, action, resource));
+}
+```
+
+In the test, pass one of the methods to the factory: `factory.WithWebHostBuilder(host => host.ConfigureTestServices(FakePermitServices.Deny)).CreateClient()`. The last registration of `Permit` wins, so the application never creates the real client and needs no API key.
+
+For the user of the request, add an authentication handler for tests, as in [Mock authentication](https://learn.microsoft.com/aspnet/core/test/integration-tests#mock-authentication). Give it the claims that your application reads, such as the user key and the tenant. Then test each protected endpoint:
+
+| Request | Client | Expected status |
+|---|---|---|
+| With a user and a tenant | `FakePermitServices.Allow` | `200` |
+| With a user and a tenant | `FakePermitServices.Deny` | `403` |
+| With a user and a tenant | `FakePermitServices.Fail` | `403` |
+| With a user, and without the tenant | `FakePermitServices.Allow` | `403` |
+| Without a user | `FakePermitServices.Allow` | `401`, or a redirect to the sign-in page |
+
+The row without the tenant is for an endpoint with `[RequirePermission]`, which takes the tenant from the claims. An endpoint that [takes the tenant from the stored object](/sdk/dotnet/aspnet-core#check-after-loading) answers `200` there.
+
+An endpoint that nobody protected passes the first test and fails the second one.
+
+## Test with a real PDP \{#real-pdp}
+
+A test that uses your real policy needs an environment of its own, so that its users and roles don't mix with your other data. Run a container PDP with the API key of that environment, and send the writes of the test through the PDP. A check right after a write then sees it:
+
+```csharp
+using PermitSDK;
+using PermitSDK.Api;
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        FactsViaPdp = true,
+        WaitForSync = TimeSpan.FromSeconds(10),
+        SyncPolicy = SyncPolicy.Fail,
+    }
+);
+
+await permit.Users.SyncAsync(new UserCreate { Key = "test-user" });
+await permit.Users.AssignRoleAsync(
+    "test-user",
+    new UserRoleCreate { Role = "viewer", Tenant = "default" }
+);
+
+Console.WriteLine($"a viewer reads: {await permit.CheckAsync("test-user", "read", "document")}");
+Console.WriteLine($"a viewer deletes: {await permit.CheckAsync("test-user", "delete", "document")}");
+```
+
+For a role `viewer` that grants only `read`, the example prints:
+
+```text
+a viewer reads: True
+a viewer deletes: False
+```
+
+With `SyncPolicy.Fail`, a write that doesn't reach the PDP in time throws an exception, and the test doesn't check old data. See [Facts through the PDP](/sdk/dotnet/configuration#facts-via-pdp). To create the environment from a program, see [Administer environments with the .NET SDK](/sdk/dotnet/environment-administration).
+
+## Next steps
+
+- [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core).
+- [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+- [Test authorization policies](/how-to/SDLC/authz-testing).
+- [Manage the policy life cycle with CI/CD](/how-to/SDLC/CI-CD).

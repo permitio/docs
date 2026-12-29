@@ -1,0 +1,580 @@
+---
+sidebar_position: 1.5
+title: Check permissions in Go web frameworks
+sidebar_label: Web frameworks
+description: "Guard net/http, chi, Gin, and Echo routes and gRPC methods with the Go SDK: one client, one check function, and no access when a check fails."
+---
+
+A web application asks Permit.io before it answers a request, and it has to refuse the request when there is no answer. This guide is for Go developers who add permission checks to `net/http`, chi, Gin, Echo, or gRPC servers. It describes version 2 of the SDK, `github.com/permitio/permit-golang/v2`.
+
+Every example uses the same check function. Write it once, and each framework needs a few lines more.
+
+## Prerequisites
+
+- The Go SDK, and a running policy decision point (PDP). See [Check permissions with the Go SDK](/sdk/golang/quickstart-golang).
+- The environment variables `PERMIT_API_KEY` and `PERMIT_PDP_URL`.
+- A login that tells your application who the user is. Permit doesn't authenticate users.
+
+## Decide where to check \{#where-to-check}
+
+| Place | What it knows | Use it for |
+|---|---|---|
+| Middleware or an interceptor for one route | The user, the action of the route, and the ID in the path or the message | A decision about one object, after it loads the record |
+| The handler | Also the body of the request, and other records | A change of the tenant, or a change of more than one record |
+
+Create one client when the application starts, and share it between all requests. A client is safe for concurrent use. A client for each request opens a new connection to the PDP each time.
+
+Give each outcome its own status:
+
+| Outcome | HTTP status | gRPC code |
+|---|---|---|
+| Nobody is signed in | 401 | `Unauthenticated` |
+| The record doesn't exist | 404 | `NotFound` |
+| `client.Check()` returns `false` and a `nil` error | 403 | `PermissionDenied` |
+| `client.Check()` returns an error, so there is no decision | 500 | `Internal` |
+
+:::danger Take the user and the tenant from your own data
+Read the user from the session or the verified token, and the tenant from the record. A user key or a tenant in the parameters, the body, or a header of the request is a claim of the caller. With it, a caller can act as somebody else.
+
+The PDP doesn't compare the tenant of a check with the tenant of the stored object. A check with a wrong tenant can allow an object that the user must not see.
+:::
+
+:::warning Confirm the email before you use it as the user key
+If your application doesn't confirm an email, a visitor can sign up with the email of somebody who has access in Permit, and gets that access. An ID that never changes, such as the ID in your database, is a safer user key.
+:::
+
+## Write the check once \{#authorize}
+
+### 1. Add the sign-in and the records \{#sign-in}
+
+This file stands for the two parts that your application has already: a login, and a database. `signIn` puts the key of the user into the context of the request:
+
+```go title="app.go"
+package main
+
+import (
+	"context"
+	"net/http"
+)
+
+// sessions stands for your login. Verify a session or a token here.
+var sessions = map[string]string{
+	"Bearer demo-john": "john@permit.io",
+	"Bearer demo-jane": "jane@permit.io",
+}
+
+// documents stands for your database.
+var documents = map[string]document{
+	"report-7": {ID: "report-7", Tenant: "acme-corp", Title: "Budget"},
+	"report-8": {ID: "report-8", Tenant: "globex", Title: "Salaries"},
+}
+
+type document struct{ ID, Tenant, Title string }
+
+type userKey struct{}
+
+func signIn(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, ok := sessions[r.Header.Get("Authorization")]; ok {
+			r = r.WithContext(context.WithValue(r.Context(), userKey{}, user))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+### 2. Add the check \{#check-function}
+
+`authorize` returns the document only when the PDP allows the action. In every other case, it returns an error and an empty document:
+
+```go title="authorize.go"
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+var (
+	errSignedOut = errors.New("sign in first")
+	errNotFound  = errors.New("no such document")
+	errDenied    = errors.New("no access")
+)
+
+func authorize(ctx context.Context, client *permit.Client, action, id string) (document, error) {
+	user, _ := ctx.Value(userKey{}).(string)
+	if user == "" {
+		return document{}, errSignedOut
+	}
+	doc, ok := documents[id]
+	if !ok {
+		return document{}, errNotFound
+	}
+	if doc.Tenant == "" {
+		return document{}, fmt.Errorf("document %s has no tenant", id)
+	}
+	allowed, err := client.Check(ctx, permit.User{Key: user}, action,
+		permit.Resource{Type: "document", Key: doc.ID, Tenant: doc.Tenant})
+	if err != nil {
+		return document{}, fmt.Errorf("check permission: %w", err)
+	}
+	if !allowed {
+		return document{}, errDenied
+	}
+	return doc, nil
+}
+
+// refusal returns the HTTP status and the text for an error of authorize.
+func refusal(err error) (int, string) {
+	switch {
+	case errors.Is(err, errSignedOut):
+		return http.StatusUnauthorized, errSignedOut.Error()
+	case errors.Is(err, errNotFound):
+		return http.StatusNotFound, errNotFound.Error()
+	case errors.Is(err, errDenied):
+		return http.StatusForbidden, errDenied.Error()
+	default:
+		slog.Error("no permission decision", "error", err)
+		return http.StatusInternalServerError, "the permission check failed"
+	}
+}
+```
+
+- **An unknown error is a refusal.** `refusal` has no case that lets a request pass, so a new kind of error can't open access.
+- **A record without a tenant is a refusal.** The SDK checks a resource with an empty `Tenant` in the [default tenant](/sdk/golang/configuration#default-tenant), where the user can have other roles. `authorize` returns an error for such a record.
+- **The caller doesn't see the cause.** The error of the SDK names the PDP and its address. Log it, and send a short text to the caller.
+- **404 and 403.** This code tells a signed-in user that a document exists. If the IDs are secret, return `errNotFound` for a denial too.
+
+## Guard net/http routes \{#net-http}
+
+`require` is middleware for one route. It checks the permission, and passes the document to the handler in the context of the request:
+
+```go title="middleware.go"
+package main
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+type documentKey struct{}
+
+func require(client *permit.Client, action string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			doc, err := authorize(r.Context(), client, action, r.PathValue("id"))
+			if err != nil {
+				status, text := refusal(err)
+				http.Error(w, text, status)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), documentKey{}, doc)))
+		})
+	}
+}
+```
+
+The server names the action next to each route:
+
+```go title="main.go"
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	client, err := permit.New(permit.WithPDPTimeout(2 * time.Second))
+	if err != nil {
+		log.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /documents/{id}", require(client, "read")(http.HandlerFunc(show)))
+	mux.Handle("DELETE /documents/{id}", require(client, "delete")(http.HandlerFunc(remove)))
+
+	log.Fatal(http.ListenAndServe("localhost:4000", signIn(mux)))
+}
+
+func show(w http.ResponseWriter, r *http.Request) {
+	doc := r.Context().Value(documentKey{}).(document)
+	fmt.Fprintln(w, doc.Title)
+}
+
+func remove(w http.ResponseWriter, r *http.Request) {
+	doc := r.Context().Value(documentKey{}).(document)
+	// Delete the document from your own database here.
+	fmt.Fprintln(w, "deleted", doc.ID)
+}
+```
+
+`permit.WithPDPTimeout()` ends a permission check after two seconds. The default is 30 seconds, and a request would wait for that time when the PDP doesn't answer. See [Timeouts](/sdk/golang/configuration#timeouts).
+
+Start the server with `go run .`, and send requests as John, who has a role in `acme-corp` that grants `read`, and as Jane, who has no role:
+
+```bash
+curl -i -H 'Authorization: Bearer demo-john' http://localhost:4000/documents/report-7
+curl -i -H 'Authorization: Bearer demo-jane' http://localhost:4000/documents/report-7
+```
+
+| Request | Response |
+|---|---|
+| John reads `report-7` | 200, `Budget` |
+| Jane reads `report-7` | 403, `no access` |
+| John deletes `report-7`, or reads `report-8` of the tenant `globex` | 403, `no access` |
+| John reads `report-9` | 404, `no such document` |
+| Nobody is signed in | 401, `sign in first` |
+| John reads `report-7`, and the PDP doesn't run | 500, `the permission check failed` |
+
+Send these requests to each route that you guard. Stop the PDP for the last one.
+
+:::warning A route without require runs without a check
+The router doesn't know which routes need a permission. When you add a route, add `require` in the same change, and test the route with a user who is denied.
+:::
+
+### Filter a list in a handler \{#list}
+
+A route that returns a list has no single object. Read the records, and let the PDP pick those that the user can read, with one request:
+
+```go title="list.go"
+package main
+
+import (
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/permitio/permit-golang/v2"
+)
+
+func list(client *permit.Client) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, _ := r.Context().Value(userKey{}).(string)
+		if user == "" {
+			http.Error(w, errSignedOut.Error(), http.StatusUnauthorized)
+			return
+		}
+		all := slices.SortedFunc(maps.Values(documents), func(a, b document) int {
+			return strings.Compare(a.ID, b.ID)
+		})
+		all = slices.DeleteFunc(all, func(doc document) bool { return doc.Tenant == "" })
+		readable, err := permit.FilterObjects(r.Context(), client, all,
+			func(doc document) permit.CheckRequest {
+				return permit.CheckRequest{
+					User:     permit.User{Key: user},
+					Action:   "read",
+					Resource: permit.Resource{Type: "document", Key: doc.ID, Tenant: doc.Tenant},
+				}
+			})
+		if err != nil {
+			status, text := refusal(err)
+			http.Error(w, text, status)
+			return
+		}
+		for _, doc := range readable {
+			fmt.Fprintln(w, doc.Title)
+		}
+	}
+}
+```
+
+Add the route with `mux.HandleFunc("GET /documents", list(client))`. John gets `Budget`, and Jane gets an empty list. When the PDP doesn't run, both get the status 500 and no list. The handler leaves out a record without a tenant, as `authorize` refuses it.
+
+In your application, read one page of records from the database, and filter that page. See [Filter a slice of objects](/sdk/golang/permission-checks#filter-objects).
+
+### Check a route that creates an object \{#create}
+
+A new object has no key yet, so check the resource type in the tenant that gets the object: `permit.Resource{Type: "document", Tenant: tenant}`. Then create the object in that same tenant. The tenant can come from the request here, because the PDP counts only the roles that the user has in it. Return an error when the tenant is empty. Otherwise the check applies to the [default tenant](/sdk/golang/configuration#default-tenant).
+
+## Guard chi routes \{#chi}
+
+chi uses the middleware of `net/http`, so `require` works without a change. Add it to one route with `With`:
+
+```go title="main.go"
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/permitio/permit-golang/v2"
+)
+
+func main() {
+	client, err := permit.New(permit.WithPDPTimeout(2 * time.Second))
+	if err != nil {
+		log.Fatal(err)
+	}
+	router := chi.NewRouter()
+	router.Use(signIn)
+	router.With(require(client, "read")).Get("/documents/{id}", show)
+
+	log.Fatal(http.ListenAndServe("localhost:4000", router))
+}
+
+func show(w http.ResponseWriter, r *http.Request) {
+	doc := r.Context().Value(documentKey{}).(document)
+	fmt.Fprintln(w, doc.Title)
+}
+```
+
+Install chi with `go get github.com/go-chi/chi/v5`. Use `With` or a sub-router whose path has the ID, and not `router.Use` on the top router: there, chi hasn't matched the path yet, `r.PathValue("id")` is empty, and every signed-in user gets the status 404.
+
+## Guard Gin routes \{#gin}
+
+In Gin, middleware ends a request with `c.Abort...`. This program uses `app.go` and `authorize.go`:
+
+```go title="main.go"
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/permitio/permit-golang/v2"
+)
+
+func requirePermission(client *permit.Client, action string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		doc, err := authorize(c.Request.Context(), client, action, c.Param("id"))
+		if err != nil {
+			status, text := refusal(err)
+			c.AbortWithStatusJSON(status, gin.H{"error": text})
+			return
+		}
+		c.Set("document", doc)
+	}
+}
+
+func main() {
+	client, err := permit.New(permit.WithPDPTimeout(2 * time.Second))
+	if err != nil {
+		log.Fatal(err)
+	}
+	router := gin.Default()
+	router.GET("/documents/:id", requirePermission(client, "read"), func(c *gin.Context) {
+		doc := c.MustGet("document").(document)
+		c.JSON(http.StatusOK, gin.H{"title": doc.Title})
+	})
+
+	log.Fatal(http.ListenAndServe("localhost:4000", signIn(router)))
+}
+```
+
+John gets `{"title":"Budget"}`. Jane gets `{"error":"no access"}` with the status 403.
+
+- **Abort, and then return.** `c.JSON()` and a `return` don't stop the chain. Without an `Abort` method, Gin runs the handler of the route after a denial.
+- **Pass `c.Request.Context()`.** It ends when the caller closes the connection, and it holds the user that `signIn` stored.
+- **`Use` covers later routes only.** Gin adds the middleware of `router.Use()` to the routes that you register after it.
+
+## Guard Echo routes \{#echo}
+
+In Echo, middleware ends a request when it returns an error and doesn't call `next`. This program uses `app.go` and `authorize.go`, and version 5 of Echo:
+
+```go title="main.go"
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/labstack/echo/v5"
+	"github.com/permitio/permit-golang/v2"
+)
+
+func requirePermission(client *permit.Client, action string) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			doc, err := authorize(c.Request().Context(), client, action, c.Param("id"))
+			if err != nil {
+				status, text := refusal(err)
+				return echo.NewHTTPError(status, text)
+			}
+			c.Set("document", doc)
+			return next(c)
+		}
+	}
+}
+
+func main() {
+	client, err := permit.New(permit.WithPDPTimeout(2 * time.Second))
+	if err != nil {
+		log.Fatal(err)
+	}
+	e := echo.New()
+	e.GET("/documents/:id", func(c *echo.Context) error {
+		doc, err := echo.ContextGet[document](c, "document")
+		if err != nil {
+			return err
+		}
+		return c.JSON(http.StatusOK, map[string]string{"title": doc.Title})
+	}, requirePermission(client, "read"))
+
+	log.Fatal(http.ListenAndServe("localhost:4000", signIn(e)))
+}
+```
+
+John gets `{"title":"Budget"}`. Jane gets `{"message":"no access"}` with the status 403.
+
+In version 4 of Echo, the import path is `github.com/labstack/echo/v4`, and a handler takes an `echo.Context` and not a pointer. Change the two `*echo.Context`, and read the document with `c.Get("document").(document)`.
+
+## Guard gRPC methods \{#grpc}
+
+An interceptor sees each call before your service does. This one has a list of the methods and their actions, and refuses a method that isn't in the list:
+
+```go title="interceptor.go"
+package main
+
+import (
+	"context"
+	"errors"
+
+	"github.com/permitio/permit-golang/v2"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// actions has the action that each method needs. A method without an entry is refused.
+var actions = map[string]string{
+	"/documents.v1.Documents/GetDocument":   "read",
+	"/documents.v1.Documents/WatchDocument": "read",
+}
+
+// documentRequest is a message with a field document_id. The generated code has this method.
+type documentRequest interface{ GetDocumentId() string }
+
+func authorizeCall(ctx context.Context, client *permit.Client, method string, req any) error {
+	action, known := actions[method]
+	message, hasID := req.(documentRequest)
+	if !known || !hasID {
+		return status.Error(codes.PermissionDenied, errDenied.Error())
+	}
+	_, err := authorize(ctx, client, action, message.GetDocumentId())
+	if err == nil {
+		return nil
+	}
+	code := codes.Internal
+	switch {
+	case errors.Is(err, errSignedOut):
+		code = codes.Unauthenticated
+	case errors.Is(err, errNotFound):
+		code = codes.NotFound
+	case errors.Is(err, errDenied):
+		code = codes.PermissionDenied
+	}
+	_, text := refusal(err)
+	return status.Error(code, text)
+}
+
+func unaryGuard(client *permit.Client) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if err := authorizeCall(ctx, client, info.FullMethod, req); err != nil {
+			return nil, err
+		}
+		return handler(ctx, req)
+	}
+}
+```
+
+gRPC doesn't run a unary interceptor for a streaming method. A stream has no message yet when it starts, so this second interceptor checks each message that the service receives. Until a message passes the check, the service can't send a message:
+
+```go title="stream.go"
+package main
+
+import (
+	"sync/atomic"
+
+	"github.com/permitio/permit-golang/v2"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type guardedStream struct {
+	grpc.ServerStream
+	client  *permit.Client
+	method  string
+	allowed atomic.Bool
+}
+
+func (s *guardedStream) RecvMsg(message any) error {
+	if err := s.ServerStream.RecvMsg(message); err != nil {
+		return err
+	}
+	err := authorizeCall(s.Context(), s.client, s.method, message)
+	s.allowed.Store(err == nil)
+	return err
+}
+
+func (s *guardedStream) SendMsg(message any) error {
+	if !s.allowed.Load() {
+		return status.Error(codes.PermissionDenied, errDenied.Error())
+	}
+	return s.ServerStream.SendMsg(message)
+}
+
+func streamGuard(client *permit.Client) grpc.StreamServerInterceptor {
+	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		return handler(srv, &guardedStream{ServerStream: stream, client: client, method: info.FullMethod})
+	}
+}
+```
+
+Give both interceptors to the server, behind the ones of your login:
+
+```go
+server := grpc.NewServer(
+	grpc.ChainUnaryInterceptor(signInUnary, unaryGuard(client)),
+	grpc.ChainStreamInterceptor(signInStream, streamGuard(client)),
+)
+```
+
+`signInUnary` and `signInStream` stand for the interceptors of your login. They verify the caller, and store the key of the user in the context under `userKey{}`, as `signIn` does for HTTP.
+
+- **The order.** gRPC runs the interceptors in the order of the arguments. In front of the login, the guard finds no user and refuses every call with `Unauthenticated`.
+- **Work before the first message.** The guard can't stop what a streaming method does before it reads a message. Read the first message at the start of the method.
+- **A long stream.** The check runs when a message arrives. A user who loses the permission still gets the replies of a stream that is open. For a stream that stays open for a long time, check again in a timer, and end the stream when the check doesn't return `true`.
+- **Health checks and reflection.** The guard refuses them too, because they aren't in the list. If you need them, let their exact method names pass before the check.
+
+## Check permissions in background jobs \{#jobs}
+
+A job runs after the request, and the user can lose the permission in between. Pass the user key to the job, and check again when the job starts. If the check returns an error, let the job fail, so that your queue runs it again later. Don't use the context of the request in a goroutine that outlives the request, because it ends with the request, and the check then returns an error that matches `context.Canceled`.
+
+## Mistakes to avoid \{#mistakes}
+
+| Mistake | What happens | Do this |
+|---|---|---|
+| `allowed, _ := client.Check(...)` | When the PDP is down, every user gets "no access", and your log has no reason for it | Read `err` first, log it, and answer with a server error. |
+| `if err != nil { log.Print(err) }` without a `return` | The code after it runs without a decision | Return in the branch of the error. |
+| `http.Error()` without a `return` | The handler still does the work | Return after each refusal. |
+| The tenant of the request in a check of one record | A role in that tenant opens a record of another tenant | Take the tenant from the record. |
+| One check, and then a change of the tenant or of another record | The PDP never decided about the new tenant or the other record | Check again with that key and tenant before you save. |
+| A check without a `Key` where you mean one record | The PDP answers for the resource type, and not for this record | Name the `Key` and the `Tenant` of the record. |
+| A check in a loop | One request to the PDP for each record | Use [`permit.FilterObjects` or `client.BulkCheck`](/sdk/golang/permission-checks#bulk-check). |
+
+## Next steps
+
+- [Test Go code that checks permissions](/sdk/golang/testing)
+- [Permission checks with the Go SDK](/sdk/golang/permission-checks)
+- [Handle errors and retries in the Go SDK](/sdk/golang/errors-and-retries)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)
