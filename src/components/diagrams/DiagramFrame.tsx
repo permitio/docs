@@ -50,6 +50,10 @@ export function DecisionReceipt({
       <div className={styles.receiptHead}>
         <span className={styles.receiptTitle}>{title}</span>
         <span className={styles.verdict} data-verdict={verdict}>
+          <i
+            className={verdict === "deny" ? "ri-close-line" : "ri-check-line"}
+            aria-hidden="true"
+          />
           {verdict}
         </span>
       </div>

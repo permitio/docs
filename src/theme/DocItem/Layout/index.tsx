@@ -18,6 +18,8 @@ import DocItemContent from "@theme/DocItem/Content";
 import DocBreadcrumbs from "@theme/DocBreadcrumbs";
 import ContentVisibility from "@theme/ContentVisibility";
 import type { Props } from "@theme/DocItem/Layout";
+import PageArt from "@site/src/components/art/PageArt";
+import { PAGE_ART } from "@site/src/data/art";
 
 // Permit customisation: layout classes are global `pm-doc-item__*` names
 // styled in src/css/components/_doc-item.scss (no CSS module).
@@ -46,6 +48,8 @@ export default function DocItemLayout({ children }: Props): ReactNode {
   const docTOC = useDocTOC();
   const { metadata, frontMatter } = useDoc();
   const windowSize = useWindowSize();
+  // Permit customisation: a rendered object beside the title of a section's first page.
+  const art = PAGE_ART[metadata.permalink.replace(/\/$/, "")];
   // Permit customisation: page-level layout front matter.
   // - full_width: widen the content container on desktop (and SSR)
   // - full_width_container: remove column padding and max-width entirely
@@ -73,7 +77,10 @@ export default function DocItemLayout({ children }: Props): ReactNode {
             {!hideBreadcrumbs && <DocBreadcrumbs />}
             <DocVersionBadge />
             {docTOC.mobile}
-            <DocItemContent>{children}</DocItemContent>
+            <div className={clsx("pm-doc-item__body", art && "pm-doc-item__body--art")}>
+              {art && <PageArt id={art} className="pm-doc-item__art" eager />}
+              <DocItemContent>{children}</DocItemContent>
+            </div>
             <DocItemFooter />
           </article>
           <DocItemPaginator />
