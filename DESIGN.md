@@ -1,10 +1,9 @@
 ---
-name: Permit.io Docs
-description: Developer documentation for Permit.io, on the www.permit.io "precision industrial" design system.
+name: Permit Docs
+description: Developer documentation for Permit, on the www.permit.io "precision industrial" design system.
 colors:
   accent: "#944eef"
   button: "#7b35dc"
-  button-hover: "#6a2bc4"
   on-primary: "#fdfcff"
   night: "#26212e"
   graphite: "#161522"
@@ -81,7 +80,7 @@ rounded:
   panel: "14px"
 ---
 
-# Design System: Permit.io Docs
+# Design System: Permit Docs
 
 ## Overview
 
@@ -91,11 +90,13 @@ The source of truth is code: `src/css/tokens.scss` (every colour, with its contr
 
 **The Mirror Rule.** Brand tokens mirror www.permit.io. Change a brand value in both places together.
 
+The name is Permit, not Permit.io, in the logo, titles and interface. Web and email addresses keep `.io`.
+
 ## Colors
 
 Every colour is a role in `tokens.scss`. Components read `--pm-*` tokens, or the Infima variables mapped onto them, never raw hex.
 
-- **Violet** is the system and its actions. `--pm-purple` draws lines, active rules and focus rings and is never text. `--pm-link` is every violet word. `--pm-button` fills primary buttons, the same on every surface.
+- **Violet** is the system and its actions. `--pm-purple` draws lines, active rules and focus rings and is never text. `--pm-link` is every violet word. The violet key (`--pm-key-primary`) is the primary button, the same on every surface.
 - **Neutrals**: paper page, ceramic insets (inline code, notes, table heads), hairline borders. Three inks: `--pm-text`, `--pm-text-2` for secondary copy, `--pm-text-muted` for labels and marks.
 - **Status**: green means allowed, red means denied or dangerous, amber means a warning. An allow or deny verdict always pairs an icon with the word. None of them decorates.
 
@@ -120,16 +121,16 @@ No text below 13px. Links in running text are always underlined.
 
 ## Elevation and shape
 
-Flat. Depth is a surface step or a 1px hairline; the only shadow is under the navbar dropdown. Radii: chip and inline code 4px, controls 6px, cards, code, tables and callouts 10px, the hero's code panel 14px. No glows, no gradients, no hover lifts.
+Flat. Depth is a surface step or a 1px hairline; the navbar dropdown, and buttons, are the exceptions. Radii: chip and inline code 4px, controls 6px, buttons 8px, cards, code, tables and callouts 10px, the hero's code panel 14px. No glows, no gradients and no hover lifts outside a button. A box that scrolls sideways shows a soft shade at the edge it continues past (`mixins.scroll-shade`).
 
 ## Components
 
-- **Buttons**: `mixins.button-primary`, or transparent with a `--pm-border-strong` edge. One primary per section.
+- **Buttons**: keys, as on www.permit.io: glass in a satin bezel. `mixins.button-primary` is violet glass, `mixins.button-clear` its clear sibling. One primary per section. Small tools (copy, enlarge, close) stay flat.
 - **Cards**: paper on paper with a hairline that darkens on hover. A card has its own rendered object, a real step number, or nothing. No icon tiles.
 - **Code**: graphite in both colour modes, mono file name, language tabs with a 2px violet rule. Highlighted lines get a violet tint and a 2px inset rule.
 - **Admonitions**: note and tip are ceramic asides; info has a violet tint; only warning and danger take a status colour, so a coloured box means "stop and read".
-- **Tables**: a hairline frame, ceramic head, row hairlines. No zebra, no vertical rules. Tables with 15+ rows keep a sticky header.
-- **Diagrams**: `StageFlow` for a request in stages, `DiagramFrame` around it. Mermaid is painted from tokens in `_mermaid.scss`; a diagram's own `style` lines still win, so use palette values there.
+- **Tables**: a hairline frame, ceramic head, row hairlines. No zebra, no vertical rules. Tables with 15+ rows keep a sticky header. On a phone, code in cells wraps, and tables of four or more columns hold their first column while the rest scrolls.
+- **Diagrams**: `StageFlow` for a request in stages, `DiagramFrame` around it. Mermaid is painted from tokens in `_mermaid.scss`; a diagram's own `style` lines still win, so use palette values there. `src/theme/Mermaid` keeps labels at 12px or more: a wide diagram scrolls in its own box and opens at full size with Enlarge.
 
 ## Rendered objects
 

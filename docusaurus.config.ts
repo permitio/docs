@@ -18,7 +18,7 @@ const activeAnnouncement =
     : undefined;
 
 const config: Config = {
-  title: "Permit.io Documentation",
+  title: "Permit Documentation",
   stylesheets: ["https://cdn.jsdelivr.net/npm/remixicon@4.2.0/fonts/remixicon.css"],
   tagline:
     "Permit is a Fullstack Authorization as a Service, allowing you to configure policies with a no-code UI and bake in enforcement points into your application, never having to write permissions again.",
@@ -111,7 +111,27 @@ const config: Config = {
           baseSettings: {
             apiKey: "446287e718c0fd535135e7e51147a028a61120d17fd74d2f",
             primaryBrandColor: "#7b35dc",
-            organizationDisplayName: "Permit.io",
+            organizationDisplayName: "Permit",
+            theme: {
+              // On a phone the button is its icon alone, so that it covers less of the page. The
+              // words stay in the DOM, visually hidden, as the button's accessible name.
+              styles: [
+                {
+                  key: "pm-ask-ai",
+                  type: "style",
+                  value: `
+                    @media (max-width: 996px) {
+                      .ikp-chat-button__button { width: 48px; height: 48px; padding: 0; justify-content: center; }
+                      .ikp-chat-button__avatar-content { margin: 0 !important; }
+                      .ikp-chat-button__text {
+                        position: absolute; width: 1px; height: 1px;
+                        overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+                      }
+                    }
+                  `,
+                },
+              ],
+            },
           },
         },
         SearchBar: {
@@ -121,7 +141,7 @@ const config: Config = {
           baseSettings: {
             apiKey: "446287e718c0fd535135e7e51147a028a61120d17fd74d2f",
             primaryBrandColor: "#7b35dc",
-            organizationDisplayName: "Permit.io",
+            organizationDisplayName: "Permit",
             theme: {
               // The trigger renders in a shadow root, so navbar CSS cannot reach
               // it; page tokens (custom properties) still inherit. It fills the
@@ -189,7 +209,7 @@ const config: Config = {
     navbar: {
       hideOnScroll: false,
       logo: {
-        alt: "Permit.io Docs",
+        alt: "Permit Docs",
         // The navbar and the footer are dark in both colour modes.
         src: "logo/logo-dark.svg",
         href: "/",
@@ -252,7 +272,7 @@ const config: Config = {
           type: "html",
           position: "right",
           className: "pm-nav-icon",
-          value: `<a href="${siteLinks.GITHUB}" target="_blank" rel="noopener noreferrer" aria-label="Permit.io on GitHub"><i class="ri-github-fill" aria-hidden="true"></i><span class="pm-nav-icon__label">GitHub</span></a>`,
+          value: `<a href="${siteLinks.GITHUB}" target="_blank" rel="noopener noreferrer" aria-label="Permit on GitHub"><i class="ri-github-fill" aria-hidden="true"></i><span class="pm-nav-icon__label">GitHub</span></a>`,
         },
         {
           type: "html",
@@ -265,7 +285,7 @@ const config: Config = {
     footer: {
       // No `style: "dark"`: _footer.scss paints it from the night tokens.
       logo: {
-        alt: "Permit.io Docs",
+        alt: "Permit Docs",
         // The navbar and the footer are dark in both colour modes.
         src: "logo/logo-dark.svg",
         href: "/",
@@ -311,7 +331,7 @@ const config: Config = {
         },
       ],
       copyright: [
-        `<span class="pm-footer-copyright">&copy; ${new Date().getFullYear()} Permit.io</span>`,
+        `<span class="pm-footer-copyright">&copy; ${new Date().getFullYear()} Permit</span>`,
         '<ul class="pm-footer-social">',
         ...[
           ["GitHub", siteLinks.GITHUB, "ri-github-fill"],
@@ -321,7 +341,7 @@ const config: Config = {
           ["LinkedIn", siteLinks.LINKEDIN, "ri-linkedin-box-fill"],
         ].map(
           ([name, href, icon]) =>
-            `<li><a href="${href}" target="_blank" rel="noopener noreferrer" aria-label="Permit.io on ${name}"><i class="${icon}" aria-hidden="true"></i></a></li>`,
+            `<li><a href="${href}" target="_blank" rel="noopener noreferrer" aria-label="Permit on ${name}"><i class="${icon}" aria-hidden="true"></i></a></li>`,
         ),
         "</ul>",
       ].join(""),
