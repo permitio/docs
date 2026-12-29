@@ -8,7 +8,7 @@ description: "Run day-2 operations on a self-hosted Permit Platform: credentials
 The on-premises installer is available to Enterprise customers with an on-premises license. To get a license, [contact Permit.io](https://www.permit.io/demo).
 :::
 
-This page is for operators who run a self-hosted Permit Platform on Kubernetes. It covers day-2 operations: signing in, reaching the admin consoles, checking health, applying configuration changes, scaling, backing up, upgrading, rotating certificates, collecting a support bundle, and uninstalling. For every `values.yaml` key and installer flag, see the [on-premises reference](/how-to/deploy/on-prem/reference). For fixes to specific errors, see [on-premises troubleshooting](/how-to/deploy/on-prem/troubleshooting).
+This page is for operators who run a self-hosted Permit Platform on Kubernetes. It covers day-2 operations: signing in, reaching the admin consoles, checking health, applying configuration changes, managing the license, scaling, backing up, upgrading, rotating certificates, collecting a support bundle, and uninstalling. For every `values.yaml` key and installer flag, see the [on-premises reference](/how-to/deploy/on-prem/reference). For fixes to specific errors, see [on-premises troubleshooting](/how-to/deploy/on-prem/troubleshooting).
 
 ## Before you begin
 
@@ -16,17 +16,17 @@ This page is for operators who run a self-hosted Permit Platform on Kubernetes. 
 - Configure `kubectl` and `helm` with access to the cluster and the Permit Platform namespace.
 - Run the commands on this page from the root of the extracted installer package. The package contains the `charts/permit-platform/` and `scripts/` directories.
 
-The commands use the default namespace, `permit-platform`. If you installed with `--namespace`, replace `permit-platform` with your namespace. The installer deploys three Helm releases into that namespace: `third-party-services`, `migrations`, and `permit-platform`.
+The commands use the default namespace, `permit-platform`. If you installed with `--namespace`, replace `permit-platform` with your namespace. Every script of the package that works on the cluster takes the namespace with `-n` or `--namespace`: the installer, `troubleshoot.sh`, `uninstall.sh`, and `restore-databases.sh`. Pass your namespace to each of them. Without it, the first three use `permit-platform`, and `restore-databases.sh` stops with `-n NAMESPACE is missing`. The installer deploys three Helm releases into that namespace: `third-party-services`, `migrations`, and `permit-platform`.
 
-Several procedures on this page re-run the installer, and every one of them shows `--gke --skip-images`. Replace those flags with the flags you installed with: `--gke` for any existing Kubernetes cluster, `--openshift` for OpenShift, or `--kind` for a local Kind cluster. A run with no target flag takes the Kind path and fails on an existing cluster, so never drop the target flag. See [Installer command reference](/how-to/deploy/on-prem/reference#installation-command-reference).
+Several procedures on this page re-run the installer. Add the flags you installed with to every run: `--namespace` if you used it, `--openshift` for OpenShift or `--kind` for a local Kind cluster, and options such as `--skip-tls-check` or `--small`. A run without `--namespace` works on `permit-platform`, so it can start a second platform there instead of changing yours. Without a target flag, the installer uses the cluster in your current `kubectl` context. Packages before 1.1.0 need `--gke` for an existing Kubernetes cluster. See [Installer command reference](/how-to/deploy/on-prem/reference#installation-command-reference).
 
 ## Sign in and reach the platform \{#post-installation-access}
 
 ### Open the Permit frontend \{#primary-application-access}
 
-Open `https://` plus the domain you set in `global.frontendDomain`, and sign in with the admin username and the admin password from the end of the installation output. A successful sign-in opens the Permit Policy Editor.
+Open `https://` plus the domain you set in `global.frontendDomain`, and sign in with the user name `admin` and the admin password. A successful sign-in opens the Permit Policy Editor.
 
-The installer generates the admin password and prints it at the end of the installation. The installer stores the password in the `global-infrastructure-secret` secret under the `KEYCLOAK_ADMIN_PASSWORD` key. To read it again:
+The installer generates the admin password, and prints the command that reads it at the end of the installation. The installer stores the password in the `global-infrastructure-secret` secret under the `KEYCLOAK_ADMIN_PASSWORD` key. To read it again:
 
 ```bash
 # Retrieve admin password
@@ -49,7 +49,7 @@ On the public listener, every other path under `/auth` returns `404`. [Reach the
 
 ### Retrieve service credentials \{#retrieving-service-credentials}
 
-The installer generates the passwords for Keycloak, RabbitMQ, and PostgreSQL and stores them in `global-infrastructure-secret`. When you run the installer again, it reuses the passwords already in that secret.
+The installer generates the passwords for Keycloak, RabbitMQ, Redis, and PostgreSQL and stores them in `global-infrastructure-secret`. When you run the installer again, it reuses the passwords already in that secret. If you named [a Secret of your own](/how-to/deploy/on-prem/reference#own-secrets), read that Secret instead.
 
 ```bash
 # Keycloak admin password
@@ -65,6 +65,10 @@ kubectl get secret global-infrastructure-secret -n permit-platform \
 # PostgreSQL password
 kubectl get secret global-infrastructure-secret -n permit-platform \
   -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d
+
+# Redis password
+kubectl get secret global-infrastructure-secret -n permit-platform \
+  -o jsonpath='{.data.REDIS_PASSWORD}' | base64 -d
 ```
 
 ### Reach a local or OpenShift domain \{#local-development-access}
@@ -91,6 +95,14 @@ echo "[router-ip] your-configured-domain.com" | sudo tee -a /etc/hosts
 
 ### Check service health \{#service-health-checks}
 
+Check the whole installation with one command. It changes nothing:
+
+```bash
+./scripts/troubleshoot.sh status -n permit-platform
+```
+
+It shows the installed version, the Helm releases, the pods that aren't ready, the end dates of the license and the TLS certificate, the space on the volumes, and whether every policy is in Git. The exit code is 0 when everything is fine, and 1 when something needs you or couldn't be checked, so you can run it from a monitor. `[STARTING]` marks a pod that isn't ready yet, for example after a restart. It doesn't count as a problem until the pod can't start, for example because its image can't be pulled or the cluster refuses the pod.
+
 List the pods and confirm that each one shows `Running` with all containers ready (for example, `1/1`). Migration job pods show `Completed`.
 
 ```bash
@@ -111,7 +123,9 @@ The Keycloak admin console, RabbitMQ management, and OpenSearch Dashboards are s
 
 ### Which installer packages have the admin listener \{#admin-listener-packages}
 
-The first installer package with the admin listener is `permit-platform-on-prem-installer-20261124-175033.tar.gz`. Packages with a later date and time in the file name also have the admin listener. The date and time are the `YYYYMMDD-HHMMSS` part of the file name, `permit-platform-on-prem-installer-YYYYMMDD-HHMMSS.tar.gz`.
+Package 1.1.0 and every later version have the admin listener. Their file names contain the version, `permit-platform-on-prem-installer-<version>.tar.gz`.
+
+Older packages have a date and time in the file name, `permit-platform-on-prem-installer-YYYYMMDD-HHMMSS.tar.gz`. Of these, the first package with the admin listener is `permit-platform-on-prem-installer-20261124-175033.tar.gz`. Packages with a later date and time also have it.
 
 To check a cluster, run:
 
@@ -274,7 +288,7 @@ permitServices:
         cpu: "2000m"
 ```
 
-Increase storage for PostgreSQL and for OpenSearch, which stores audit logs. The chart reads `persistence.size`. The chart doesn't set a storage class, so the volumes use the cluster's default storage class. Kubernetes can only expand an existing volume when the storage class allows volume expansion.
+Increase storage for PostgreSQL and for OpenSearch, which stores audit logs. The chart reads `persistence.size`. Kubernetes can only expand an existing volume when the storage class allows volume expansion. An existing volume keeps its storage class.
 
 ```yaml
 thirdPartyServices:
@@ -287,7 +301,7 @@ thirdPartyServices:
       size: "100Gi"  # For production audit logs
 ```
 
-Tune OpenSearch shards, replicas, and index rollover for the audit log index:
+Tune OpenSearch shards and replicas for the audit log index. The number of shards counts only when the index is created:
 
 ```yaml
 thirdPartyServices:
@@ -296,49 +310,41 @@ thirdPartyServices:
       auditLogs:
         numberOfShards: 1  # Single-node: 1, Multi-node: 3-5
         numberOfReplicas: 0  # Single-node: 0, HA: 1+
-    ism:
-      rollover:
-        minSize: "50gb"  # Adjust based on volume
-        minAge: "30d"   # Retention period
 ```
+
+#### Set how long to keep logs \{#log-retention}
+
+The platform keeps two kinds of logs in OpenSearch: permission checks, and the API history, which the platform shows on its Activity Log page. By default, it keeps all of them. To delete old logs, set the number of days and run the installer again:
+
+```yaml
+thirdPartyServices:
+  opensearch:
+    retention:
+      auditLogDays: 90    # Permission checks. 0 keeps everything
+      apiHistoryDays: 90  # API history and the Activity Log page. 0 keeps everything
+```
+
+The platform deletes older logs each night at 00:00 UTC. The installer's backup doesn't include these logs, so copy what you must keep first. Write the number without a leading zero, because YAML reads `030` as 24.
 
 ### Apply configuration changes \{#applying-configuration-changes}
 
-The recommended way to apply a `values.yaml` change is to run the installer again with the same flags you installed with. The installer runs `helm upgrade --install` for all three releases, keeps the passwords already stored in the cluster, and saves a copy of `values.yaml` as `values.yaml.backup.<timestamp>` before it writes generated passwords into the file.
-
-To upgrade the releases one at a time, use Helm directly. The installer passes more `--set` flags to each release than the commands below. Compare them with `scripts/install-permit-platform.sh` in your package before you use them in production.
+To apply a `values.yaml` change, run the installer again with the flags you installed with. The installer upgrades all three releases, keeps the passwords already stored in the cluster, and saves a copy of `values.yaml` as `values.yaml.backup.<timestamp>` before it writes into the file.
 
 ```bash
-# 1. Update third-party services (PostgreSQL, Redis, OpenSearch, RabbitMQ, Keycloak)
-helm upgrade third-party-services charts/permit-platform \
-  --set permitServices.enabled=false \
-  --set thirdPartyServices.enabled=true \
-  -n permit-platform
+# Show what would change. Changes nothing
+./scripts/install-permit-platform.sh --dry-run
 
-# 2. Run migrations (database schema updates)
-helm upgrade migrations charts/permit-platform \
-  --set permitServices.enabled=false \
-  --set thirdPartyServices.enabled=false \
-  --set migrations.enabled=true \
-  --set migrations.tag=<backend-image-tag> \
-  --set ingress.enabled=false \
-  --set secrets.enabled=false \
-  -n permit-platform
-
-# 3. Update platform services (the Permit application services)
-helm upgrade permit-platform charts/permit-platform \
-  --set permitServices.enabled=true \
-  -n permit-platform
-
-# Check status of all deployments
-kubectl rollout status deployment -n permit-platform
+# Apply the change (add the flags you installed with)
+./scripts/install-permit-platform.sh
 
 # Verify changes
 helm list -n permit-platform
-kubectl get pods -n permit-platform
+./scripts/troubleshoot.sh status -n permit-platform
 ```
 
 The change is applied when `helm list` shows each release with status `deployed` and every pod is `Running`.
+
+The installer does more than `helm upgrade`: it creates keys, checks the license, and checks the migrations. If you must use Helm by hand or Argo CD, follow the section "Plain Helm and Argo CD" in the package's `README.md`, and test each upgrade on a copy first.
 
 ### Inspect the running configuration \{#configuration-management-1}
 
@@ -352,7 +358,7 @@ kubectl describe deployment permit-backend-v2 -n permit-platform | grep -A 20 "E
 
 # Update environment variables via values.yaml
 vi charts/permit-platform/values.yaml
-./scripts/install-permit-platform.sh --gke --skip-images  # Re-apply configuration (use the flags you installed with)
+./scripts/install-permit-platform.sh  # Re-apply configuration (add the flags you installed with)
 
 # Check if configuration was applied
 kubectl get deployment permit-backend-v2 -n permit-platform -o yaml | grep -A 10 env:
@@ -376,6 +382,57 @@ kubectl edit deployment permit-backend-v2 -n permit-platform
 :::warning Direct edits don't persist
 The next installer run or `helm upgrade` renders the deployments from `values.yaml` again. Changes you make with `kubectl edit`, `kubectl patch`, or `kubectl scale` are overwritten at that point. Put permanent changes in `values.yaml`.
 :::
+
+## Manage the license \{#license}
+
+Permit.io sends you a license as a file. The platform checks it offline, and sends nothing to Permit.io.
+
+To turn on the check, set `license.mode: "enforce"` in `values.yaml` and run the installer with the license file and a target flag:
+
+```bash
+./scripts/install-permit-platform.sh --gke --license-file <file>
+```
+
+The installer checks the license before it changes a release, and keeps it in the Secret `permit-license`.
+
+To renew the license, run the installer with the new file and without a target flag. This adds the new license and restarts nothing:
+
+```bash
+./scripts/install-permit-platform.sh --license-file <new-file>
+```
+
+A platform admin can also renew it in the platform, under **Settings** > **License**. Install a renewal when you get it. You don't have to wait until the old license ends.
+
+The dates of your license are in your agreement with Permit.io. The page **Settings** > **License** shows the dates that apply. This command shows the dates of the license that the installer added. It doesn't know a renewal that a platform admin added in the platform:
+
+```bash
+kubectl exec -n permit-platform "$(kubectl get pods -n permit-platform -l app=permit-backend-v2 --sort-by=.metadata.creationTimestamp -o name | tail -n 1)" -c permit-backend-v2 -- \
+  permit-license check
+```
+
+If the installer added no license, the command prints `state: restricted` and `reason: missing`, and ends with exit code 2. That describes only the missing license file. The page **Settings** > **License** shows the state of the platform.
+
+The license never stops permission decisions. PDPs start and answer permission checks in every state.
+
+| State | When | What you notice | What works |
+|---|---|---|---|
+| Valid | During the term | Nothing | Everything |
+| Notice | The end of the term is near | A banner | Everything |
+| Grace | The term ended, and the grace period runs | A banner | Everything |
+| Restricted | The grace period ended, or no valid license covers the installed version | The platform refuses configuration changes with HTTP status `402` and the code `LICENSE_RESTRICTED` | Permission checks, changes to users, tenants, role assignments, relationships, and API keys, and reading, exporting, and deleting |
+
+In the restricted state, the platform refuses changes to resources, roles, condition sets, and policies, and the creation of environments, projects, and organizations. Be careful with deleting: you can't create an environment, a project, or an organization again until a valid license is there.
+
+### Make a platform admin \{#platform-admins}
+
+A platform admin can install a license in the platform and see its details. A new installation has none. The person signs in to the platform once. Then run this command with their email address:
+
+```bash
+kubectl exec -n permit-platform "$(kubectl get pods -n permit-platform -l app=permit-backend-v2 --sort-by=.metadata.creationTimestamp -o name | tail -n 1)" -c permit-backend-v2 -- \
+  permit-license grant-admin --email <address>
+```
+
+If Keycloak hasn't verified the address, the command refuses it. Check that the address belongs to that person, then add `--allow-unverified-email`.
 
 ## Run daily operations \{#daily-operations}
 
@@ -517,14 +574,14 @@ kubectl rollout restart deployment/permit-policy-sync-v2 -n permit-platform
 
 ### Change the repository or SSH key \{#repository-updates}
 
-The chart reads the repository URL from `permitServices.policySync.policyRepoUrl` and the deploy key from `permitServices.policySync.sshPrivateKey` in `values.yaml`. The chart passes both values to the `permit-policy-sync-v2` deployment as environment variables. To change either one, edit `values.yaml` and run the installer again.
+The chart reads the repository URL from `permitServices.policySync.policyRepoUrl`, the SSH key from `permitServices.policySync.sshPrivateKey` or the Secret in `existingSecret`, and the host keys of your own Git server from `knownHosts`. To change one, edit `values.yaml` and run the installer again. Prepare a new repository as described in [Set up the Git repository](/how-to/deploy/on-prem/prerequisites#git-repository-setup-required).
 
 ```bash
 # Update Git repository configuration in values.yaml
 vi charts/permit-platform/values.yaml
 
-# Re-apply configuration (use the flags you installed with)
-./scripts/install-permit-platform.sh --gke --skip-images
+# Re-apply configuration (add the flags you installed with)
+./scripts/install-permit-platform.sh
 
 # Restart services to pick up new configuration
 kubectl rollout restart deployment/permit-policy-sync-v2 -n permit-platform
@@ -535,88 +592,145 @@ kubectl rollout restart deployment/opal-server -n permit-platform
 
 ### Create backups \{#creating-backups}
 
-Back up before every upgrade and before any manual database change. The commands below save the Permit database, `values.yaml`, all secrets, and the persistent volume claim (PVC) definitions.
+Back up before every upgrade and before any manual database change. The installer's `--backup` option, from package 1.1.0 on, works with every installation and upgrade. It makes the backup before anything changes, and stops if a part of it fails:
 
 ```bash
-# Database backup using kubectl
-kubectl exec -n permit-platform deployment/postgres -- pg_dump -U permit permit > backup-$(date +%Y%m%d-%H%M%S).sql
-
-# Backup configuration (values.yaml)
-cp charts/permit-platform/values.yaml values-backup-$(date +%Y%m%d-%H%M%S).yaml
-
-# Backup all secrets
-kubectl get secrets -n permit-platform -o yaml > secrets-backup-$(date +%Y%m%d-%H%M%S).yaml
-
-# Backup persistent volume claims
-kubectl get pvc -n permit-platform -o yaml > pvc-backup-$(date +%Y%m%d-%H%M%S).yaml
+./scripts/install-permit-platform.sh --backup <folder>
 ```
 
-The backup is complete when all four files exist in the current directory and the `.sql` dump is not empty. Confirm the dump with `tail -2 backup-<timestamp>.sql`: a `pg_dump` run that finished ends the file with the line `-- PostgreSQL database dump complete`.
+For a backup without an upgrade, run the installer of the version that is already installed. An installer before 1.1.0 has no `--backup`: on such a package, [back up by hand](#backup-before-1-1-0). The installer writes a new folder into `<folder>`, named `permit-platform-backup-<namespace>-<date and time>`:
 
-The backups have these limits:
+| In the backup | Not in the backup |
+|---|---|
+| The platform's database and the Keycloak database | Audit logs in OpenSearch |
+| `values.yaml`, as the installation ran with it | Messages in RabbitMQ |
+| Every Secret of the namespace | The cache in Redis |
+| Helm's record of each release | Databases outside the cluster |
+| `RESTORE.txt`, the steps back, with the scripts they need | The package and its images |
 
-- **Keycloak data isn't in the Permit database dump.** Keycloak stores its data in a separate `keycloak-postgres` deployment. Dump it with `kubectl exec -n permit-platform deploy/keycloak-postgres -- pg_dump -U keycloak keycloak > keycloak-backup.sql`.
-- **The PVC export saves claim definitions, not the data on the volumes.** Use your storage provider's snapshots to back up volume data, such as OpenSearch audit logs.
+To check the files later, run `shasum -a 384 -c SHA384SUMS` in the backup folder. To back up volume data, such as OpenSearch audit logs, use your storage provider's snapshots.
 
-:::warning The secrets backup contains every platform password
-`kubectl get secrets -o yaml` writes the passwords base64-encoded, which anyone can decode. Anyone with the file can sign in to Keycloak and connect to the databases. Store the file encrypted, and restrict access to it.
+:::warning The backup contains every platform password
+The Secrets in the backup are base64-encoded, which anyone can decode. Anyone with the folder can sign in to Keycloak and connect to the databases. Store it encrypted, and restrict access to it.
 :::
+
+### Back up a package before 1.1.0 \{#backup-before-1-1-0}
+
+The installer of a package before 1.1.0 has no `--backup`. On such a package, save the Permit database, the Keycloak database, `values.yaml`, and all Secrets with these commands:
+
+```bash
+# The Permit database
+kubectl exec -n permit-platform deployment/postgres -- pg_dump -U permit permit > backup-$(date +%Y%m%d-%H%M%S).sql
+
+# The Keycloak database, which runs in its own deployment
+kubectl exec -n permit-platform deploy/keycloak-postgres -- pg_dump -U keycloak keycloak > keycloak-backup-$(date +%Y%m%d-%H%M%S).sql
+
+# The configuration (values.yaml)
+cp charts/permit-platform/values.yaml values-backup-$(date +%Y%m%d-%H%M%S).yaml
+
+# All Secrets, with every platform password
+kubectl get secrets -n permit-platform -o yaml > secrets-backup-$(date +%Y%m%d-%H%M%S).yaml
+```
+
+The backup is complete when all four files exist and neither `.sql` dump is empty. A `pg_dump` run that finished ends its file with the line `-- PostgreSQL database dump complete`, which `tail -2 <file>.sql` shows. The Secrets file holds every password base64-encoded, so store the files as the warning above describes. To restore these dumps, contact [Permit support](#support).
+
+The upgrade to package 1.1.0 or later doesn't need these files: run it with `--backup`, as described in [Upgrade to a new installer version](#platform-updates).
 
 ### Restore from a backup \{#backup-management}
 
-Replace the timestamps in the file names with the timestamp of your backup.
+`RESTORE.txt` in the backup folder has the exact commands for your installation. To restore the databases, run the script from the backup folder:
 
 ```bash
-# List available backups
-ls -la *backup*.{sql,yaml}
-
-# Restore database from backup
-kubectl exec -i -n permit-platform deployment/postgres -- psql -U permit -d permit < backup-20241201-143022.sql
-
-# Restore configuration
-cp values-backup-20241201-143022.yaml charts/permit-platform/values.yaml
-./scripts/install-permit-platform.sh --gke --skip-images  # Re-apply configuration (use the flags you installed with)
+cd <folder>/permit-platform-backup-<namespace>-<date and time>
+./restore-databases.sh -n permit-platform
 ```
 
-The restore succeeded when `psql` reports no errors, `helm list -n permit-platform` shows all three releases with status `deployed`, every pod is `Running`, and you can sign in to the Permit frontend and see your policy.
+The script loads the backup next to the live databases first, then stops the platform and switches to the restored ones. It needs free space for a second copy on the volumes. The old databases stay under another name, and the script prints how to delete them.
 
-:::warning Restoring over a running platform can leave mismatched data
-`psql` applies the dump into the live database while the Permit services hold open connections and caches. Scale the Permit services to zero before you restore (see [Stop and start services for planned maintenance](#planned-maintenance)), restore, then run the installer again to bring the services back with the replica counts from `values.yaml`.
+If the script fails, it puts the old databases back and starts the platform again, with two exceptions. If a database server doesn't answer and the script can't see which data is live, the platform stays stopped. If another run, such as an upgrade or a second restore, worked on the installation in the meantime, the script changes nothing more. In both cases, the script says where the old databases can be and what it stopped.
+
+After the script, the platform is stopped. Run the installer with the `values.yaml` from the backup, as `RESTORE.txt` describes. It starts the platform and [writes the policies to Git again](#policies-after-upgrade).
+
+The restore succeeded when `./scripts/troubleshoot.sh status -n permit-platform` shows no problem, and you can sign in to the Permit frontend and see your policy.
+
+:::warning A restore discards newer changes
+Every change made in the platform after the backup is lost, such as new users, policies, and passwords.
 :::
 
 ## Upgrade Permit Platform \{#updates-and-upgrades}
 
 ### Upgrade to a new installer version \{#platform-updates}
 
-1. [Back up the platform](#creating-backups).
-2. Extract the new installer package.
-3. Copy your settings from your current `values.yaml` into the new package's `charts/permit-platform/values.yaml`. Compare the two files instead of overwriting the new one, because the new file can contain new keys.
-4. Run the installer with the flags you used for the first installation. The installer upgrades the existing releases.
+1. Read `RELEASE-NOTES.md` of every version between yours and the new one. Permit.io delivers it next to the package. Coming from a package before 1.1.0, read [Upgrade from a package before 1.1.0](#upgrade-from-before-1-1-0) too.
+2. Plan a maintenance window. Nobody can sign in while Keycloak and the databases restart. PDPs that run continue to answer checks. Don't upgrade while an organization is being imported, because the upgrade stops the import. Have Helm 4, or Helm 3.22 or later, at hand: [going back](#rollback-procedures) after a failed upgrade can need it, and an older Helm 3 can stop in the middle of that rollback.
+3. Extract the new installer package into a new folder, and push its images to your registry.
+4. Copy your settings from your current `values.yaml` into the new package's `charts/permit-platform/values.yaml`, one by one. Don't copy the whole file, because the installer refuses the image tags of another package. You don't need to copy the generated passwords. The installer reads them from the cluster.
+5. Run the installer with `--dry-run`. It shows what would change, and lists each setting of your installation that the new `values.yaml` doesn't have or has with another value.
+6. Run the installer with `--backup` and the flags you used for the first installation. The installer saves a backup and upgrades the existing releases.
 
 ```bash
 # Extract new version package
-tar -xzf permit-platform-on-prem-installer-<new-version>.tar.gz
-cd permit-platform-on-prem-installer-<new-version>
+mkdir permit-platform-<new-version>
+tar -xzf permit-platform-on-prem-installer-<new-version>.tar.gz -C permit-platform-<new-version>
+cd permit-platform-<new-version>
 
-# Backup current configuration
-cp /path/to/current/charts/permit-platform/values.yaml ./values-backup.yaml
+# Push the new images
+./scripts/push-images-to-registry.sh <your-registry>/<path>
 
 # Update configuration with your settings
 vi charts/permit-platform/values.yaml
 
-# Run installation (automatically upgrades existing deployment; use the flags you installed with)
-./scripts/install-permit-platform.sh --gke --skip-images
+# Show what would change. Changes nothing
+./scripts/install-permit-platform.sh --dry-run
+
+# Back up and upgrade the existing deployment (add the flags you installed with)
+./scripts/install-permit-platform.sh --backup <folder>
 
 # Verify upgrade completed successfully
-kubectl get pods -n permit-platform
+./scripts/troubleshoot.sh status -n permit-platform
 helm list -n permit-platform
 ```
 
-The upgrade succeeded when `helm list` shows `third-party-services`, `migrations`, and `permit-platform` with status `deployed` and every pod is `Running`.
+The upgrade succeeded when `helm list` shows `third-party-services`, `migrations`, and `permit-platform` with status `deployed` and every pod is `Running`. If the installer stops, fix what the message names and run the same command again.
 
 :::warning Keycloak version changes are one-way
-When the new package contains a different Keycloak version, Keycloak migrates its database schema on first start. The schema migration can't be rolled back, and sign-in is unavailable while it runs. Dump the `keycloak-postgres` database first (see [Create backups](#creating-backups)) and schedule a maintenance window. The installer asks you to confirm the migration. For a non-interactive run, pass `--yes`.
+When the new package contains a different Keycloak version, Keycloak migrates its database schema on first start. The schema migration can't be rolled back, and sign-in is unavailable while it runs. Run the upgrade with `--backup` and schedule a maintenance window. The installer asks you to confirm the migration. For a non-interactive run, pass `--yes`.
 :::
+
+### Upgrade from a package before 1.1.0 \{#upgrade-from-before-1-1-0}
+
+Check these points before you upgrade. `RELEASE-NOTES.md` has the full list:
+
+- **Policy repository.** Policy Sync doesn't start without the SSH host key of the Git server. For `github.com` and `gitlab.com`, there is nothing to do. For Bitbucket Cloud, change the host to `ssh.bitbucket.org`. For any other server, [add its host keys](/how-to/deploy/on-prem/prerequisites#git-server-host-keys).
+- **Two services are gone.** `permit-backend-v2` does the work of `permit-decision-logs` and `permit-relay-jwt-api`. Settings under `permitServices.decisionLogs` and `permitServices.relayJwtApi` have no effect. Set `permitServices.backend` instead.
+- **Tools in other namespaces.** Network policies let only the platform's namespace connect to the databases. A monitoring or backup tool elsewhere needs [an entry](/how-to/deploy/on-prem/reference#network-policies).
+- **Other web apps.** If pages of another web app call the API with a user's sign-in, add the app to `permitServices.backend.extraAllowedOrigins`.
+- **Messages.** RabbitMQ starts empty once. The installer counts the messages that are not delivered yet and warns you.
+- **Redis memory.** Redis keeps its data within 75% of its memory limit. If it holds more, the installer warns you. Raise `thirdPartyServices.redis.resources.limits.memory`.
+- **Log retention.** `thirdPartyServices.opensearch.retention` replaces the settings under `thirdPartyServices.opensearch.ism`. To delete old logs, [set the number of days](#log-retention).
+- **Read replica.** No service of the platform reads from the PostgreSQL read replica, and it is off by default. If a tool of yours uses it, set `thirdPartyServices.postgres.readReplica.enabled: true` before you upgrade, with a volume as large as the data.
+- **Sign-in.** Every user signs in again after the upgrade.
+
+### Wait until the policies are in Git \{#policies-after-upgrade}
+
+After an upgrade from a package before 1.1.0, and after every restore, the installer asks Policy Sync to write the policies of all environments to your Git repository. Keep the maintenance window open until that is finished. Until then, a condition set can deny access that it allowed before.
+
+Policy Sync is finished when the first command shows `0` in every line, and the second command shows no error after that:
+
+```bash
+kubectl exec -n permit-platform deploy/rabbitmq -c rabbitmq -- \
+  rabbitmqctl -q list_queues name messages | grep -w service:policy_synchronizer
+kubectl logs -n permit-platform deployment/permit-policy-sync-v2 | grep -E '"(git|failed to) |is poison|is not written|cannot be read|is kept out|is parked' | grep -vE '"level": ?"INFO"'
+```
+
+If the installer can't ask Policy Sync, the platform is up and the installer ends with exit code 3. Fix what it names, and run it again.
+
+If projects use Git repositories of their own (GitOps), tell the people who work in them before you upgrade or restore:
+
+- Each environment's branch gets at most one commit. If your CI runs on these branches, it can start on many of them at once.
+- Changes that somebody made by hand in Permit's own files are lost, also in `rbac.rego`, `rebac.rego`, and `abac.rego` in the root of the repository. A file that somebody added under `permit/generated/` is removed.
+- A branch of an environment that somebody deleted comes back, made from the main branch.
+- The folder `custom/` and all your other files stay as they are.
 
 ### Upgrade to a package with the admin listener \{#upgrade-admin-listener}
 
@@ -624,7 +738,7 @@ The first upgrade from a package without the admin listener to a package with it
 
 - **The `permit-frontend` pods restart** with the admin listener on port 3001, and the upgrade adds the `permit-frontend-admin` Service.
 - **Keycloak restarts.** The upgrade removes the `KC_HOSTNAME_ADMIN` setting from the `keycloak` deployment, so Kubernetes replaces the Keycloak pod. The deployment uses the `Recreate` strategy: the old pod stops before the new pod starts, and nobody can sign in to the Permit frontend until the new pod is ready. Schedule the upgrade in a maintenance window.
-- **Keycloak can move to a newer version in the same restart.** Installer packages with the admin listener run Keycloak 26.8.2 or later. On a cluster with an older Keycloak, the new pod migrates the Keycloak database schema before it serves, and sign-in stays unavailable until the migration finishes. The migration is one-way. The only way back to the older Keycloak is the `keycloak-postgres` dump that you take before the upgrade. The installer asks you to confirm the migration, as described in [Upgrade to a new installer version](#platform-updates).
+- **Keycloak can move to a newer version in the same restart.** Installer packages with the admin listener run Keycloak 26.8.2 or later. On a cluster with an older Keycloak, the new pod migrates the Keycloak database schema before it serves, and sign-in stays unavailable until the migration finishes. The migration is one-way. The only way back to the older Keycloak is the backup that you take before the upgrade. The installer asks you to confirm the migration, as described in [Upgrade to a new installer version](#platform-updates).
 - **The admin URLs on the frontend domain stop working.** After the upgrade, the frontend domain answers as follows:
 
 | Path on the frontend domain | After the upgrade |
@@ -645,10 +759,9 @@ On Keycloak 26.8.2, which installer packages with the admin listener run, a clie
 
 To upgrade:
 
-1. [Back up the platform](#creating-backups), including the `keycloak-postgres` database.
-2. Run the upgrade as described in [Upgrade to a new installer version](#platform-updates). The installer's completion message prints the port forward and the Keycloak commands.
-3. Forward the admin listener and run [the one-time Keycloak step](#keycloak-master-frontend-url).
-4. Move the bookmarks and automation that use the paths marked `404` to the admin listener, your internal address, or the `keycloak` Service.
+1. Run the upgrade with `--backup`, as described in [Upgrade to a new installer version](#platform-updates). The installer's completion message prints the port forward and the Keycloak commands.
+2. Forward the admin listener and run [the one-time Keycloak step](#keycloak-master-frontend-url).
+3. Move the bookmarks and automation that use the paths marked `404` to the admin listener, your internal address, or the `keycloak` Service.
 
 Check the result:
 
@@ -672,38 +785,36 @@ The Helm chart and the `permit-frontend` image ship in the same installer packag
 
 To end a mixed state, put back the `permitServices.frontend.image` and `permitServices.frontend.tag` values that came in the package's `values.yaml`, and run that package's installer.
 
-### Roll back a release \{#rollback-procedures}
+### Go back to the version before an upgrade \{#rollback-procedures}
 
-`helm rollback` returns the `permit-platform` release to an earlier revision. It doesn't reverse database schema changes from the migrations release or from Keycloak. To return data to its state before an upgrade, [restore from a backup](#backup-management).
+To go back, you need the backup that `--backup` made before the upgrade, the folder of the old package, and the old images in your registry.
 
-```bash
-# Rollback using Helm (most recent release)
-helm rollback permit-platform -n permit-platform
+:::warning Going back discards newer changes
+The way back restores the databases from the backup. Every change made in the platform after the backup is lost, such as new users, role assignments, policies, and passwords. See [Restore from a backup](#backup-management).
+:::
 
-# Rollback to specific release number
-helm history permit-platform -n permit-platform
-helm rollback permit-platform 3 -n permit-platform
+`RESTORE.txt` in the backup folder has the exact commands for your installation. Follow them in this order, also after an upgrade that failed:
 
-# Check rollback status
-helm status permit-platform -n permit-platform
-kubectl get pods -n permit-platform
-```
+1. In the backup folder, restore the databases with `./restore-databases.sh -n permit-platform`.
+2. Run `helm history <release> -n permit-platform` for each of the three releases. If the last line doesn't say `deployed`, roll back only that release, and only once, with the command in `RESTORE.txt`. Use Helm 4, or Helm 3.22 or later. An older Helm 3 can stop in the middle of the rollback, for example with `no ConfigMap with the name "..." found`. If the rollback ends with an error, don't run it again. Go to step 4.
+3. In the folder of the old package, copy `values.yaml` from the backup over `charts/permit-platform/values.yaml`, and run the old package's installer with the command in `RESTORE.txt`.
+4. Only if step 2 or 3 ends with an error, or `RESTORE.txt` sends you here: do step 1 again, run `./uninstall.sh -n permit-platform` in the backup folder, which keeps the data, and then do step 3 again. Never run the `uninstall.sh` of a package before 1.1.0, which deletes the namespace with all of its data.
+
+:::danger Don't use helm rollback by itself
+`helm rollback` doesn't restore the databases. It can leave the platform unable to start, or damage the data. Use it only where `RESTORE.txt` says so. Don't install an older package over a newer version with `--allow-downgrade` either.
+:::
 
 How you roll back from a package with the admin listener to one without it depends on the older package's Keycloak version. Compare `thirdPartyServices.keycloak.tag` in the `charts/permit-platform/values.yaml` file of each package.
 
-**The older package runs the same Keycloak version.** A rollback doesn't reset the `master` realm's Frontend URL, which Keycloak stores in its database. While the Frontend URL is `http://localhost:3001/auth`, the Keycloak admin console on the frontend domain sends its sign-in to that address, which no longer answers. Before you roll back, clear **Frontend URL** under **Realm settings** > **General** in the `master` realm. Then roll back both the `permit-platform` and the `third-party-services` releases to the older package's revisions (`helm history <release> -n permit-platform` lists them), or install the older package. Keycloak restarts again, so nobody can sign in until the new Keycloak pod is ready.
+**The older package runs the same Keycloak version.** Going back doesn't reset the `master` realm's Frontend URL if it was already set when you made the backup. While the Frontend URL is `http://localhost:3001/auth`, the Keycloak admin console on the frontend domain sends its sign-in to that address, which no longer answers. Run the two `kcadm.sh` commands from [the one-time Keycloak step](#keycloak-master-frontend-url) with `-s attributes.frontendUrl=https://<your-frontend-domain>/auth` in the second command. That value is the address Keycloak uses when the Frontend URL is empty.
 
-If you rolled back before you cleared the Frontend URL, run the two `kcadm.sh` commands from [the one-time Keycloak step](#keycloak-master-frontend-url) with `-s attributes.frontendUrl=https://<your-frontend-domain>/auth` in the second command. That value is the address Keycloak uses when the Frontend URL is empty.
-
-`helm rollback permit-platform` alone restores the older image and removes `permit-frontend-admin`. Keycloak belongs to the `third-party-services` release and keeps the newer settings, so the Keycloak admin console on the frontend domain doesn't work until that release is back on the older package. Until then, manage Keycloak with `kcadm.sh`.
-
-**The older package runs an older Keycloak.** The upgrade migrated the Keycloak database schema, and the migration is one-way. Don't roll back the `third-party-services` release on its own. The only way back to the older Keycloak is the dump of the `keycloak-postgres` database that you took before the upgrade. Restoring it discards every change made in Keycloak since the upgrade, such as new users and changed passwords. Contact [Permit support](#support) to plan the restore. The dump predates the one-time Keycloak step, so it has no Frontend URL to clear.
+**The older package runs an older Keycloak.** The upgrade migrated the Keycloak database schema, and the migration is one-way. The only way back to the older Keycloak is the Keycloak database in the backup that you made before the upgrade. Restoring it discards every change made in Keycloak since the upgrade, such as new users and changed passwords. The backup predates the one-time Keycloak step, so it has no Frontend URL to clear.
 
 ## Rotate certificates and passwords \{#security-maintenance}
 
 ### Replace the TLS certificate \{#certificate-management}
 
-The ingress reads its certificate from the secret named in `ingress.tls.secretName`. The installer names it `permit-frontend-tls`. The last command restarts the NGINX ingress controller. If you use another ingress controller, restart that controller instead.
+The ingress reads its certificate from the secret named in `ingress.tls.secretName`. The installer names it `permit-frontend-tls`. The last command restarts the NGINX ingress controller. If you use another ingress controller, restart that controller instead. From 30 days before the certificate ends, the installer and `./scripts/troubleshoot.sh status` warn you. A self-signed certificate from the installer is valid for 365 days. To get another one, delete the secret and run the installer again with `--generate-tls`.
 
 ```bash
 # Check current TLS certificate
@@ -726,15 +837,49 @@ The certificate is replaced when the `openssl x509 -noout -dates` command prints
 
 ### Rotate passwords \{#password-rotation}
 
-The installer generates the PostgreSQL, RabbitMQ, Keycloak admin, and Keycloak database passwords on the first install and stores all four in the `global-infrastructure-secret` secret. Every later installer run reads the four values out of that secret and reuses them, so an installer run never rotates a password.
+The installer generates the PostgreSQL, Redis, RabbitMQ, Keycloak admin, and Keycloak database passwords on the first install and stores all five in the `global-infrastructure-secret` secret. Every later installer run reads the values out of that secret and reuses them, so an installer run never rotates a password.
 
 Read the current values with the commands in [Retrieve service credentials](#retrieving-service-credentials).
 
 :::warning Editing the secret locks the platform out of its own databases
-A password lives in two places: the `global-infrastructure-secret` secret, and the account inside PostgreSQL, RabbitMQ, or Keycloak. `kubectl patch` or `kubectl edit` changes only the secret. The Permit services then present the new value to an account that still has the old password, and they fail to connect until you set both sides to the same value in the same maintenance window.
+A password lives in two places: the `global-infrastructure-secret` secret, and the account inside PostgreSQL, Redis, RabbitMQ, or Keycloak. `kubectl patch` or `kubectl edit` changes only the secret. The Permit services then present the new value to an account that still has the old password, and they fail to connect until you set both sides to the same value in the same maintenance window.
 :::
 
-A rotation therefore means changing the account inside each service and the secret together, in an order that depends on which services your installation runs and how it terminates connections. Permit support plans that order with you. Open a rotation request with [Permit support](#support), and attach a [support bundle](#support-bundle) and the list of credentials you need rotated.
+A rotation therefore means changing the account inside the service and the secret together. With package 1.1.0 or later, change the password of the PostgreSQL in the cluster with the steps below, in a maintenance window. From step 2 until the pods restart in step 4, the platform can fail to reach PostgreSQL.
+
+1. Create a password with `openssl rand -hex 32`, and keep it where you keep your passwords.
+2. Set it for both database roles. Each command asks for it twice:
+
+```bash
+kubectl exec -it -n permit-platform deploy/postgres -- \
+  sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\password" -c "\password replicator"'
+```
+
+3. Set the same password as `global.postgres.password` in `values.yaml`, and in the secret. `read -rs` asks for the password without showing it, so it stays out of your shell history and out of the command line:
+
+```bash
+read -rs NEW_PASSWORD   # paste the password, then press Enter
+printf '{"stringData":{"POSTGRES_PASSWORD":"%s"}}' "$NEW_PASSWORD" |
+  kubectl patch secret global-infrastructure-secret -n permit-platform --type=merge --patch-file /dev/stdin
+unset NEW_PASSWORD
+```
+
+4. Run the installer with the flags you installed with. The password in `values.yaml` changed, so the installer restarts PgBouncer before the database migrations, and the migrations get past it with the new password, also with `migrations.direct: false`. Then restart the other pods, because they read a password only when they start:
+
+```bash
+kubectl rollout restart deployment -n permit-platform
+```
+
+If you set `global.postgres.existingSecret`, the chart ignores the password in `values.yaml` and in `global-infrastructure-secret`, so nothing restarts PgBouncer for you. Do step 2, then change the password in your own Secret, and restart the pods, PgBouncer included, with the command in step 4. You don't need to run the installer. The key `password-urlencoded` counts only with `passwordUrlEncoded: true`. A password from `openssl rand -hex 32` needs no encoding, so both keys get the same value:
+
+```bash
+read -rs NEW_PASSWORD   # paste the password, then press Enter
+printf '{"stringData":{"password":"%s","password-urlencoded":"%s"}}' "$NEW_PASSWORD" "$NEW_PASSWORD" |
+  kubectl patch secret <your-secret> -n permit-platform --type=merge --patch-file /dev/stdin
+unset NEW_PASSWORD
+```
+
+If you turned on the PostgreSQL read replica, it needs one more step. See "Change a password" in the package's `README.md`. For packages before 1.1.0, and for the other passwords, open a rotation request with [Permit support](#support), and attach a [support bundle](#support-bundle) and the list of credentials you need rotated.
 
 ### Audit pod security settings \{#security-auditing}
 
@@ -750,7 +895,7 @@ kubectl get pods -n permit-platform -o jsonpath='{range .items[*]}{.metadata.nam
 
 # Audit logs from OpenSearch
 kubectl port-forward -n permit-platform svc/opensearch 9200:9200 &
-curl "http://localhost:9200/audit_logs/_search?q=*&size=100"
+curl "http://localhost:9200/audit_logs_new/_search?q=*&size=100"
 ```
 
 ## Check a multi-node cluster \{#multi-server-management}
@@ -808,11 +953,19 @@ kubectl get pv,pvc -n permit-platform
 kubectl describe pvc -n permit-platform
 ```
 
-On a healthy platform, neither connectivity command prints a failure message, and every persistent volume claim shows the phase `Bound`. A claim stuck in `Pending` means the cluster has no default storage class or no volume that satisfies the claim, which `kubectl describe pvc` reports in its events.
+On a healthy platform, neither connectivity command prints a failure message, and every persistent volume claim shows the phase `Bound`. A claim stuck in `Pending` means the cluster has no storage class for the claim or no volume that satisfies it, which `kubectl describe pvc` reports in its events.
 
 ## Collect a support bundle \{#support-bundle}
 
-Attach a support bundle when you contact Permit support. The bundle contains cluster state, events, and logs. Review the logs before you send them, because application logs can contain user identifiers.
+Attach a support bundle when you contact Permit support:
+
+```bash
+./scripts/troubleshoot.sh support-bundle -n permit-platform
+```
+
+The command writes `permit-support-<namespace>-<time>.tar.gz` into the current directory. The bundle contains the state of the pods, events, logs, the installer's last log, versions, and disk usage. It leaves out passwords, tokens, keys, and the content of Secrets. Nothing is sent. Review the file before you send it, because logs can contain host names, IP addresses, and email addresses.
+
+If you can't run the script, for example with a package before 1.1.0, collect the information by hand with the commands below. Run them in an empty directory, because the last command packs every `.txt` file of the current directory. Review the files before you send them: these commands don't remove passwords, tokens, or user data from the logs.
 
 ### Cluster summary \{#diagnostic-collection}
 
@@ -884,8 +1037,8 @@ kubectl scale deployment --replicas=0 -n permit-platform --all
 # Verify all pods are down
 kubectl get pods -n permit-platform
 
-# After maintenance, restore the replica counts from values.yaml (use the flags you installed with)
-./scripts/install-permit-platform.sh --gke --skip-images
+# After maintenance, restore the replica counts from values.yaml (add the flags you installed with)
+./scripts/install-permit-platform.sh
 
 # Verify all pods are back
 kubectl get pods -n permit-platform
@@ -911,33 +1064,38 @@ kubectl scale deployment permit-frontend -n permit-platform --replicas=1
 
 ## Uninstall Permit Platform \{#uninstallation}
 
-:::warning Uninstalling deletes your data
-Deleting the namespace and the persistent volumes permanently deletes the Permit database, Keycloak users, and audit logs. [Create backups](#creating-backups) first if you might need the data.
-:::
+Run `uninstall.sh` from the installer package. It first lists the Helm releases that it removes and the volumes and Secrets that it keeps or deletes, and then asks:
+
+```bash
+./scripts/uninstall.sh -n permit-platform
+```
+
+By default, it removes everything that runs and keeps the data: the volumes, and the Secrets with the passwords and keys that the data needs. To get the platform back, run the installer in the same namespace with the same `values.yaml`.
 
 ### Remove everything \{#complete-removal}
 
-Uninstall the three Helm releases, delete the namespace, and delete the persistent volumes that belonged to the namespace. Run `kubectl get pv | grep permit-platform` first and check the list before you delete the volumes.
+:::warning Deleting the data can't be undone
+`--delete-data` permanently deletes the Permit database, Keycloak users, and audit logs. [Create backups](#creating-backups) first if you might need the data.
+:::
 
 ```bash
-# Remove all 3 Helm releases (the platform uses 3 separate charts)
-helm uninstall permit-platform -n permit-platform 2>/dev/null || true        # Permit application services
-helm uninstall migrations -n permit-platform 2>/dev/null || true             # Database schema
-helm uninstall third-party-services -n permit-platform 2>/dev/null || true   # PostgreSQL, Redis, OpenSearch, etc.
+# Remove the platform with its volumes and Secrets. Asks for the name of the namespace
+./scripts/uninstall.sh --delete-data -n permit-platform
 
-# Delete namespace (removes all resources)
+# Delete the namespace, if nothing else is in it
+kubectl get all,pvc,secrets -n permit-platform
 kubectl delete namespace permit-platform
-
-# Clean up persistent volumes (careful!)
-kubectl get pv | grep permit-platform
-kubectl delete pv $(kubectl get pv -o jsonpath='{.items[?(@.spec.claimRef.namespace=="permit-platform")].metadata.name}')
 ```
 
-Uninstallation is complete when `helm list -n permit-platform` returns no releases and `kubectl get namespace permit-platform` returns `NotFound`.
+Uninstallation is complete when `helm list -n permit-platform` returns no releases and `kubectl get namespace permit-platform` returns `NotFound`. Volumes whose storage class has the reclaim policy `Retain` stay in your storage.
+
+:::danger To keep the data, use uninstall.sh from package 1.1.0 or later
+The `uninstall.sh` of packages before 1.1.0 removes the platform together with its namespace and all data. To keep the data, use the script from package 1.1.0 or later, or the copy in the backup folder.
+:::
 
 ### Remove only the Permit services \{#selective-removal}
 
-Uninstall the `permit-platform` release to remove the Permit application services. The `third-party-services` release, including the databases and their data, stays in place.
+Uninstall the `permit-platform` release with Helm to remove the Permit application services. The `third-party-services` release, including the databases and their data, stays in place.
 
 ```bash
 # Remove only platform services (keep data)
@@ -950,7 +1108,7 @@ kubectl delete deployment permit-frontend -n permit-platform
 
 ## Get help \{#support}
 
-- Email [support@permit.io](mailto:support@permit.io) with your [support bundle](#support-bundle), the installer package file name, and your Kubernetes distribution.
+- Email [support@permit.io](mailto:support@permit.io) with your [support bundle](#support-bundle), the version in the package's `VERSION` file, and your Kubernetes distribution.
 - Ask the community in the [Permit Slack community](https://io.permit.io/slack).
 
 ## Next steps

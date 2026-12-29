@@ -18,18 +18,24 @@ The on-premises installer is available to Enterprise customers with an on-premis
 
 ## Step 1: Extract the installer package \{#step-1-extract-and-prepare}
 
-Extract the package and make the installer script executable:
+Permit.io delivers checksum files next to the package. Check the download first. The command prints `OK`:
+
+```bash
+shasum -a 384 -c permit-platform-on-prem-installer-<version>.tar.gz.sha384
+```
+
+The archive has no folder of its own at the top level. Create one for each version and extract the package into it:
 
 ```bash
 # Extract the installer package
-tar -xzf permit-platform-on-prem-installer-*.tar.gz
-cd permit-platform-on-prem-installer-*
-
-# Make installation script executable
-chmod +x scripts/install-permit-platform.sh
+mkdir permit-platform-<version>
+tar -xzf permit-platform-on-prem-installer-<version>.tar.gz -C permit-platform-<version>
+cd permit-platform-<version>
 ```
 
-The package contains the installer script (`scripts/install-permit-platform.sh`), the registry push script (`scripts/push-images-to-registry.sh`), the Helm chart and its `values.yaml` file (`charts/permit-platform/`), and the container images as `.tar` files (`images/`). Every later step runs from the extracted directory.
+The package contains the installer script (`scripts/install-permit-platform.sh`), the registry push script (`scripts/push-images-to-registry.sh`), the Helm chart and its `values.yaml` file (`charts/permit-platform/`), and the container images (`images/`). `images.txt` lists every image, and `README.md` is the full guide to the package. Every later step runs from the extracted directory.
+
+Keep the directory after the installation. You need its `values.yaml` for every upgrade, and the whole package to go back to this version. The directory holds secrets: after the installation, `values.yaml` and its copies `values.yaml.backup.<timestamp>` contain the generated passwords, and the SSH private key of the policy repository unless you keep it in a Secret of your own. Restrict access to the directory, and don't commit it to a Git repository.
 
 ## Step 2: Set the frontend domain \{#step-2-configure-frontend-domain}
 
@@ -50,7 +56,7 @@ global:
 
 Set `frontendDomain` once. The Helm chart builds the frontend URLs, the Keycloak authentication URLs, the backend cookie origins, and the ingress rules from this value.
 
-The installer exits with the error `Frontend domain not configured in values.yaml` if `frontendDomain` is empty or still `CHANGEME_FRONTEND_DOMAIN`.
+Write the host name alone, without `https://`, a port, or a path. The installer stops with an error if `frontendDomain` is empty, still `CHANGEME_FRONTEND_DOMAIN`, or more than a host name.
 
 ## Step 3: Configure Policy Sync \{#step-3-configure-policy-sync-required}
 
@@ -79,28 +85,32 @@ permitServices:
 
 | Key | Value |
 |---|---|
-| `policyRepoUrl` | The SSH URL of your policy repository, for example `git@github.com:yourorg/permit-policies.git`. |
-| `sshPrivateKey` | The private key whose public key is a deploy key with write access on that repository. |
+| `policyRepoUrl` | The SSH URL of your policy repository, for example `git@github.com:yourorg/permit-policies.git`. The installer refuses an `https://` URL. |
+| `sshPrivateKey` | The private key whose public key has write access to that repository. The key has no passphrase. |
+| `existingSecret` | Instead of `sshPrivateKey`: a Secret of your own with the private key under `ssh-privatekey`. |
+| `knownHosts` | The SSH host keys of your Git server, if it isn't `github.com`, `gitlab.com`, or `ssh.bitbucket.org`. See [Add the host keys of your own Git server](/how-to/deploy/on-prem/prerequisites#git-server-host-keys). |
+
+Prepare the branch `master` of the repository before you install. See [Set up the Git repository](/how-to/deploy/on-prem/prerequisites#git-repository-setup-required).
 
 If you don't have a key pair yet, generate one and print the private key:
 
 ```bash
 # Generate a new SSH key pair (if needed)
-ssh-keygen -t rsa -b 4096 -C "permit-platform@yourcompany.com"
+ssh-keygen -t rsa -b 4096 -N "" -C "permit-platform@yourcompany.com" -f permit-policy-key
 
 # Copy your private key content
-cat ~/.ssh/id_rsa  # or your specific key file
+cat permit-policy-key
 ```
 
-The [Git repository setup in the prerequisites](/how-to/deploy/on-prem/prerequisites#git-repository-setup-required) shows how to add the public key as a deploy key and test access.
+The [Git repository setup in the prerequisites](/how-to/deploy/on-prem/prerequisites#git-repository-setup-required) shows how to add the public key to your Git platform and test access.
 
 :::warning Keep the `|` after `sshPrivateKey:`
-The installer exits if `CHANGEME_GIT_REPO_URL` or `CHANGEME_SSH_PRIVATE_KEY` is still in `values.yaml`. If you delete the `|` symbol, YAML reads the key as a single line and the Helm install fails with `SSH private key must be in multi-line format`.
+The installer exits if `CHANGEME_GIT_REPO_URL` or `CHANGEME_SSH_PRIVATE_KEY` is still in `values.yaml`. If you delete the `|` symbol, YAML reads the key as a single line and the Helm chart doesn't render. The error is `SSH private key must be in multi-line format`.
 :::
 
 ## Step 4: Push the images to your container registry \{#step-35-push-images-to-private-registry-gke-example}
 
-On every target except OpenShift, the installer reads the image location from `global.imageRegistry` in `values.yaml` and exits with `ImageRegistry not configured in values.yaml` when the value is empty. Push the images from the package to a registry that your cluster can pull from, then run the installer with `--skip-images`.
+On an existing Kubernetes cluster, the installer reads the image location from `global.imageRegistry` in `values.yaml` and stops with an error when the value is empty. Push the images from the package to a registry that your cluster can pull from, then run the installer. On Kind, the installer loads the images itself.
 
 On OpenShift, the installer loads the images into the OpenShift internal registry and sets `imageRegistry` for you. Skip to [Step 5](#step-4-run-installation) unless you use an external registry with `--skip-openshift-registry`.
 
@@ -125,25 +135,23 @@ gcloud artifacts repositories create permit-platform \
 gcloud auth configure-docker us-central1-docker.pkg.dev
 ```
 
-For other registries, sign in with `docker login` or your registry's CLI before you run the push script.
+For other registries, sign in with `docker login` or your registry's CLI before you run the push script. Some registries, such as Amazon ECR, need a repository for each image before you push to it.
 
 ### Run the push script \{#push-images-to-google-artifact-registry}
 
 Pass the registry path as the only argument:
 
 ```bash
-# Navigate to scripts directory
-cd scripts
-
-# Push to Google Artifact Registry (example for us-central1)
-./push-images-to-registry.sh us-central1-docker.pkg.dev/YOUR_PROJECT_ID/permit-platform
+# Push to Google Artifact Registry (example for us-central1), from the extracted directory
+./scripts/push-images-to-registry.sh us-central1-docker.pkg.dev/YOUR_PROJECT_ID/permit-platform
 ```
 
-For each `.tar` file in `images/`, the script:
+The script checks the files of all images against the checksums in `MANIFEST.json`. Then, for each image in `images/`, it:
 
-1. Loads the image with `docker load`.
-2. Tags the image as `<registry>/<image-name>:<original-tag>`.
-3. Pushes the tag to the registry.
+1. Asks the registry whether it already has the image, and skips the image if it does.
+2. Loads the image with `docker load`.
+3. Tags the image as `<registry>/<image-name>:<original-tag>`.
+4. Pushes the tag to the registry.
 
 After all images are pushed, the script sets `imageRegistry` in `charts/permit-platform/values.yaml` to your registry path and saves a copy of the previous file as `values.yaml.backup.<timestamp>`. The script's output looks like this:
 
@@ -153,13 +161,13 @@ After all images are pushed, the script sets `imageRegistry` in `charts/permit-p
 ╚══════════════════════════════════════════════════════════════╝
 
 Target Registry: us-central1-docker.pkg.dev/my-project/permit-platform
-Images Directory: /path/to/permit-platform-on-prem-installer/scripts/../images
+Images Directory: /path/to/permit-platform-<version>/images
 
-Found <N> images to push
+Checking the files of <N> images...
+Checksums match MANIFEST.json
 
-[1/<N>] Processing permit-backend-v2.tar
-  Target image name: permit-backend-v2
-  Loading image from tar...
+[1/<N>] Processing permit-backend-v2
+  Loading the image...
   Loaded (original): <source-image>:<tag>
   Tagging as us-central1-docker.pkg.dev/my-project/permit-platform/permit-backend-v2:<tag>
   Pushing us-central1-docker.pkg.dev/my-project/permit-platform/permit-backend-v2:<tag>...
@@ -168,7 +176,7 @@ Found <N> images to push
 ...
 
 ╔══════════════════════════════════════════════════════════════╗
-║     All images pushed successfully!                         ║
+║     All images are in your registry!                         ║
 ╚══════════════════════════════════════════════════════════════╝
 
 Updating values.yaml with registry: us-central1-docker.pkg.dev/my-project/permit-platform
@@ -185,6 +193,8 @@ Next steps:
    ./install-permit-platform.sh --skip-images
 ```
 
+If an image fails, the script names it and prints the command that pushes only that image, with `--only <name>`. You can run the script again at any time.
+
 The same script works with any Docker-compatible registry. Pass the registry path in the same form:
 
 | Registry | Example path |
@@ -193,6 +203,8 @@ The same script works with any Docker-compatible registry. Pass the registry pat
 | Azure Container Registry (ACR) | `myregistry.azurecr.io/permit-platform` |
 | JFrog Artifactory | `artifactory.company.com/permit-platform` |
 | Harbor | `harbor.company.com/permit-platform` |
+
+To copy the images without Docker, use skopeo or crane. The section "Images and your registry" in the package's `README.md` has the commands. Keep the name and the tag of each image as they are in `images.txt`, and set `global.imageRegistry` yourself.
 
 ### Verify the images in Artifact Registry \{#verify-images-in-registry}
 
@@ -210,7 +222,7 @@ gcloud artifacts docker images describe \
 
 ### Add credentials for a registry that requires authentication \{#important-registry-authentication-for-kubernetes}
 
-When the registry requires a username and password or token (Artifactory, Harbor, or another private registry), the cluster needs an image pull secret. Without one, pods stay in `ImagePullBackOff`.
+When the registry requires a username and password or token (Artifactory, Harbor, or another private registry), the cluster needs an image pull secret. Without one, the cluster can't pull the images, and the installer stops.
 
 GKE with Artifact Registry, Amazon EKS with ECR, and AKS with ACR use node-level authentication and don't need a secret.
 
@@ -250,20 +262,25 @@ global:
     - backup-registry-credentials
 ```
 
-### Run the installer with --skip-images \{#important-skip-image-loading-when-using-private-registry}
+### Run the installer after the push \{#important-skip-image-loading-when-using-private-registry}
 
-When the images are already in your registry, pass `--skip-images` so the installer does not load the `.tar` files again:
+On an existing Kubernetes cluster, the installer doesn't load images from the package, so you don't need `--skip-images`. On OpenShift with an external registry, pass `--skip-openshift-registry`:
 
 ```bash
-# After pushing images to your private registry, run installer with --skip-images
-cd scripts
-./install-permit-platform.sh --gke --skip-images                                 # For GKE, EKS, AKS, or self-managed Kubernetes
-./install-permit-platform.sh --openshift --skip-openshift-registry --skip-images  # For OpenShift with an external registry
+# After pushing images to your private registry
+./scripts/install-permit-platform.sh                                      # For GKE, EKS, AKS, or self-managed Kubernetes
+./scripts/install-permit-platform.sh --openshift --skip-openshift-registry  # For OpenShift with an external registry
 ```
 
 ## Step 5: Run the installer \{#step-4-run-installation}
 
-Run `scripts/install-permit-platform.sh` with the flag for your cluster type. To print the options for your installer version, run:
+Check the workstation, `values.yaml`, your permissions, and the cluster first. The check changes nothing. Pass the flags that you will pass to the installer:
+
+```bash
+./scripts/troubleshoot.sh preflight
+```
+
+Then run `scripts/install-permit-platform.sh` with the flag for your cluster type. The installer runs the same checks again and stops on an error. To print the options for your installer version, run:
 
 ```bash
 # Display all available options and examples
@@ -274,14 +291,14 @@ Run `scripts/install-permit-platform.sh` with the flag for your cluster type. To
 
 | Target | Flag | What the installer does |
 |---|---|---|
-| Existing Kubernetes cluster (Google GKE, Amazon EKS, Azure AKS, or self-managed) | `--gke` | Deploys to the cluster in your current `kubectl` context, pulls images from `imageRegistry`, and reads image tags from `values.yaml`. You manage TLS through your ingress or load balancer. The script accepts the flag, but `--help` does not list it. |
-| Red Hat OpenShift Service on AWS (ROSA) or OpenShift Container Platform | `--openshift` | Loads images into the OpenShift internal registry, uses the OpenShift router, and generates self-signed certificates. |
-| Kind, for local development only | `--kind` | Creates a local Kind cluster named `permit-platform-on-prem`, loads the images into the cluster, installs the NGINX ingress controller, and generates self-signed certificates. |
+| Existing Kubernetes cluster (Google GKE, Amazon EKS, Azure AKS, or self-managed) | none, or `--gke` | Deploys to the cluster in your current `kubectl` context, pulls images from `imageRegistry`, and reads image tags from `values.yaml`. You manage TLS through your ingress or load balancer. |
+| Red Hat OpenShift Service on AWS (ROSA) or OpenShift Container Platform | `--openshift` | Loads images into the OpenShift internal registry, uses the OpenShift router, and generates a self-signed certificate if there is none. Install on a test cluster first. |
+| Kind, for local development only | `--kind` | Creates a local Kind cluster named `permit-platform-on-prem`, loads the images into the cluster, installs the NGINX ingress controller, and generates self-signed certificates. Needs internet access. |
 
 `--openshift` and `--kind` can't be combined.
 
-:::warning Pass a target flag on an existing Kubernetes cluster
-The `--help` output lists a run without a target flag as the production Kubernetes target. Without `--gke`, `--openshift`, or `--kind`, the installer runs the Kind steps: it tries to create a Kind cluster named `permit-platform-on-prem` and reads the backend image tag from that cluster's control-plane container. On an existing EKS, AKS, or self-managed cluster, the installation fails at those steps.
+:::info The installer uses your current kubectl context
+The installer prints the context, the API server, and the namespace, and asks you to type `yes`. With `--yes`, or without a terminal, it doesn't ask. Before a non-interactive run, check the context with `kubectl config current-context`.
 :::
 
 ### Installer options \{#tlscertificate-options}
@@ -289,22 +306,25 @@ The `--help` output lists a run without a target flag as the production Kubernet
 | Option | Use it when |
 |---|---|
 | `-n`, `--namespace <name>` | You want a namespace other than the default, `permit-platform`. |
-| `--generate-tls` | You want the installer to generate self-signed certificates with mkcert, or OpenSSL when mkcert is not installed. |
+| `--generate-tls` | You want the installer to generate a self-signed certificate with mkcert, or OpenSSL when mkcert is not installed. Also set `ingress.tls.enabled: true`. |
 | `--skip-tls-check` | TLS terminates outside the cluster, for example at an AWS Application Load Balancer or with cert-manager. |
-| `--skip-images` | The images are already in your registry, or you re-run the installer after a failure. |
+| `--small` | You run one PDP or a few on a small cluster. See [Small installation](/how-to/deploy/on-prem/prerequisites#small-installation). |
+| `--license-file <file>` | Permit.io sent you a license file. Add the target flag, for example `--gke --license-file <file>`. See [Manage the license](/how-to/deploy/on-prem/management#license). |
+| `--backup <folder>` | You upgrade, and want a backup before anything changes. |
+| `--skip-images` | You run the installer again on Kind or on the OpenShift internal registry, and the images are already there. |
 | `--skip-openshift-registry` | You install on OpenShift and pull images from an external registry set in `imageRegistry`. |
-| `--dry-run` | You want to see what the installer would deploy without applying it. |
-| `--yes` | You run the installer non-interactively and the Keycloak version changes. The flag accepts the one-way Keycloak schema migration without a prompt. Take a `pg_dump` of the Keycloak database first, because the migration can't be rolled back. |
+| `--dry-run` | You want to see what the installer would change without applying it. |
+| `--yes` | You run the installer non-interactively. The flag answers every question with yes. It also accepts the one-way Keycloak schema migration, so add `--backup <folder>` to an upgrade: the migration can't be rolled back without a backup. |
 
 The [on-premises reference](/how-to/deploy/on-prem/reference) lists the commands and `values.yaml` settings in full.
 
 ### Common flag combinations \{#common-installation-combinations}
 
-Kubernetes with self-signed certificates generated by the installer:
+Kubernetes with a self-signed certificate generated by the installer, for development and internal testing. The ingress uses the certificate only with `ingress.tls.enabled: true` in `values.yaml`:
 
 ```bash
-# Production K8s with auto-generated certificates
-./scripts/install-permit-platform.sh --gke --generate-tls
+# Kubernetes with a self-signed certificate (also set ingress.tls.enabled: true in values.yaml)
+./scripts/install-permit-platform.sh --generate-tls
 ```
 
 OpenShift with an external registry such as Amazon ECR, in a custom namespace:
@@ -332,52 +352,54 @@ Amazon EKS with TLS terminated at an Application Load Balancer:
 ```bash
 # AWS EKS with ALB and ACM certificates
 ./scripts/install-permit-platform.sh \
-  --gke \
   --skip-tls-check \
   --namespace production
 ```
 
 ### What the installer does during the run \{#what-happens-during-installation}
 
-1. Checks that `frontendDomain`, `policyRepoUrl`, and `sshPrivateKey` are set.
-2. Generates passwords for PostgreSQL, RabbitMQ, the Keycloak admin, and the Keycloak database, and writes them to `values.yaml`. On a re-run, the installer keeps the passwords stored in the cluster.
-3. Checks `imageRegistry` and the required tools (`kubectl` and `helm`, plus `oc` for OpenShift or `docker` and `kind` for Kind).
-4. Prepares the cluster for the target. With `--gke`, uses the existing cluster. With `--openshift`, loads the images into the internal registry. With `--kind`, or without a target flag, creates the Kind cluster and loads the images, and with `--kind` also installs the NGINX ingress controller.
-5. Creates the namespace and the Open Policy Administration Layer (OPAL) server secret.
+1. Checks `values.yaml`, the required tools, your permissions, and the cluster. If something is wrong, the installer names it and stops before it changes anything.
+2. Creates the namespace, and tests whether the cluster can pull the images. The test runs in a pod of its own, `permit-image-check-...`, which is deleted again.
+3. Generates passwords for PostgreSQL, Redis, RabbitMQ, the Keycloak admin, and the Keycloak database, and writes them to `values.yaml`. On a re-run, the installer keeps the passwords stored in the cluster.
+4. With `--openshift`, loads the images into the internal registry. With `--kind`, creates the Kind cluster, loads the images, and installs the NGINX ingress controller.
+5. Creates the Open Policy Administration Layer (OPAL) server secret.
 6. Installs the `third-party-services` Helm release and waits for the databases, cache, search, message queue, and Keycloak to become ready.
 7. Generates the relay JSON Web Token (JWT) keys, then runs the database migrations with the `migrations` Helm release. The installer waits for the `permit-migrations` job to complete. If the job fails, or is still running after `MIGRATIONS_WAIT_TIMEOUT_S` seconds (an environment variable of the installer, 1800 by default), the installer prints the log of every job attempt and stops before it installs the `permit-platform` release.
 8. Installs the `permit-platform` Helm release with the Permit services and checks that the pods are running.
+
+While the installer waits, it prints a line whenever something changes, such as `12 of 28 ready, waiting for keycloak`. A slow start doesn't stop it. It stops after about a minute when the cluster can't pull an image.
+
+If the installer stops, fix what the message names and run the same command again. The second run continues and keeps all passwords. Each run writes a log into the package directory, `permit-install-<namespace>-<time>.log`. The [exit code](/how-to/deploy/on-prem/reference#exit-codes) tells whether something was changed.
+
+If you work over SSH, start the installer in `tmux` or `screen`. Stop it with Ctrl-C, not with `kill -9`, which can leave a Helm release that blocks the next run.
 
 ## Step 6: Verify the installation \{#verification-and-health-checks}
 
 ### Read the completion message \{#installation-complete-message}
 
-When the installer finishes, it prints the frontend URL, the admin credentials, and how to reach the admin consoles:
+When the installer finishes, it prints the frontend URL, the commands that print the passwords, and how to reach the admin consoles:
 
 ```bash
 [SUCCESS] 🎉 Permit Platform On-Prem deployed successfully!
 [INFO] Access your Permit Platform at:
 [INFO]   • Frontend: https://permit-frontend.local
-[INFO]     - Admin user: admin/[Generated Password]
+[INFO]     - User admin. This prints its password:
+[INFO]       kubectl get secret global-infrastructure-secret -n permit-platform -o jsonpath='{.data.KEYCLOAK_ADMIN_PASSWORD}' | base64 -d; echo
 [INFO]     - Or register a new account
 [INFO] Additional services:
 [INFO]   • SCIM Service: https://permit-frontend.local/scim
 [INFO]   • Admin consoles are not on the public host. Forward the admin listener:
 [INFO]       kubectl port-forward -n permit-platform svc/permit-frontend-admin 3001:3001
 [INFO]     - OpenSearch Dashboard: http://localhost:3001/opensearch/ (no authentication required)
-[INFO]     - RabbitMQ Dashboard: http://localhost:3001/rabbitmq/ (permit/[Generated Password])
-[INFO]     - Keycloak Admin: http://localhost:3001/auth/ (admin/[Same Admin Password]), after this one-time step
+[INFO]     - RabbitMQ Dashboard: http://localhost:3001/rabbitmq/ (user permit). This prints its password:
+[INFO]       kubectl get secret global-infrastructure-secret -n permit-platform -o jsonpath='{.data.RABBITMQ_PASSWORD}' | base64 -d; echo
+[INFO]     - Keycloak Admin: http://localhost:3001/auth/ (user admin, password as above), after this one-time step
 [INFO]       (--user is thirdPartyServices.keycloak.adminUsername in values.yaml, admin by default):
 [INFO]       kubectl exec -it -n permit-platform deploy/keycloak -- /opt/keycloak/bin/kcadm.sh config credentials --config /tmp/kcadm.config --server http://localhost:8080 --realm master --user admin
 [INFO]       kubectl exec -n permit-platform deploy/keycloak -- /opt/keycloak/bin/kcadm.sh update realms/master --config /tmp/kcadm.config -s attributes.frontendUrl=http://localhost:3001/auth
-[INFO] Important:
-[INFO]   • For Kind clusters (development), add to /etc/hosts:
-[INFO]     127.0.0.1 permit-frontend.local
-[INFO]   • For OpenShift ROSA (development), find router IP and add to /etc/hosts:
-[INFO]     $(nslookup $(oc get ingress -n permit-platform -o jsonpath='{.items[0].status.loadBalancer.ingress[0].hostname}') | grep Address | tail -1 | awk '{print $2}') permit-frontend.local
-[INFO]   • Certificate warnings are normal for self-signed certificates
-[INFO]   • Click 'Advanced' → 'Proceed to site' in browser
-[INFO] For troubleshooting, run: kubectl get pods -n permit-platform
+[INFO] permit-frontend.local has to lead to your ingress controller. This shows its address:
+[INFO]   kubectl get ingress -n permit-platform
+[INFO] To see how the platform is, at any time: ./scripts/troubleshoot.sh status -n permit-platform
 ```
 
 Installer packages without the admin listener print the OpenSearch, RabbitMQ, and Keycloak URLs on the frontend domain instead. See [Which installer packages have the admin listener](/how-to/deploy/on-prem/management#admin-listener-packages).
@@ -387,6 +409,8 @@ The installer writes the generated passwords, including the Keycloak admin and R
 :::
 
 ### Check that the pods are running \{#check-platform-status}
+
+`./scripts/troubleshoot.sh status` checks the whole installation. It shows the installed version, the Helm releases, the pods that aren't ready, the end dates of the license and the TLS certificate, the space on the volumes, and whether every policy is in Git. It changes nothing. To look at the pods yourself:
 
 ```bash
 # Check all pods are running
@@ -417,10 +441,16 @@ Some pods restart a few times on first start while they wait for their dependenc
 
 1. Open `https://<your-frontend-domain>` in a browser.
 2. If the platform uses a self-signed certificate, accept the browser warning. See [Self-signed certificate warnings](#handling-self-signed-certificate-warnings).
-3. Sign in as `admin` with the password from the completion message, or register a new account.
+3. Sign in as `admin` with the password that the command from the completion message prints, or register a new account. The email address of `admin` is `admin@example.com`.
 4. Create your first organization and project when the platform prompts you.
 
 The Permit sign-in page and the organization setup screen confirm that the frontend, the backend, and Keycloak work together.
+
+### Finish the setup \{#finish-setup}
+
+1. **Check the policy repository.** Policy Sync connects to your repository only when there is a policy to write. Create a resource in the platform, then look for errors with the command in [Policy Sync can't reach the Git repository](#policy-sync-issues-if-configured).
+2. **Make a platform admin**, who can install a license and see its details. See [Make a platform admin](/how-to/deploy/on-prem/management#platform-admins).
+3. **Decide who may register.** By default, anyone who can open the sign-in page can register an account. If only people you choose should have an account, set `global.keycloak.registrationAllowed: false` in `values.yaml` and run the installer again. You then create the accounts in the Keycloak admin console, in the realm `permit-platform`. The console opens in another realm, `master`, so to check the setting, go to **Manage realms** > **permit-platform** > **Realm settings** > **Login** > **User registration**. After the first installation, the installer only turns registration off, never on. To open it again later, turn on **User registration** there.
 
 ## Access the platform and the admin consoles \{#additional-services}
 
@@ -494,23 +524,30 @@ Choose one of three ways to serve the frontend domain over HTTPS:
 
 | Method | How to enable it | Use it for |
 |---|---|---|
-| Self-signed certificates | `--generate-tls` flag. Kind and OpenShift installs generate them by default. | Development and internal testing |
-| Your own certificate | `ingress.tls` settings in `values.yaml` | Production with a certificate from your certificate authority (CA) |
-| External TLS termination | `--skip-tls-check` flag | Production behind an Application Load Balancer, cert-manager, or another TLS proxy |
+| Self-signed certificates | `--generate-tls` flag, and `ingress.tls.enabled: true` in `values.yaml`. Kind and OpenShift installs generate them by default. | Development and internal testing |
+| Your own certificate | A TLS Secret, and `ingress.tls.enabled: true` in `values.yaml` | Production with a certificate from your certificate authority (CA) |
+| External TLS termination | `--skip-tls-check` flag. For cert-manager, also set `ingress.tls.enabled: true` and add its annotation under `ingress.annotations`. | Production behind an Application Load Balancer, cert-manager, or another TLS proxy |
 
-To use your own certificate, enable TLS in `charts/permit-platform/values.yaml`:
+To use your own certificate, create the Secret `permit-frontend-tls` in the platform's namespace before you install:
+
+```bash
+kubectl create namespace permit-platform
+kubectl create secret tls permit-frontend-tls -n permit-platform --cert=tls.crt --key=tls.key
+```
+
+Then enable TLS in `charts/permit-platform/values.yaml`:
 
 ```yaml
 ingress:
   tls:
     enabled: true
-    certificate:
-      # Base64-encoded PEM files on one line, for example: base64 < tls.crt | tr -d '\n'
-      cert: "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t..."
-      key: "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t..."
 ```
 
-The TLS secret is named `permit-frontend-tls` by default (`ingress.tls.secretName`).
+For a Secret with another name, set `ingress.tls.secretName`.
+
+A self-signed certificate from the installer is valid for 365 days, and the installer doesn't renew it. To get another one, delete the Secret and run the installer again with `--generate-tls`. From 30 days before a certificate in the cluster ends, the installer and `troubleshoot.sh status` warn you.
+
+When HTTPS works for every user, you can set `ingress.tls.hsts: true`. Browsers then refuse plain HTTP for this host for a year.
 
 ### Self-signed certificate warnings \{#handling-self-signed-certificate-warnings}
 
@@ -531,7 +568,7 @@ The installer deploys three Helm releases, in this order, into one namespace (`p
 
 | Helm release | Contents |
 |---|---|
-| `third-party-services` | PostgreSQL with a read replica and PgBouncer, Redis, RabbitMQ, OpenSearch with OpenSearch Dashboards, and Keycloak with its own PostgreSQL database |
+| `third-party-services` | PostgreSQL with PgBouncer, Redis, RabbitMQ, OpenSearch with OpenSearch Dashboards, and Keycloak with its own PostgreSQL database. A PostgreSQL read replica is optional. |
 | `migrations` | Jobs that create the backend and OPAL relay database schemas |
 | `permit-platform` | The Permit services, grouped below |
 
@@ -542,16 +579,18 @@ The `permit-platform` release runs these services:
 | API and UI | `permit-backend-v2`, `permit-frontend` |
 | Policy distribution | `opal-server`, `permit-bundled-opa`, `permit-policy-sync-v2` |
 | PDP data | `permit-pdp-data`, `permit-pdp-deltas`, `permit-pdp-cache-builder` |
-| Relay | `permit-opal-interface-v2`, `permit-opal-relay-api-v2`, `permit-opal-relay-consumer-v2`, `permit-opal-relay-statistics-api-v2`, `permit-opal-relay-watcher-v2`, `permit-opal-relay-reports-consumer-v2`, `permit-relay-jwt-api` |
+| Relay | `permit-opal-interface-v2`, `permit-opal-relay-api-v2`, `permit-opal-relay-consumer-v2`, `permit-opal-relay-statistics-api-v2`, `permit-opal-relay-watcher-v2`, `permit-opal-relay-reports-consumer-v2` |
 | Background workers | `celery-general`, `permit-celery-beat`, `permit-data-generator`, `permit-data-generator-heavy`, `permit-cache-rebuilder` |
-| Logs and integrations | `permit-decision-logs`, `permit-dl-enricher-v2`, `permit-scim-okta` |
+| Logs and integrations | `permit-dl-enricher-v2`, `permit-scim-okta` |
+
+`permit-backend-v2` also receives the decision logs that PDPs upload, and signs the PDPs' relay tokens. The Kubernetes Service `permit-decision-logs` leads to it.
 
 To list what runs in your cluster, run `kubectl get deployments,services,pvc -n permit-platform`.
 
-Persistent volume sizes are set per service in `values.yaml` under `thirdPartyServices.<service>.persistence.size`.
+Persistent volume sizes are set per service in `values.yaml` under `thirdPartyServices.<service>.persistence.size`. The scheduler `permit-celery-beat` has a volume too, set in `permitServices.celeryBeat.persistence.size`.
 
 :::warning Persistent volumes can grow but not shrink
-A persistent volume claim (PVC) can be expanded but never reduced. If you set a `persistence.size` lower than the current size of the volume, every later `helm upgrade` of `third-party-services` fails with `field can not be less than status.capacity`. Raise sizes. Don't lower them.
+A persistent volume claim (PVC) can be expanded but never reduced. If you set a `persistence.size` lower than the current size of the volume, the installer stops before it changes anything. Raise sizes. Don't lower them.
 :::
 
 For day-to-day operations, upgrades, and scaling, see the [on-premises management guide](/how-to/deploy/on-prem/management).
@@ -562,7 +601,7 @@ Start with the check that matches the symptom. The [on-premises troubleshooting 
 
 ### Image loading fails \{#installation-fails-at-image-loading}
 
-Check that Docker runs, that the disk has space for the images, and that Docker can reach a registry:
+Check that Docker runs, that the disk has space for the images, and that Docker is signed in to your registry:
 
 ```bash
 # Check Docker service
@@ -571,9 +610,11 @@ systemctl status docker
 # Check available disk space
 df -h
 
-# Check image registry connectivity
-docker pull hello-world
+# Sign in to your registry
+docker login <your-registry>
 ```
+
+If the script says `This package is not whole`, extract the package again into an empty directory.
 
 ### The frontend domain doesn't resolve \{#frontend-domain-resolution-issues}
 
@@ -607,12 +648,14 @@ kubectl exec -n permit-platform deployment/postgres -- pg_isready
 Check the Policy Sync logs for SSH or repository errors:
 
 ```bash
-# Check Policy Sync service logs
-kubectl logs -n permit-platform deployment/permit-policy-sync-v2
+# Show only the errors in the Policy Sync logs
+kubectl logs -n permit-platform deployment/permit-policy-sync-v2 | grep -E '"(git|failed to) |is poison|is not written|cannot be read|is kept out|is parked' | grep -vE '"level": ?"INFO"'
 
-# Verify the repository URL (the SSH key and URL are environment variables on the deployment)
+# Verify the repository URL
 kubectl set env deployment/permit-policy-sync-v2 -n permit-platform --list | grep POLICY_REPO_URL
 ```
+
+Check the address, the write access of the SSH key, the host keys in `knownHosts`, and the branch `master` of the repository. See [Set up the Git repository](/how-to/deploy/on-prem/prerequisites#git-repository-setup-required).
 
 ### Check service logs \{#check-service-logs}
 
@@ -637,7 +680,8 @@ kubectl logs -n permit-platform deployment/postgres
 kubectl get pods -n ingress-nginx
 
 # Test internal connectivity
-kubectl exec -n permit-platform deployment/permit-backend-v2 -- curl -s -o /dev/null -w '%{http_code}\n' http://permit-frontend/
+kubectl exec -n permit-platform deployment/permit-backend-v2 -- \
+  python3 -c "import urllib.request; print(urllib.request.urlopen('http://permit-frontend/').status)"
 ```
 
 ## Next steps
