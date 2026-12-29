@@ -21,6 +21,9 @@ such as `<YOUR_API_KEY>`, never a real key.
   the workflow script tests, the ci-gate needs check, gitleaks, actionlint, zizmor, shellcheck,
   shfmt, typos), as the `prek` job of CI runs them. `_typos.toml` lists words typos must accept. `pnpm run fix` applies oxlint's fixes and oxfmt. oxfmt leaves `.mdx` pages
   and `src/sdks/` alone.
+- C# samples: `pnpm run snippets:dotnet` compiles every C# sample of the docs against the `Permit`
+  package (needs the .NET SDK 10). `scripts/dotnet-snippets/Snippets.csproj` is the one place of the
+  package version, and `extract.mts` beside it says how a sample is read.
 - Dependency audit: `.github/scripts/dependency-audit.sh` (pnpm audit and osv-scanner over
   `pnpm-lock.yaml`). The CI workflow's audit job fails only on a HIGH or CRITICAL advisory that has
   a fixed version (`dependency-gate.sh`); the weekly security workflow reports every finding to
@@ -54,3 +57,11 @@ The `ci-gate` job of `ci.yml` (check name `CI`) is the check master's ruleset re
 Netlify's deploy preview. It needs every other job of `ci.yml` and fails unless each succeeded;
 the `ci-needs` hook fails when a job is missing from its `needs`. A new CI job goes into those
 `needs`, not into the ruleset.
+
+The Slack messages of `security.yml` and `ci.yml` are posted by the
+[`permitio/actions/slack-notify`](https://github.com/permitio/actions/tree/main/slack-notify)
+action. To change a message, edit the `config` of its step. To try one on a branch, add
+`dry-run: true` to the step's inputs: the action posts nothing, sets the message as its output
+`payload`, and fails on an error in the config. Never print the `payload` of `security.yml`: its
+findings would be in a public log. Remove `dry-run` before the merge; the workflow script tests
+fail on it.

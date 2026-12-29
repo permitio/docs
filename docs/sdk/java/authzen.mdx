@@ -1,0 +1,369 @@
+---
+sidebar_position: 1.10
+title: Use the AuthZEN API with the Java SDK
+sidebar_label: AuthZEN API
+description: "Send AuthZEN evaluations, batches of evaluations, and subject, resource, and action searches to a PDP with the Java SDK, and read the limits of each search."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+`permit.authZen()` asks the policy decision point (PDP) for decisions in the terms of AuthZEN, the Authorization API 1.0 of the OpenID AuthZEN working group. The PDP evaluates the same Permit.io policy as for `permit.check()`. This reference is for Java and Kotlin developers whose application already uses the subjects, resources, and actions of AuthZEN. For other applications, [`permit.check()`](/sdk/java/permission-checks#check) needs less code.
+
+## Prerequisites
+
+- Java 17 or later, and version 3 of the SDK, `io.permit:permit-java`. See [Check permissions with the Java SDK](/sdk/java/quickstart-java).
+- A container PDP or the Cloud PDP. See [Run the PDP](/overview/run-pdp). Both serve every AuthZEN call.
+- Your environment API key. See [Get your API key](/overview/get-api-key).
+
+## AuthZEN methods of the Java SDK \{#methods}
+
+| Method | PDP endpoint | Returns |
+|---|---|---|
+| [`evaluation()`](#evaluation) | `POST /access/v1/evaluation` | One `AuthZenDecision`. |
+| [`evaluations()`](#evaluations) | `POST /access/v1/evaluations` | A `List<AuthZenDecision>`, in the order of the questions. |
+| [`searchSubjects()`](#search-subjects) | `POST /access/v1/search/subject` | The users who can do an action on a resource, a `List<AuthZenSubject>`. |
+| [`searchResources()`](#search-resources) | `POST /access/v1/search/resource` | The objects on which a user has a role, a `List<AuthZenResource>`. |
+| [`searchActions()`](#search-actions) | `POST /access/v1/search/action` | The permissions that the resource roles of a user grant, a `List<String>`. |
+| [`metadata()`](#metadata) | `GET /.well-known/authzen-configuration` | The URLs of the AuthZEN endpoints of the PDP, an `AuthZenMetadata`. |
+
+## How AuthZEN fields map to Permit \{#mapping}
+
+`AuthZenEvaluation.of(subject, action, resource)` holds one question. Its parts are an `AuthZenSubject`, the action, and an `AuthZenResource`:
+
+| Field | Set with | Required | Meaning in Permit |
+|---|---|---|---|
+| Subject type | `AuthZenSubject.of(type, id)` | Yes | A name such as `user`. A subject is always a user in Permit, whatever the type says. |
+| Subject ID | `AuthZenSubject.of(type, id)` | Yes | The user key. |
+| Subject properties | `withProperties(map)` | No | `first_name`, `last_name`, and `email` of the user. Every other property is a user attribute. |
+| Action | `AuthZenEvaluation.of(…)` | Yes | The action key, such as `read`. |
+| Resource type | `AuthZenResource.of(type)` | Yes | The resource key, such as `document`. |
+| Resource ID | `AuthZenResource.of(type, id)` | No | The key of the resource instance. Leave it out to ask about the resource type. |
+| Resource tenant | `inTenant(key)` | No | The tenant key. |
+| Resource properties | `withProperties(map)` | No | The resource attributes. |
+| Context | `withContext(map)` of the evaluation | No | Data about the request that only your own policy code can read. The SDK merges it with the [context of the client](/sdk/java/configuration#options). |
+
+These objects don't change. `inTenant()` and the `with...` methods return a new object. The tenant is a field of its own: a property with the name `tenant` throws an `IllegalArgumentException`.
+
+:::warning Name the tenant in every evaluation
+`permit.authZen()` doesn't use the default tenant of the client. Without a tenant, a container PDP ignores the roles that the user has in a tenant, and the Cloud PDP checks the resource in the tenant `default`.
+
+Take the tenant from the record of the object in your database. The PDP doesn't compare it with the tenant of the stored object, so a wrong tenant can allow an object that the user must not see.
+:::
+
+## Evaluate one question with `evaluation` \{#evaluation}
+
+`permit.authZen().evaluation()` asks whether a subject can do an action on a resource:
+
+```java
+import io.permit.client.AuthZenDecision;
+import io.permit.client.AuthZenEvaluation;
+import io.permit.client.AuthZenResource;
+import io.permit.client.AuthZenSubject;
+import io.permit.client.Permit;
+
+public class Main {
+    public static void main(String[] args) {
+        try (Permit permit = Permit.builder()
+                .apiKey("<YOUR_API_KEY>")
+                .pdpUrl("http://localhost:7766")
+                .build()) {
+            AuthZenDecision answer = permit.authZen().evaluation(AuthZenEvaluation.of(
+                AuthZenSubject.of("user", "john@permit.io"),
+                "read",
+                AuthZenResource.of("document", "report-7").inTenant("acme-corp")));
+
+            System.out.println(answer.decision()
+                ? "John can read the report"
+                : "John can't read the report");
+        }
+    }
+}
+```
+
+Replace `<YOUR_API_KEY>` with your environment API key. When the policy lets John read the report, the program prints:
+
+```text
+John can read the report
+```
+
+| Method of `AuthZenDecision` | Returns |
+|---|---|
+| `decision()` | `true` or `false`. |
+| `context()` | A map with what the PDP adds to the decision, such as a reason, or an empty map. The content can change with the version of the PDP, so don't decide by it. |
+
+The other examples on this page use the `permit` of this program.
+
+## Evaluate a batch with `evaluations` \{#evaluations}
+
+`permit.authZen().evaluations()` sends several questions in one request. Each question is complete, with its own subject, action, and resource. This code asks whether two users can read the same report:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.AuthZenDecision;
+import io.permit.client.AuthZenEvaluation;
+import io.permit.client.AuthZenResource;
+import io.permit.client.AuthZenSubject;
+import java.util.List;
+
+AuthZenResource plan = AuthZenResource.of("document", "report-7").inTenant("acme-corp");
+List<String> users = List.of("john@permit.io", "sam@permit.io");
+
+List<AuthZenDecision> decisions = permit.authZen().evaluations(users.stream()
+    .map(key -> AuthZenEvaluation.of(AuthZenSubject.of("user", key), "read", plan))
+    .toList());
+
+for (int i = 0; i < users.size(); i++) {
+    boolean allowed = decisions.get(i).decision();
+    System.out.println(users.get(i) + ": " + (allowed ? "allowed" : "denied"));
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.AuthZenEvaluation
+import io.permit.client.AuthZenResource
+import io.permit.client.AuthZenSubject
+
+val plan = AuthZenResource.of("document", "report-7").inTenant("acme-corp")
+val users = listOf("john@permit.io", "sam@permit.io")
+
+val decisions = permit.authZen().evaluations(
+    users.map { AuthZenEvaluation.of(AuthZenSubject.of("user", it), "read", plan) },
+)
+
+for ((user, answer) in users.zip(decisions)) {
+    println("$user: ${if (answer.decision()) "allowed" else "denied"}")
+}
+```
+
+</TabItem>
+</Tabs>
+
+When only John can read the report, the code prints:
+
+```text
+john@permit.io: allowed
+sam@permit.io: denied
+```
+
+- **All of them.** Write `decisions.stream().allMatch(AuthZenDecision::decision)`.
+- **An empty batch.** `evaluations(List.of())` sends no request and returns an empty list. `allMatch()` of an empty stream is `true` in Java, and so is `all { }` of an empty list in Kotlin. Handle an empty list before you ask whether all questions passed.
+- **Complete answers only.** The PDP evaluates every question. If its reply doesn't have one decision for each question, the call throws an `UnexpectedResponseException`.
+
+## Find the users who can act on a resource with `searchSubjects` \{#search-subjects}
+
+`permit.authZen().searchSubjects()` returns the users who can do an action on a resource. The arguments are the type of the subjects, the action, and the resource:
+
+```java
+import io.permit.client.AuthZenResource;
+import io.permit.client.AuthZenSubject;
+
+AuthZenResource plan = AuthZenResource.of("document", "report-7").inTenant("acme-corp");
+
+for (AuthZenSubject subject : permit.authZen().searchSubjects("user", "delete", plan)) {
+    System.out.println(subject.id() + " can delete the report");
+}
+```
+
+```text
+jane@permit.io can delete the report
+```
+
+- **Tenant.** The PDP finds nobody for a resource without a tenant. It doesn't compare the tenant that you pass with the tenant of the stored object, so take it from the record of the object. With another tenant, the result can have users who can't act on the object.
+- **Attribute-based rules.** A container PDP finds the users whom a role allows. To also find the users whom only an attribute-based access control (ABAC) rule allows, pass `Map.of("enable_abac_authorized_users", true)` as the last argument. ABAC evaluation needs more resources of the PDP, so set the flag only for the searches that need it. The Cloud PDP doesn't evaluate ABAC policies.
+
+## Find the resources of a user with `searchResources` \{#search-resources}
+
+`permit.authZen().searchResources()` returns the resource instances of one type on which a user has a role. The arguments are the subject, the action, and the resource key.
+
+:::warning A result of this search isn't a decision
+The PDP doesn't read the action. The result has each object on which the user has a role, whatever the role allows. Send the results to `evaluations()` before you show or change an object.
+:::
+
+This code keeps the documents that John can read:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.AuthZenEvaluation;
+import io.permit.client.AuthZenResource;
+import io.permit.client.AuthZenSubject;
+import java.util.List;
+import java.util.Map;
+
+AuthZenSubject john = AuthZenSubject.of("user", "john@permit.io");
+// The tenant of each document by its key. This stands for your database.
+Map<String, String> tenants = Map.of("report-7", "acme-corp", "report-8", "globex");
+
+List<AuthZenEvaluation> questions = permit.authZen()
+    .searchResources(john, "read", "document").stream()
+    .map(found -> found.inTenant(tenants.get(found.id())).withProperties(Map.of()))
+    .map(document -> AuthZenEvaluation.of(john, "read", document))
+    .toList();
+
+var decisions = permit.authZen().evaluations(questions);
+for (int i = 0; i < questions.size(); i++) {
+    if (decisions.get(i).decision()) {
+        System.out.println("John can read " + questions.get(i).resource().id());
+    }
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.AuthZenEvaluation
+import io.permit.client.AuthZenSubject
+
+val john = AuthZenSubject.of("user", "john@permit.io")
+// The tenant of each document by its key. This stands for your database.
+val tenants = mapOf("report-7" to "acme-corp", "report-8" to "globex")
+
+val questions = permit.authZen().searchResources(john, "read", "document").map { found ->
+    val document = found.inTenant(tenants.getValue(found.id()!!)).withProperties(mapOf())
+    AuthZenEvaluation.of(john, "read", document)
+}
+
+for ((question, answer) in questions.zip(permit.authZen().evaluations(questions))) {
+    if (answer.decision()) println("John can read ${question.resource().id()}")
+}
+```
+
+</TabItem>
+</Tabs>
+
+When John has a role on two documents, and only the role on `report-7` grants `read`, the code prints:
+
+```text
+John can read report-7
+```
+
+- **Tenant.** A result doesn't name the tenant of the object, and an evaluation needs it. Take the tenant of each document from your own data, and don't write one tenant for all. With a wrong tenant, a role of the user there can allow a document of another tenant. In the example, a document without a tenant throws an exception, and is never sent.
+- **Attributes.** A result has the stored attributes of the object in `properties()`, and an evaluation would send them back to the PDP. `withProperties(Map.of())` leaves them out, so the PDP decides with the attributes that it has at that time.
+- **Roles in a tenant.** The search doesn't find the objects that only a role in the tenant lets the user read. For those objects, filter your own records with [`permit.filterObjects()`](/sdk/java/permission-checks#filter-objects).
+
+## Find the actions of a user with `searchActions` \{#search-actions}
+
+`permit.authZen().searchActions()` returns the permissions that the resource roles of a user grant, as `<resource>:<action>`:
+
+```java
+import io.permit.client.AuthZenResource;
+import io.permit.client.AuthZenSubject;
+import java.util.List;
+
+AuthZenSubject john = AuthZenSubject.of("user", "john@permit.io");
+List<String> permissions =
+    permit.authZen().searchActions(john, AuthZenResource.of("document"));
+
+for (String permission : permissions) {
+    String action = permission.substring("document:".length());
+    System.out.println("John has a document for " + action);
+}
+```
+
+When the only resource role of John, on one document, grants `read` and `update`, the code prints:
+
+```text
+John has a document for read
+John has a document for update
+```
+
+- **One object is enough.** For a resource type, the result has each action that the user can do on at least one object. Call `evaluation()` for an object before you allow an action on it.
+- **No tenant.** Leave the tenant out of this search. A container PDP can find nothing when the resource has one.
+- **Action keys.** An evaluation takes the part after the colon, as in the example.
+- **Roles in a tenant.** The search leaves out what a role in the tenant grants. To list those permissions too, call [`permit.getUserPermissions()`](/sdk/java/permission-checks#user-permissions).
+
+## Read the AuthZEN metadata of a PDP with `metadata` \{#metadata}
+
+`permit.authZen().metadata()` returns the URLs of the PDP and its AuthZEN endpoints, as the PDP writes them:
+
+```java
+import io.permit.client.AuthZenMetadata;
+
+AuthZenMetadata metadata = permit.authZen().metadata();
+
+System.out.println(metadata.policyDecisionPoint());
+System.out.println(metadata.accessEvaluationEndpoint());
+```
+
+The other methods are `accessEvaluationsEndpoint()`, `searchSubjectEndpoint()`, `searchResourceEndpoint()`, and `searchActionEndpoint()`. The SDK doesn't use these URLs: every call goes to the `pdpUrl()` of the client. The Cloud PDP answers without checking the API key, so this call doesn't tell you whether the key is right.
+
+## Limits of the AuthZEN calls \{#limits}
+
+| Method | Limit | What to do |
+|---|---|---|
+| All | The default tenant of the client isn't used. | Name the tenant in each resource, except for `searchActions()`. |
+| `evaluations()` | The Java SDK doesn't send the AuthZEN option `evaluations_semantic`. The PDP evaluates every question. | Read every decision. |
+| `searchSubjects()` | A container PDP leaves out the users whom only an ABAC rule allows. | Pass `Map.of("enable_abac_authorized_users", true)` as the context. |
+| `searchResources()` | The PDP doesn't read the action. | Send the results to `evaluations()`. |
+| `searchResources()`, `searchActions()` | What a role in the tenant grants isn't found. | Call `permit.getUserPermissions()`, or filter your own records with `permit.filterObjects()`. |
+| `searchActions()` | A container PDP can find nothing for a resource with a tenant. | Leave the tenant out of this search. |
+
+A search returns all results in one list. If a PDP splits the results into pages, the SDK reads every page within the [time limit of one call](/sdk/java/configuration#timeouts).
+
+For the searches of Permit Nexus PDP, see [AuthZEN search on Nexus PDP](/concepts/pdp/nexus-pdp-feature-parity#authzen-search). The Cloud PDP limits the request rate of the AuthZEN endpoints, see [Cloud PDP rate limits](/concepts/pdp/cloud-pdp-capabilities#rate-limits).
+
+## Exceptions \{#errors}
+
+An exception is never a decision. Each method throws and returns nothing when it fails:
+
+| Exception | Cause |
+|---|---|
+| `NullPointerException`, `IllegalArgumentException` | An argument is null or blank, a property has a type that the SDK can't send, or a property has the name `tenant`. The SDK sends no request. |
+| `PermitConnectionException` | No PDP answers at the `pdpUrl()`. |
+| `PermitTimeoutException` | The PDP didn't answer in time. |
+| `UnauthorizedException`, `ForbiddenException` | The PDP doesn't accept the API key. |
+| `UnexpectedResponseException` | The reply isn't a decision, or it doesn't have one decision for each question. |
+
+Deny the action when an evaluation throws. This method returns `true` only for a decision that allows the action:
+
+<Tabs groupId="language">
+<TabItem value="java" label="Java" default>
+
+```java
+import io.permit.client.AuthZenEvaluation;
+import io.permit.client.PermitException;
+
+boolean allowed(AuthZenEvaluation question) {
+    try {
+        return permit.authZen().evaluation(question).decision();
+    } catch (PermitException e) {
+        logger.log(System.Logger.Level.ERROR, "No decision, so the action is denied", e);
+        return false;
+    }
+}
+```
+
+</TabItem>
+<TabItem value="kotlin" label="Kotlin">
+
+```kotlin
+import io.permit.client.AuthZenEvaluation
+import io.permit.client.PermitException
+
+fun allowed(question: AuthZenEvaluation): Boolean = try {
+    permit.authZen().evaluation(question).decision()
+} catch (e: PermitException) {
+    logger.log(System.Logger.Level.ERROR, "No decision, so the action is denied", e)
+    false
+}
+```
+
+</TabItem>
+</Tabs>
+
+When the PDP isn't running, `allowed()` returns `false` and logs the exception. `logger` is a `System.Logger`. The SDK repeats an evaluation or a search after a lost connection or a server error. See [Handle errors and retries in the Java SDK](/sdk/java/errors-and-retries).
+
+## Related pages
+
+- [Permission checks with the Java SDK](/sdk/java/permission-checks)
+- [Query a container PDP with the Java SDK](/sdk/java/container-pdp-queries)
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities)
+- [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/)

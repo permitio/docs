@@ -1,0 +1,706 @@
+---
+sidebar_position: 1.04
+title: Handle errors and retries in the Python SDK
+sidebar_label: Errors and retries
+description: "Tell a failed check from a denial in the Python SDK, deny access when a check raises, read PermitError and its subclasses, and repeat a request that failed."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+Every call of the Permit.io Python SDK that fails raises an error. This page is for Python developers who decide what their application does when a permission check or a write fails. It describes version 4 of the `permit` package. The asyncio client and the sync client raise the same errors.
+
+The examples assume an initialized client named `permit`, as set up in [Create a client](/sdk/python/configuration#create-a-client). Run the asyncio examples inside an `async` function.
+
+## Deny access when a check fails \{#deny-on-failure}
+
+`permit.check()` has three outcomes:
+
+| Outcome | Meaning | What to do |
+|---|---|---|
+| `True` | The policy decision point (PDP) allows the action. | Continue. |
+| `False` | The PDP denies the action. | Deny the action, for example with HTTP status 403. |
+| A `PermitError` | There is no decision, because the check failed. | Don't allow the action. Log the error, and answer with a server error, for example HTTP status 503. |
+
+If you catch the error, return `False` or stop the request. This function treats a failed check as a denial:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+import logging
+
+from permit import PermitError
+
+
+async def may_read(user_key: str, document: dict | str) -> bool:
+    try:
+        return await permit.check(user_key, "read", document)
+    except PermitError:
+        logging.exception("No access, because the check failed")
+        return False
+
+
+print(await may_read("john@permit.io", "document"))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+import logging
+
+from permit import PermitError
+
+
+def may_read(user_key: str, document: dict | str) -> bool:
+    try:
+        return permit.check(user_key, "read", document)
+    except PermitError:
+        logging.exception("No access, because the check failed")
+        return False
+
+
+print(may_read("john@permit.io", "document"))
+```
+
+</TabItem>
+</Tabs>
+
+When no PDP runs at `http://localhost:7766`, the code prints `False`, and the log has the reason:
+
+```text
+False
+```
+
+### Give each outcome its own answer \{#three-outcomes}
+
+A user who gets "forbidden" asks an administrator for a role. If the PDP can't be reached, that doesn't help. To tell the user which of the two it is, use a status for each outcome:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+import logging
+
+from permit import PermitError
+
+
+async def status_for(user_key: str, action: str, resource: dict | str) -> int:
+    try:
+        return 200 if await permit.check(user_key, action, resource) else 403
+    except PermitError:
+        logging.exception("The permission check failed")
+        return 503
+
+
+print(await status_for("jane@permit.io", "read", {"type": "document", "tenant": "acme-corp"}))
+print(await status_for("jane@permit.io", "delete", {"type": "document", "tenant": "acme-corp"}))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+import logging
+
+from permit import PermitError
+
+
+def status_for(user_key: str, action: str, resource: dict | str) -> int:
+    try:
+        return 200 if permit.check(user_key, action, resource) else 403
+    except PermitError:
+        logging.exception("The permission check failed")
+        return 503
+
+
+print(status_for("jane@permit.io", "read", {"type": "document", "tenant": "acme-corp"}))
+print(status_for("jane@permit.io", "delete", {"type": "document", "tenant": "acme-corp"}))
+```
+
+</TabItem>
+</Tabs>
+
+For a user who may read and not delete, the code prints:
+
+```text
+200
+403
+```
+
+Without an answer from the PDP, both lines are `503`. No path returns 200 without a decision.
+
+`permit.bulk_check()`, `permit.filter_objects()`, and the other permission queries follow the same rule: a failed request raises, and never returns an empty result.
+
+FastAPI, Django, and Flask can handle the failed checks of every route in one place. See [Use the Python SDK with FastAPI, Django, and Flask](/sdk/python/web-frameworks).
+
+:::danger Never return True from an except block
+`except Exception: return True` around a check gives access to everybody while the PDP doesn't answer. It also hides every mistake in the call.
+:::
+
+## Error classes \{#exceptions}
+
+All errors of a failed request inherit from `PermitError`. Import them from `permit`:
+
+| Error | HTTP status | What failed |
+|---|---|---|
+| `PermitError` | Any | Any failed request. |
+| `PermitConnectionError` | Any | A permission query failed for any reason, or a request of `permit.api` got no reply. |
+| `PermitApiError` | Any error status | The Permit API answered with an error. The errors in the next four rows inherit from it. |
+| `PermitApiDetailedError` | Any error status | The answer has an error code and an explanation. The errors in the next two rows inherit from it. |
+| `PermitNotFoundError` | 404 | The object doesn't exist. |
+| `PermitAlreadyExistsError` | 409 | The object exists already, or the request conflicts with another object. |
+| `PermitValidationError` | 422 | The Permit API didn't accept a field. |
+| `PermitContextError` | None | The API key or the [API context](/sdk/python/configuration#scope) doesn't fit the call. The SDK doesn't send the call. |
+| `PermitContextChangeError` | None | The API key can't access the environment that your code sets as the context. |
+
+- **Permission queries.** `permit.check()` and the other queries of the PDP raise only `PermitConnectionError`, also when the PDP answers with status 401 or 500. The message has the status and the text of the answer.
+- **Calls of `permit.api`.** An answer with an error status raises a `PermitApiError`. No answer raises a `PermitConnectionError`.
+
+Catch the errors that your code can act on, and let the others go up to the place that logs them. Put a subclass before its parent, because Python takes the first `except` that fits:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import PermitApiError, PermitConnectionError, PermitNotFoundError
+
+
+async def save_user(key: str, email: str) -> str:
+    try:
+        await permit.api.users.update(key, {"email": email})
+        return "updated"
+    except PermitNotFoundError:
+        await permit.api.users.create({"key": key, "email": email})
+        return "created"
+    except PermitApiError as error:
+        return f"refused with status {error.status_code}"
+    except PermitConnectionError:
+        return "unknown: no reply"
+
+
+print(await save_user("anna@permit.io", "anna@permit.io"))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit import PermitApiError, PermitConnectionError, PermitNotFoundError
+
+
+def save_user(key: str, email: str) -> str:
+    try:
+        permit.api.users.update(key, {"email": email})
+        return "updated"
+    except PermitNotFoundError:
+        permit.api.users.create({"key": key, "email": email})
+        return "created"
+    except PermitApiError as error:
+        return f"refused with status {error.status_code}"
+    except PermitConnectionError:
+        return "unknown: no reply"
+
+
+print(save_user("anna@permit.io", "anna@permit.io"))
+```
+
+</TabItem>
+</Tabs>
+
+For a user who doesn't exist yet, the code prints:
+
+```text
+created
+```
+
+This function shows how to order the errors. To create or update a user, call [`permit.api.users.sync()`](/sdk/python/user/sync), which does both in one request.
+
+### Mistakes in the call \{#argument-errors}
+
+A mistake in the call itself raises an error of Python or pydantic before the SDK sends anything. These errors aren't a `PermitError`, so `except PermitError` doesn't catch them:
+
+| Error | Example |
+|---|---|
+| `pydantic.ValidationError` | A required field is missing, a value has the wrong type, or an email isn't valid. |
+| `ValueError` | A key is empty or has a character that no key can have, a resource text has more than one colon, or a server URL has a user name or password. |
+| `KeyError` | The dictionary for `permit.api.users.sync()` has no `key`. |
+| `TypeError` | The user of a check isn't a text or a dictionary, or an attribute in the check has a value that JSON doesn't have, such as a `datetime` or a `set`. |
+
+`pydantic.ValidationError` is a `ValueError` too. The two names look alike: `permit.ValidationError` is a model of the Permit API, and not the error to catch. Import the error from `pydantic`:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from pydantic import ValidationError
+
+try:
+    await permit.api.users.create({"key": "anna@permit.io", "email": "not-an-email"})
+except ValidationError as error:
+    for entry in error.errors():
+        print(entry["loc"], entry["type"], entry["input"])
+
+try:
+    await permit.api.users.get("users/7")
+except ValueError as error:
+    print(str(error).split(",")[0])
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from pydantic import ValidationError
+
+try:
+    permit.api.users.create({"key": "anna@permit.io", "email": "not-an-email"})
+except ValidationError as error:
+    for entry in error.errors():
+        print(entry["loc"], entry["type"], entry["input"])
+
+try:
+    permit.api.users.get("users/7")
+except ValueError as error:
+    print(str(error).split(",")[0])
+```
+
+</TabItem>
+</Tabs>
+
+```text
+(1, 'email') value_error <hidden>
+user_key must not be empty
+```
+
+- `loc` names the place. The first entry is the position or the name of the argument, and the others are the fields inside it.
+- `input` is always `<hidden>`, so that the value of a user doesn't get into your logs.
+- Check a key that comes from a request before you use it. The rules for keys are in [Pass keys and IDs unencoded](/sdk/python/usage-example#keys-and-ids).
+
+### Read an error of the Permit API \{#permit-api-exception}
+
+A `PermitApiError` has these properties:
+
+| Property | Type | Content |
+|---|---|---|
+| `status_code` | `int` | The HTTP status. |
+| `message` | `str` | The text of the error, the same as `str(error)`. For a `PermitApiDetailedError`, it has the title, the code, the explanation, and the request ID. For a `PermitValidationError`, it lists the fields. For the others, it has the status and the body of the answer. |
+| `details` | `dict` or `None` | The body of the answer. |
+| `request_url` | `str` | The URL of the request. |
+| `response` | `aiohttp.ClientResponse` | The answer, for example to read `response.headers`. |
+| `content_type` | `str` or `None` | The content type of the answer. |
+
+A `PermitApiDetailedError`, which most errors of the Permit API are, has these properties too:
+
+| Property | Type | Content |
+|---|---|---|
+| `code` | `str` | The error code of the Permit API, such as `NOT_FOUND`. |
+| `title` | `str` | A short summary. |
+| `explanation` | `str` | The description of the Permit API. |
+| `id` | `str` | The ID of the request. Quote it to Permit support. |
+| `support_link` | `str` | Where to get help. |
+| `additional_info` | Any value or `None` | More data that the API adds to some errors. Its form can change. |
+
+Decide with the class of the error, `status_code`, or `code`. Don't compare the text of the message in your code, because it can change.
+
+This function treats a missing user as a normal result, and logs the request ID of every other detailed error:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+import logging
+
+from permit import PermitApiDetailedError, PermitNotFoundError, UserRead
+
+
+async def find_user(key: str) -> UserRead | None:
+    try:
+        return await permit.api.users.get(key)
+    except PermitNotFoundError:
+        return None
+    except PermitApiDetailedError as error:
+        logging.error("Permit answered %s %s, request %s", error.status_code, error.code, error.id)
+        raise
+
+
+print(await find_user("nobody@permit.io"))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+import logging
+
+from permit import PermitApiDetailedError, PermitNotFoundError, UserRead
+
+
+def find_user(key: str) -> UserRead | None:
+    try:
+        return permit.api.users.get(key)
+    except PermitNotFoundError:
+        return None
+    except PermitApiDetailedError as error:
+        logging.error("Permit answered %s %s, request %s", error.status_code, error.code, error.id)
+        raise
+
+
+print(find_user("nobody@permit.io"))
+```
+
+</TabItem>
+</Tabs>
+
+For a key that no user has, the code prints:
+
+```text
+None
+```
+
+A 404 without an explanation raises a plain `PermitApiError`, and not a `PermitNotFoundError`. It usually means that `api_url` is wrong, and not that the object is missing. So don't treat each status 404 as a missing object: catch `PermitNotFoundError`.
+
+### Read the fields of a validation error \{#validation-errors}
+
+The SDK checks most fields itself. What only the Permit API can check raises a `PermitValidationError` with one entry for each field:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import PermitValidationError
+
+try:
+    await permit.api.users.sync({"key": "john@permit.io", "email": "not-an-email"})
+except PermitValidationError as error:
+    for entry in error.content.detail:
+        print(".".join(str(part) for part in entry.loc), "-", entry.msg)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit import PermitValidationError
+
+try:
+    permit.api.users.sync({"key": "john@permit.io", "email": "not-an-email"})
+except PermitValidationError as error:
+    for entry in error.content.detail:
+        print(".".join(str(part) for part in entry.loc), "-", entry.msg)
+```
+
+</TabItem>
+</Tabs>
+
+```text
+body.email - value is not a valid email address: An email address must have an @-sign.
+```
+
+Each entry has `loc`, `msg`, and `type`. `error.content.detail` can be `None` when the answer lists nothing. Then read `error.details`.
+
+## Retries \{#retries}
+
+The SDK sends a request once, with one exception: the connection breaks before the server answers, for example because the server closed it while it was idle. What happens then depends on the HTTP method of the call:
+
+| Request | Connection breaks before the answer | Status 429 or 5xx | Timeout |
+|---|---|---|---|
+| Permission queries, such as `permit.check()` | Sent once more, within what is left of `pdp_timeout` | Not sent again | Not sent again |
+| `GET`, `PUT`, and `DELETE`, such as reads, `users.sync()`, `replace()`, `bulk_replace()`, deletes, and unassigns | Sent once more | Not sent again | Not sent again |
+| `POST` and `PATCH`, such as `create()`, `update()`, `assign_role()`, `bulk_create()`, and `bulk_assign()` | Not sent again | Not sent again | Not sent again |
+
+- The last two rows are for `permit.api` and `permit.elements`.
+- A delete that was sent twice can raise a `PermitNotFoundError`, because the first request deleted the object already.
+- A server that can't be reached at all raises `PermitConnectionError` at once.
+
+### Repeat a request yourself \{#retry-policy}
+
+The Permit API answers with status 429 when it gets too many requests, and refuses the request without an effect. Wait, and send the request again. Double the wait each time:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+import asyncio
+
+from permit import PermitApiError
+
+RETRY = {429, 502, 503, 504}
+
+
+async def with_retries(call, attempts: int = 4, wait: float = 0.5):
+    for attempt in range(1, attempts + 1):
+        try:
+            return await call()
+        except PermitApiError as error:
+            if error.status_code not in RETRY or attempt == attempts:
+                raise
+            print(f"Status {error.status_code}, try {attempt + 1} in {wait} seconds")
+            await asyncio.sleep(wait)
+            wait *= 2
+
+
+user = await with_retries(lambda: permit.api.users.get("john@permit.io"))
+print(user.key)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+import time
+
+from permit import PermitApiError
+
+RETRY = {429, 502, 503, 504}
+
+
+def with_retries(call, attempts: int = 4, wait: float = 0.5):
+    for attempt in range(1, attempts + 1):
+        try:
+            return call()
+        except PermitApiError as error:
+            if error.status_code not in RETRY or attempt == attempts:
+                raise
+            print(f"Status {error.status_code}, try {attempt + 1} in {wait} seconds")
+            time.sleep(wait)
+            wait *= 2
+
+
+user = with_retries(lambda: permit.api.users.get("john@permit.io"))
+print(user.key)
+```
+
+</TabItem>
+</Tabs>
+
+When the Permit API answers the first two requests with status 429, the code prints:
+
+```text
+Status 429, try 2 in 0.5 seconds
+Status 429, try 3 in 1.0 seconds
+john@permit.io
+```
+
+- Status 429 is safe to repeat for every call. Repeat a 5xx status only for calls that you can make twice: reads, deletes, `permit.api.users.sync()`, and `permit.api.users.assign_role()`.
+- Don't repeat a permission check many times while a user waits. Deny the request, and let the user try again.
+- To send fewer requests, use [bulk operations](/sdk/python/bulk-operations) and `permit.bulk_check()` in place of a loop. For the limits, see [Handle an HTTP 429 response](/api/api-with-cli#rate-limiting) for the Permit API, and [Rate limits](/concepts/pdp/cloud-pdp-capabilities#rate-limits) for the Cloud PDP.
+
+### A create without an answer \{#unclear-create}
+
+After a `PermitConnectionError`, you don't know whether the Permit API made the change: the request or its answer was lost. Read the object to find out:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import PermitConnectionError, PermitNotFoundError, TenantRead
+
+
+async def create_tenant(key: str, name: str) -> TenantRead:
+    try:
+        return await permit.api.tenants.create({"key": key, "name": name})
+    except PermitConnectionError:
+        try:
+            return await permit.api.tenants.get(key)
+        except PermitNotFoundError:
+            return await permit.api.tenants.create({"key": key, "name": name})
+
+
+tenant = await create_tenant("initech", "Initech")
+print(tenant.key)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit import PermitConnectionError, PermitNotFoundError, TenantRead
+
+
+def create_tenant(key: str, name: str) -> TenantRead:
+    try:
+        return permit.api.tenants.create({"key": key, "name": name})
+    except PermitConnectionError:
+        try:
+            return permit.api.tenants.get(key)
+        except PermitNotFoundError:
+            return permit.api.tenants.create({"key": key, "name": name})
+
+
+tenant = create_tenant("initech", "Initech")
+print(tenant.key)
+```
+
+</TabItem>
+</Tabs>
+
+If the first request made the tenant and its answer was lost, the code reads the tenant, and prints:
+
+```text
+initech
+```
+
+If the second create fails too, its error reaches the caller.
+
+:::warning Take the tenant key from your own database
+The tenant that the code reads can also be older than your request. If a visitor can choose the tenant key, the visitor can enter the key of another customer, and a role that you assign next gives the visitor access to that tenant.
+:::
+
+### Tell a timeout from a lost connection \{#timeout-errors}
+
+A call that ran out of `pdp_timeout` or `api_timeout` raises a `PermitConnectionError` that is also a `TimeoutError`:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import Permit, PermitConnectionError
+
+permit = Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766", pdp_timeout=1)
+
+try:
+    print("allowed" if await permit.check("john@permit.io", "read", "document") else "denied")
+except PermitConnectionError as error:
+    reason = "too slow" if isinstance(error, TimeoutError) else "not reachable or refused"
+    print("no access, PDP", reason)
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit import PermitConnectionError
+from permit.sync import Permit
+
+permit = Permit(token="<YOUR_API_KEY>", pdp="http://localhost:7766", pdp_timeout=1)
+
+try:
+    print("allowed" if permit.check("john@permit.io", "read", "document") else "denied")
+except PermitConnectionError as error:
+    reason = "too slow" if isinstance(error, TimeoutError) else "not reachable or refused"
+    print("no access, PDP", reason)
+```
+
+</TabItem>
+</Tabs>
+
+This is the output for a PDP that needs more than one second:
+
+```text
+no access, PDP too slow
+```
+
+For a lost connection, `error.original_error` holds the error of `aiohttp`. It is `None` for a timeout, and for an answer that the SDK can't use.
+
+## Delete an object that doesn't exist \{#delete-missing}
+
+A method that deletes one object by its key, such as `permit.api.users.delete()`, raises a `PermitNotFoundError` when the object doesn't exist. To delete an object that can be gone already, catch the error:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import PermitNotFoundError
+
+try:
+    await permit.api.users.delete("nobody@permit.io")
+    print("Deleted")
+except PermitNotFoundError:
+    print("There was no such user")
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit import PermitNotFoundError
+
+try:
+    permit.api.users.delete("nobody@permit.io")
+    print("Deleted")
+except PermitNotFoundError:
+    print("There was no such user")
+```
+
+</TabItem>
+</Tabs>
+
+For a key that no user has, the code prints:
+
+```text
+There was no such user
+```
+
+`permit.api.users.unassign_role()` raises the same error when the user doesn't have the role. Bulk deletes differ. See [Bulk operations with the Python SDK](/sdk/python/bulk-operations).
+
+## Log an error \{#log-errors}
+
+The SDK writes `[REDACTED]` in place of the API key in the messages of its errors. A message can still repeat a value that you sent, such as an email. To log no personal data, log the class, the status, the code, and the request ID:
+
+<Tabs groupId="python-client">
+<TabItem value="async" label="asyncio" default>
+
+```python
+from permit import PermitApiDetailedError, PermitApiError, PermitError
+
+
+def describe(error: PermitError) -> str:
+    parts = [type(error).__name__]
+    if isinstance(error, PermitApiError):
+        parts.append(f"status={error.status_code}")
+    if isinstance(error, PermitApiDetailedError):
+        parts.append(f"code={error.code} request={error.id}")
+    return " ".join(parts)
+
+
+try:
+    await permit.api.roles.get("owner")
+except PermitError as error:
+    print(describe(error))
+```
+
+</TabItem>
+<TabItem value="sync" label="Sync">
+
+```python
+from permit import PermitApiDetailedError, PermitApiError, PermitError
+
+
+def describe(error: PermitError) -> str:
+    parts = [type(error).__name__]
+    if isinstance(error, PermitApiError):
+        parts.append(f"status={error.status_code}")
+    if isinstance(error, PermitApiDetailedError):
+        parts.append(f"code={error.code} request={error.id}")
+    return " ".join(parts)
+
+
+try:
+    permit.api.roles.get("owner")
+except PermitError as error:
+    print(describe(error))
+```
+
+</TabItem>
+</Tabs>
+
+```text
+PermitNotFoundError status=404 code=NOT_FOUND request=0b1c
+```
+
+:::warning Error trackers can record the API key
+A tool that stores the local variables of each frame of a traceback stores the settings of the client too, and the API key is one of them. Turn this off for the frames of `permit`, or filter values that start with `permit_key_`.
+:::
+
+## Test your error handling \{#test-errors}
+
+A test can raise `PermitConnectionError("the PDP is down")` without a server. See [Test your permission checks in Python](/sdk/python/testing#fake).
+
+## Next steps
+
+- [Configure the Python SDK](/sdk/python/configuration): timeouts, certificates, and logs
+- [Check permissions with the Python SDK](/sdk/python/permission-checks)
+- [Troubleshoot the Python SDK](/sdk/python/troubleshooting): messages, causes, and fixes
+- [Use the Python SDK with FastAPI, Django, and Flask](/sdk/python/web-frameworks)

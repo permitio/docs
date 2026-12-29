@@ -1,0 +1,274 @@
+---
+sidebar_position: 1.06
+title: Manage user groups with the Node.js SDK
+sidebar_label: Groups
+description: "Create groups with the Node.js SDK, add users, give a group a role on a resource instance, nest groups, and list or delete groups."
+---
+
+`permit.api.groups` gives a set of users the same access in Permit.io: give a role to a group, and every member of the group has that role, including users you add later. This page is for Node.js and TypeScript developers who manage relationship-based access control (ReBAC) groups from backend code. It describes `permitio` 3.2.0.
+
+A group is a resource instance of a group resource type, in one tenant. Members get the roles of the group through role derivation. [How groups work](/api/rebac/groups#key-features) describes the objects that Permit creates for a group.
+
+## Prerequisites
+
+- A `Permit` client named `permit` with an environment API key. See [Check permissions with the Node.js SDK](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- A tenant for the group. The examples use the tenant `acme-corp`.
+- The users to add to the group. See [Sync a user with the Node.js SDK](/sdk/nodejs/user/sync-user).
+- A resource with a resource role, and an instance of the resource in the tenant of the group. The examples use the resource `document` with the actions `read` and `write`, its role `editor`, which grants both, and the instance `report-7`. See [Create a resource with the Node.js SDK](/sdk/nodejs/resource/create-resource).
+
+## Create a group, give it a role, and add a user \{#create-group}
+
+This code creates the group `engineering`, gives it the role `editor` on the document `report-7`, and adds the user `sam@permit.io`:
+
+```ts
+await permit.api.groups.create({
+  group_instance_key: "engineering",
+  group_tenant: "acme-corp",
+});
+
+await permit.api.groups.assignRole("group:engineering", {
+  role: "editor",
+  resource: "document",
+  resource_instance: "report-7",
+  tenant: "acme-corp",
+});
+
+const group = await permit.api.groups.assignUser("group:engineering", "sam@permit.io", {
+  tenant: "acme-corp",
+});
+console.log(`${group.group_instance_key} has ${group.users?.length} user`);
+```
+
+```text
+engineering has 1 user
+```
+
+`permit.api.groups.create()` takes these fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `group_instance_key` | `string` | Yes | The key of the group, without a resource type, such as `engineering`. |
+| `group_tenant` | `string` | Yes | The key or ID of the tenant that the group belongs to. The tenant must exist. |
+| `group_resource_type_key` | `string` | No | The key of the resource type of the group. The default is `group`. |
+
+If the environment doesn't have the resource type yet, the Permit API creates it. If the type has no role `member`, the API creates that role too, without permissions.
+
+### Check a permission that a group grants \{#check-group-permission}
+
+After the policy decision point (PDP) has the change, a member of the group may write the document, and nobody else gets access from the group:
+
+```ts
+const report = { type: "document", key: "report-7", tenant: "acme-corp" };
+
+for (const user of ["sam@permit.io", "jane@permit.io"]) {
+  const allowed = await permit.check(user, "write", report);
+  console.log(`${user}: ${allowed ? "may write" : "no access"}`);
+}
+```
+
+When Sam is in the group and Jane isn't, the code prints:
+
+```text
+sam@permit.io: may write
+jane@permit.io: no access
+```
+
+The check has to name the document, because the group has the role on that document only. A check of the type `document` alone doesn't use the role of the group.
+
+When no PDP answers, `permit.check()` throws a `PermitConnectionError` and never resolves to `true`. See [Deny access when a check fails](/sdk/nodejs/errors-and-retries#deny-on-failure).
+
+## Name a group in a call \{#group-identifiers}
+
+`permit.api.groups.create()` takes the key alone, and the resource type in a field of its own. The other methods name an existing group with one of these values:
+
+| Value | Example | Finds |
+|---|---|---|
+| Resource type and key | `group:engineering`, `team:marketing` | A group of any resource type |
+| ID | The `id` that `get()` or `list()` returns | A group of any resource type |
+
+This code creates the group `marketing` with the resource type `team`, and reads it again:
+
+```ts
+await permit.api.groups.create({
+  group_instance_key: "marketing",
+  group_resource_type_key: "team",
+  group_tenant: "acme-corp",
+});
+
+const group = await permit.api.groups.get("team:marketing");
+console.log(`${group.group_resource_type_key}:${group.group_instance_key}`);
+```
+
+```text
+team:marketing
+```
+
+## Add and remove users \{#group-users}
+
+`assignUser()` adds a user to a group, and `removeUser()` removes the user. In both, the group comes first and the user second:
+
+```ts
+await permit.api.groups.assignUser("group:engineering", "jane@permit.io", {
+  tenant: "acme-corp",
+});
+await permit.api.groups.removeUser("group:engineering", "jane@permit.io", {
+  tenant: "acme-corp",
+});
+```
+
+A user who leaves the group loses the roles that come from the group. Removing a user who isn't a member also succeeds. Each member has the role `member` on the group, so [`permit.api.roleAssignments.list({ resourceInstance: "group:engineering" })`](/sdk/nodejs/role/get-assigned-roles) shows who is still in it.
+
+The PDP gets each change of a group a moment after the call resolves. Until then, it can still allow what `removeUser()`, `removeRole()`, `removeGroup()`, or `delete()` took away. The methods of `permit.api.groups` can't wait for the PDP.
+
+The Permit API requires `tenant` but doesn't use it: a membership always applies in the tenant of the group.
+
+:::danger Check the tenants of the group and the user in your app
+Permit doesn't check which tenants the user already belongs to. If the admins of a tenant can add users to groups in your app, an admin can add a user of another tenant, or add a user to the group of another tenant. The user then gets every role that the group has. Before you call `assignUser()`, check in your app that the group and the user both belong to the tenant of the admin.
+:::
+
+## Give a group a role and take it away \{#group-roles}
+
+`assignRole()` gives a group a role on one resource instance, and `removeRole()` takes the role away. Both need these four fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `role` | `string` | The key or ID of the role. It has to be a role of the resource in `resource`. |
+| `resource` | `string` | The key or ID of the resource, such as `document`. |
+| `resource_instance` | `string` | The key of the resource instance alone, such as `report-7`. |
+| `tenant` | `string` | The key or ID of the tenant of the group. The role always applies in the tenant of the group. |
+
+```ts
+await permit.api.groups.removeRole("group:engineering", {
+  role: "editor",
+  resource: "document",
+  resource_instance: "report-7",
+  tenant: "acme-corp",
+});
+```
+
+- **A misspelled instance.** If the resource instance doesn't exist, `assignRole()` creates it in the tenant of the group and throws nothing. Check the key if a group has a role that no check finds.
+- **Another tenant.** If the instance belongs to another tenant than the group, the call throws a `PermitApiError` with status 409.
+
+## Nest groups \{#nest-groups}
+
+`assignGroup()` gives the members of one group the roles of another group. The first argument is the group that joins, and `group_instance_key` is the group that it joins. In this example, the members of `backend` get the roles of `engineering`:
+
+```ts
+await permit.api.groups.create({ group_instance_key: "backend", group_tenant: "acme-corp" });
+
+await permit.api.groups.assignGroup("group:backend", { group_instance_key: "engineering" });
+await permit.api.groups.assignUser("group:backend", "jane@permit.io", { tenant: "acme-corp" });
+
+const report = { type: "document", key: "report-7", tenant: "acme-corp" };
+console.log("Jane may write:", await permit.check("jane@permit.io", "write", report));
+```
+
+When `engineering` has the role `editor` on the document and the PDP has the change, the code prints:
+
+```text
+Jane may write: true
+```
+
+The members of `engineering` get nothing from `backend`. If you swap the two groups, the members of `engineering` get the roles of `backend` instead.
+
+- **How to name the groups.** The first argument has the resource type, such as `group:backend`. `group_instance_key` is the key alone, such as `engineering`, or the ID.
+- **Resource type.** Both groups need the same resource type.
+- **Joining twice.** The second call throws a `PermitApiError` with status 409.
+
+`removeGroup()` takes the same arguments and ends the relationship:
+
+```ts
+await permit.api.groups.removeGroup("group:backend", { group_instance_key: "engineering" });
+```
+
+The call throws a `PermitApiError` with status 404 if one of the two groups doesn't exist, or if no group of this resource type has ever joined another one.
+
+## List groups \{#list-groups}
+
+`list()` resolves to one page of groups, with the counts:
+
+```ts
+const groups = await permit.api.groups.list({ tenant: "acme-corp", search: "eng" });
+
+for (const group of groups.data) {
+  console.log(`${group.group_resource_type_key}:${group.group_instance_key}`);
+}
+console.log(`${groups.total_count} found`);
+```
+
+```text
+group:engineering
+1 found
+```
+
+The filters are `tenant`, `resource` (a resource type of groups), and `search` (a part of the key). `page` and `perPage` choose the page. See [Lists and pagination](/sdk/nodejs/lists-and-pagination).
+
+### Review everything that a group can reach \{#review-group-access}
+
+The relationship tuples whose subject is the group show each object on which the group has a role, and each group that it joined:
+
+```ts
+const tuples = await permit.api.relationshipTuples.list({ subject: "group:engineering" });
+
+for (const tuple of tuples) {
+  console.log(`${tuple.subject} ${tuple.relation} ${tuple.object}`);
+}
+```
+
+To find who gets access through a group, ask the PDP with [`permit.getAuthorizedUsers()`](/sdk/nodejs/permission-checks#authorized-users). The [Groups API](/api/rebac/groups#groups-api-endpoints) also has endpoints for the users, roles, children, and parents of a group.
+
+## Delete a group \{#delete-group}
+
+`permit.api.groups.delete()` deletes a group, and its members lose the roles that they had through the group. It throws when there is no such group:
+
+```ts
+import { PermitApiError } from "permitio";
+
+try {
+  await permit.api.groups.delete("group:backend");
+  console.log("Deleted the group");
+} catch (error) {
+  if (!(error instanceof PermitApiError) || error.status !== 404) throw error;
+  console.log("There is no such group");
+}
+```
+
+When the group doesn't exist, the code prints:
+
+```text
+There is no such group
+```
+
+:::warning Deleting the last group of a type also deletes the role member
+When no other object of the resource type is left, the Permit API also deletes the role `member` of the type, with every permission that you gave to that role. The next `permit.api.groups.create()` makes the role again, but without permissions.
+:::
+
+## Results and errors \{#return-values-and-errors}
+
+`create()`, `assignUser()`, `assignRole()`, and `assignGroup()` resolve to a `GroupRead`:
+
+| Field | Type | Description |
+|---|---|---|
+| `group_instance_key` | `string` | The key of the group, without its resource type. |
+| `group_resource_type_key` | `string` or `null` | The key of the resource type of the group. |
+| `group_tenant` | `string` | The tenant of the group. |
+| `users` | `string[]` or `null` | The IDs of the users, not their keys. |
+| `assigned_roles` | `string[]` or `null` | The roles of the group. |
+
+`get()` and `list()` have the `id` of a group, and no users or roles. `removeUser()`, `removeRole()`, `removeGroup()`, and `delete()` resolve to `undefined`.
+
+| Error | Cause |
+|---|---|
+| `PermitApiError` with status 404 | The group, user, role, resource, or tenant doesn't exist. |
+| `PermitApiError` with status 409 | The group exists already, a group joins another one twice, or the resource instance is in another tenant. |
+| `PermitApiError` with status 422 | The Permit API doesn't accept a field. `validationErrors` names it. |
+| `PermitContextError` | The API key belongs to an organization or a project, and no environment is selected. |
+
+After a lost connection, read the group before you call the method again. See [A write without an answer](/sdk/nodejs/errors-and-retries#unclear-write). With `retry` on, the SDK repeats `assignUser()`, `assignGroup()`, and the calls that remove or delete, but never `create()` or `assignRole()`. A repeated `assignGroup()` can throw status 409 for a group that has joined, and a repeated `delete()` status 404 for a group that is deleted.
+
+## Related pages
+
+- [Groups API](/api/rebac/groups)
+- [Assign a role to a user with the Node.js SDK](/sdk/nodejs/role/assign-role)
+- [Role derivation in ReBAC](/how-to/build-policies/rebac/overview#role-derivation)
+- [Manage users and roles with the Node.js SDK](/sdk/nodejs/users-and-roles)

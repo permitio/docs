@@ -1,0 +1,263 @@
+---
+sidebar_position: 1.12
+title: Early access APIs in the Node.js SDK
+sidebar_label: Early access APIs
+description: "Use the early access APIs of Permit from Node.js: create, review, and cancel access requests and operation approvals, with the API key or as a logged-in user."
+---
+
+The Node.js SDK has methods for two parts of the Permit.io API that are in early access: access requests and operation approvals. This reference is for Node.js and TypeScript developers who build approval flows on their own server. It describes `permitio` 3.2.0.
+
+The examples assume a `Permit` client named `permit`, as set up in [Check permissions with the Node.js SDK](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client). Only the check in [Operation approvals](#operation-approvals) needs a policy decision point (PDP).
+
+## What early access means \{#what-early-access-means}
+
+Permit can change an early access API before it is generally available. The Node.js SDK follows such a change, also in a minor release. Pin the exact version of `permitio` in `package.json`, and test these calls when you update it.
+
+| Part | What it does | API key and identity |
+|---|---|---|
+| [`permit.api.accessRequests`](#access-requests) | Creates, lists, and reviews access requests. | An environment API key. Each call names the user that it acts as. |
+| [`permit.elements.accessRequests`](#elements-session) | The same, as a user who is logged in to Permit Elements (embeddable UI components). | The token of the user's login replaces the API key. |
+| [`permit.elements.operationApprovals`](#operation-approvals) | Creates, lists, and reviews operation approvals. | The token of the user's login replaces the API key. |
+
+With a project or organization API key, [select the environment](/sdk/nodejs/environment-administration#select-an-environment) first.
+
+The SDK has no methods for Permit Elements configurations and Policy Guards. Manage them in the Permit dashboard or with the [Policy Guard API](/how-to/policy-guard/policy_guard_api).
+
+## Access requests \{#access-requests}
+
+A user who lacks a role can request it. When a reviewer approves the request, Permit assigns the role to the user. The requests belong to an Elements configuration of the type `approval_flow`, which you create in the Permit dashboard. For the flow in an application, see [Access Request element](/embeddable-uis/element/access-request).
+
+The first argument of each method of `permit.api.accessRequests` is a scope with these fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `elementsConfig` | `string` | The key or ID of the Elements configuration. |
+| `user` | `string` | The key or ID of the user that the call acts as: the requester in `create()` and `cancel()`, and the reviewer in `get()`, `approve()`, and `deny()`. |
+| `tenant` | `string` | The key or ID of the tenant. The user must be in the tenant. |
+
+In this code, `john@permit.io` requests the role `editor`, and `jane@permit.io` approves the request. Replace `document-access` with the key of your configuration:
+
+```ts
+import { PermitApiError } from "permitio";
+
+const { accessRequests } = permit.api;
+const place = { elementsConfig: "document-access", tenant: "acme-corp" };
+
+const john = { ...place, user: "john@permit.io" };
+const request = await accessRequests.create(john, {
+  access_request_details: { tenant: "acme-corp", role: "editor" },
+  reason: "I write the next report",
+});
+console.log(`The request is ${request.status}`);
+
+const jane = { ...place, user: "jane@permit.io" };
+try {
+  const reviewed = await accessRequests.approve(jane, request.id);
+  console.log(`The request is ${reviewed.status}`);
+} catch (error) {
+  if (!(error instanceof PermitApiError) || error.status !== 403) throw error;
+  console.log("Jane may not review the request, or it is not pending");
+}
+```
+
+```text
+The request is pending
+The request is approved
+```
+
+`access_request_details` names the `tenant` and the `role`. For a role on one resource instance, add `resource` and `resource_instance`.
+
+:::danger Take the user from your session
+`permit.api.accessRequests` uses your API key and trusts the `user` that you pass. Take the user from the authenticated session of your application, and never from the body or the query of a request. Otherwise a user can approve their own access as somebody else.
+:::
+
+### Who can review a request \{#reviewers}
+
+The [permission level](/embeddable-uis/permission-levels) that a role has in the configuration decides what its users can do:
+
+- **Level 1** reviews every request.
+- **Level 2** reviews a request if the requested role doesn't have Level 1 itself.
+- **Level 3** sees only their own requests.
+
+The Permit API refuses a reviewer who made the request, and a request that isn't pending. Both throw a `PermitApiError` with status 403.
+
+### List, deny, and cancel requests \{#list-access-requests}
+
+This code prints the pending requests of `acme-corp` that `jane@permit.io` can see:
+
+```ts
+const tenant = await permit.api.tenants.get("acme-corp");
+const pending = await permit.api.accessRequests.list(
+  { elementsConfig: "document-access", user: "jane@permit.io", tenant: "acme-corp" },
+  { status: "pending" },
+);
+
+for (const request of pending.data) {
+  if (request.access_request_details.tenant !== tenant.id) continue;
+  console.log(`${request.requesting_user_email}: ${request.reason}`);
+}
+```
+
+```text
+john@permit.io: I write the next report
+```
+
+- **Filters.** `status` is `"pending"`, `"approved"`, `"denied"`, or `"canceled"`. `role`, `resource`, and `resourceInstance` narrow the list further. A configuration for the instances of a resource needs `resourceInstance`.
+- **Another tenant.** The scope says in which tenant the user acts, and doesn't filter the list. Compare `access_request_details.tenant`, which is the ID of the tenant, as in the example.
+- **Pages.** `list()` resolves to one page with at most 100 requests. See [Read every page](/sdk/nodejs/lists-and-pagination#read-every-page).
+- **`deny()`** takes the same arguments as `approve()`. Both take an optional third argument, such as `{ reviewer_comment: "Approved for the launch" }`, which the requester sees.
+- **`cancel()`** withdraws a request as the user who made it. That user needs Level 1 or 2 in the configuration. For a user of Level 3, call `permit.elements.accessRequests.cancel()` with their [login](#elements-session).
+- **Another role.** An approval always gives the role of the request. To give another role, let the reviewer change the request with `permit.elements.accessRequests.updateReviewer()` before the approval.
+
+## Act as a logged-in user of Permit Elements \{#elements-session}
+
+`permit.elements.loginAs()` logs a user in to Permit Elements in one tenant. The methods of `permit.elements.accessRequests` and `permit.elements.operationApprovals` then act as this user, so the Permit API enforces what the user can do:
+
+```ts
+const login = await permit.elements.loginAs({ userId: "jane@permit.io", tenantId: "acme-corp" });
+if (!login.element_bearer_token) throw new Error(`The login failed: ${login.error}`);
+
+const scope = { elementsConfig: "document-access", elementsToken: login.element_bearer_token };
+const pending = await permit.elements.accessRequests.list(scope, {
+  tenant: "acme-corp",
+  status: "pending",
+});
+
+for (const request of pending.data) {
+  console.log(`${request.id}: ${request.requesting_user_email}`);
+}
+```
+
+The code prints the ID and the email of each pending request that `jane@permit.io` can see.
+
+- **Check the token.** A login that the Permit API refuses throws nothing. The reply then has `error` and `error_code`, and no token.
+- **Use the environment of the login.** The SDK uses its API key only to look up the environment, which must be the one of the login.
+- **Pass the tenant to each list of access requests.** The token doesn't limit the list to the tenant of the login.
+- **Log in again when the token expires.** The call then throws a `PermitApiError` with status 401.
+- **Keep the login out of your logs.** `element_bearer_token` and `redirect_url` are credentials of the user. The SDK replaces the token with `[REDACTED]` in its own logs and errors, but can't do so in yours.
+
+`loginAs()` itself is generally available. For the login route of an application, see [Log users in to Permit Elements](/embeddable-uis/element-login).
+
+## Operation approvals \{#operation-approvals}
+
+An operation approval lets a user do one sensitive operation on a resource instance after a reviewer approves it. The approval assigns the role `_Approved_` on the instance to the user. For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+
+When you create the first configuration of the type `operation_approval`, Permit adds two roles to its resource. For another resource in the same environment, create both roles yourself:
+
+| Role | Actions | Who has it |
+|---|---|---|
+| `_Reviewer_` | `review`, `approve`, and `deny` | The users to whom you assign it on the resource instance. |
+| `_Approved_` | `operate` | The user whose request was approved. |
+
+The methods take the key of the configuration and the token of a login. This function logs a user in and returns both:
+
+```ts title="src/transfer-scope.ts"
+import { permit } from "./permit.js";
+
+export async function transferScope(userId: string) {
+  const login = await permit.elements.loginAs({ userId, tenantId: "acme-corp" });
+  if (!login.element_bearer_token) throw new Error(`The login failed: ${login.error}`);
+
+  return { elementsConfig: "transfer-approvals", elementsToken: login.element_bearer_token };
+}
+```
+
+`john@permit.io` asks for an approval of the transfer `transfer-1`, and `jane@permit.io` approves it:
+
+```ts
+import { transferScope } from "./transfer-scope.js";
+
+const { operationApprovals } = permit.elements;
+const john = await transferScope("john@permit.io");
+const transfer = { resource: "transfer", resource_instance: "transfer-1" };
+
+const approval = await operationApprovals.create(john, {
+  access_request_details: { tenant: "acme-corp", ...transfer },
+  reason: "Pay the supplier",
+});
+
+await permit.api.roleAssignments.assign({
+  user: "jane@permit.io",
+  role: "_Reviewer_",
+  tenant: "acme-corp",
+  resource_instance: "transfer:transfer-1",
+});
+
+const jane = await transferScope("jane@permit.io");
+const reviewed = await operationApprovals.approve(jane, approval.id);
+console.log(`The transfer is ${reviewed.status}`);
+```
+
+```text
+The transfer is approved
+```
+
+- **The resource instance.** If it doesn't exist, `create()` creates it.
+- **The reviewer.** A reviewer needs the role `_Reviewer_` on the resource instance, and can't approve their own request. Otherwise the call throws a `PermitApiError` with status 403.
+- **The user keeps the role.** Permit doesn't take the role `_Approved_` away after the operation, so the user can repeat it.
+
+### Check the approval before the operation \{#check-approval}
+
+Check the action `operate` on the resource instance, and do the operation only when the check resolves to `true`. For an approval that counts once, also take the role away before the operation:
+
+```ts
+const transfer = { type: "transfer", key: "transfer-1", tenant: "acme-corp" };
+
+if (await permit.check("john@permit.io", "operate", transfer)) {
+  await permit.api.roleAssignments.unassign({
+    user: "john@permit.io",
+    role: "_Approved_",
+    tenant: "acme-corp",
+    resource_instance: "transfer:transfer-1",
+  });
+  console.log("Send the money");
+} else {
+  console.log("The transfer is not approved");
+}
+```
+
+```text
+Send the money
+```
+
+A PDP can still return `true` for a moment after the role is gone. A second request then stops at `unassign()`, which throws a `PermitApiError` with status 404 for a role that the user doesn't have. Send the money only after `unassign()` resolved, and let every error end the function before it.
+
+### List the operation approvals of a reviewer \{#list-operation-approvals}
+
+`operationApprovals.list()` resolves to one page of the operation approvals that the user can review. A page can be empty before the last one, so read on until you have covered `total_count`:
+
+```ts
+import { transferScope } from "./transfer-scope.js";
+
+const jane = await transferScope("jane@permit.io");
+const perPage = 100;
+
+for (let page = 1, total = 1; (page - 1) * perPage < total; page += 1) {
+  const result = await permit.elements.operationApprovals.list(jane, { page, perPage });
+  total = result.total_count;
+  for (const approval of result.data) {
+    console.log(`${approval.id}: ${approval.status}`);
+  }
+}
+```
+
+The code prints the ID and the status of each operation approval that `jane@permit.io` can review.
+
+## Errors of early access calls \{#errors}
+
+| Error | Cause |
+|---|---|
+| `TypeError` | A key or an ID in the scope isn't valid, or `elementsToken` is missing. The SDK sends no request. |
+| `PermitApiError` with status 401 | For `permit.api.accessRequests`: the user or the tenant doesn't exist, or the user isn't in the tenant. For `permit.elements`: the token isn't valid, or it expired. |
+| `PermitApiError` with status 403 | The level or the role of the user doesn't allow the action, the request isn't pending, or it names another tenant. |
+| `PermitApiError` with status 404 | The configuration, the request, the role, or the resource doesn't exist. |
+| `PermitContextError` | No environment is selected for a project or organization API key. |
+
+After a failure without an answer, read the status of the request before you review it again, because the first call may have worked. With `retry` on, the SDK repeats `approve()`, `deny()`, and `cancel()` by itself. The repeated call can then throw status 403 for a change that was made. See [Retry failed requests](/sdk/nodejs/errors-and-retries#retries).
+
+## Related pages
+
+- [Permit Elements overview](/embeddable-uis/overview)
+- [Error classes of the Node.js SDK](/sdk/nodejs/errors-and-retries#classes)
+- [Administer an environment with the Node.js SDK](/sdk/nodejs/environment-administration)
+- [Assign a role to a user with the Node.js SDK](/sdk/nodejs/role/assign-role)

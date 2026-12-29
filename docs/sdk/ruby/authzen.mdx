@@ -1,0 +1,263 @@
+---
+sidebar_position: 1.10
+title: Use the AuthZEN API with the Ruby SDK
+sidebar_label: AuthZEN API
+description: "Send AuthZEN evaluations, batches of evaluations, and subject, resource, and action searches to a PDP with the Ruby SDK, and read the limits of each search."
+---
+
+`permit.auth_zen` asks the policy decision point (PDP) for decisions in the terms of AuthZEN, the Authorization API 1.0 of the OpenID AuthZEN working group. The PDP evaluates the same Permit.io policy as for `permit.check`. This reference is for Ruby developers whose application already uses the subjects, resources, and actions of AuthZEN. For other applications, [`permit.check`](/sdk/ruby/permission-checks#check) needs less code.
+
+## Prerequisites
+
+- Ruby 3.3 or later, and version 1 of the `permit-sdk` gem. See [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby).
+- A container PDP or the Cloud PDP. See [Run the PDP](/overview/run-pdp). Both serve every AuthZEN call.
+- Your environment API key. See [Get your API key](/overview/get-api-key).
+
+## AuthZEN methods of the Ruby SDK \{#methods}
+
+| Method | PDP endpoint | Returns |
+|---|---|---|
+| [`evaluation`](#evaluation) | `POST /access/v1/evaluation` | One `Permit::AuthZenDecision`. |
+| [`evaluations`](#evaluations) | `POST /access/v1/evaluations` | An array of decisions, in the order of the questions. |
+| [`search_subjects`](#search-subjects) | `POST /access/v1/search/subject` | The users who can do an action on a resource, an array of `Permit::AuthZenSubject`. |
+| [`search_resources`](#search-resources) | `POST /access/v1/search/resource` | The objects on which a user has a role, an array of `Permit::AuthZenResource`. |
+| [`search_actions`](#search-actions) | `POST /access/v1/search/action` | The permissions that the resource roles of a user grant, an array of strings. |
+| [`metadata`](#metadata) | `GET /.well-known/authzen-configuration` | The URLs of the AuthZEN endpoints of the PDP. |
+
+## How AuthZEN fields map to Permit \{#mapping}
+
+Every method takes hashes with these fields, or the classes `Permit::AuthZenEvaluation`, `Permit::AuthZenSubject`, and `Permit::AuthZenResource`:
+
+| Field | Type | Required | Meaning in Permit |
+|---|---|---|---|
+| `subject[:type]` | `String` | Yes | A name such as `user`. A subject is always a user in Permit, whatever the type says. |
+| `subject[:id]` | `String` | Yes | The user key. |
+| `subject[:properties]` | `Hash` | No | `first_name`, `last_name`, and `email` of the user. Every other property is a user attribute. |
+| `action` | `String` | Yes | The action key, such as `read`. |
+| `resource[:type]` | `String` | Yes | The resource key, such as `document`. |
+| `resource[:id]` | `String` | No | The key of the resource instance. Leave it out to ask about the resource type. |
+| `resource[:tenant]` | `String` | No | The tenant key. |
+| `resource[:properties]` | `Hash` | No | The resource attributes. |
+| `context` | `Hash` | No | Data about the request that only your own policy code can read. The SDK merges it with the [context of the client](/sdk/ruby/configuration#options). |
+
+A field that doesn't exist raises an `ArgumentError`. The tenant is a field of its own: a property with the name `tenant` also raises an `ArgumentError`.
+
+:::warning Name the tenant in every evaluation
+`permit.auth_zen` doesn't use the default tenant of the client. Without a tenant, a container PDP ignores the roles that the user has in a tenant, and the Cloud PDP checks the resource in the tenant `default`.
+
+Take the tenant from the record of the object in your database. The PDP doesn't compare it with the tenant of the stored object, so a wrong tenant can allow an object that the user must not see.
+:::
+
+## Evaluate one question with `evaluation` \{#evaluation}
+
+`permit.auth_zen.evaluation` asks whether a subject can do an action on a resource:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(api_key: '<YOUR_API_KEY>', pdp_url: 'http://localhost:7766')
+
+decision = permit.auth_zen.evaluation(
+  subject: { type: 'user', id: 'john@permit.io' },
+  action: 'read',
+  resource: { type: 'document', id: 'report-7', tenant: 'acme-corp' }
+)
+
+if decision.allowed?
+  puts 'John can read the report'
+else
+  puts "John can't read the report"
+end
+```
+
+Replace `<YOUR_API_KEY>` with your environment API key. When the policy lets John read the report, the program prints:
+
+```text
+John can read the report
+```
+
+:::danger Ask allowed? for the decision
+`evaluation` returns an object, and in Ruby an object is always true. `if decision` runs also when the PDP denies the action. Write `if decision.allowed?`.
+:::
+
+| Method of the decision | Returns |
+|---|---|
+| `allowed?` | `true` or `false`. |
+| `decision` | The same value, under its AuthZEN name. |
+| `context` | A hash with what the PDP adds to the decision, such as a reason, or an empty hash. The content can change with the version of the PDP, so don't decide by it. |
+
+The other examples on this page use the `permit` of this program.
+
+## Evaluate a batch with `evaluations` \{#evaluations}
+
+`permit.auth_zen.evaluations` sends several questions in one request. Each question is complete, with its own subject, action, and resource. This code asks whether two users can read the same report:
+
+```ruby
+report = { type: 'document', id: 'report-7', tenant: 'acme-corp' }
+users = ['john@permit.io', 'jane@permit.io']
+
+questions = users.map do |key|
+  { subject: { type: 'user', id: key }, action: 'read', resource: report }
+end
+
+users.zip(permit.auth_zen.evaluations(questions)) do |key, decision|
+  puts "#{key}: #{decision.allowed? ? 'allowed' : 'denied'}"
+end
+```
+
+When only John can read the report, the code prints:
+
+```text
+john@permit.io: allowed
+jane@permit.io: denied
+```
+
+- **All of them.** Write `decisions.all?(&:allowed?)`. Without `&:allowed?`, `all?` is true for any list of decisions.
+- **An empty batch.** `evaluations([])` sends no request and returns an empty array. `[].all?(&:allowed?)` is `true` in Ruby, so handle an empty list before you call `all?`.
+- **Complete answers only.** The PDP evaluates every question. If its reply doesn't have one decision for each question, the call raises a `Permit::UnexpectedResponseError`.
+
+## Find the users who can act on a resource with `search_subjects` \{#search-subjects}
+
+`permit.auth_zen.search_subjects` returns the users who can do an action on a resource. The arguments are the type of the subjects, the action, and the resource:
+
+```ruby
+report = { type: 'document', id: 'report-7', tenant: 'acme-corp' }
+
+permit.auth_zen.search_subjects('user', 'read', report).each do |subject|
+  puts "#{subject.id} can read the report"
+end
+```
+
+```text
+john@permit.io can read the report
+```
+
+- **Tenant.** The PDP finds nobody for a resource without a tenant.
+- **Attribute-based rules.** A container PDP finds the users whom a role allows. To also find the users whom only an attribute-based access control (ABAC) rule allows, pass `context: { enable_abac_authorized_users: true }`. ABAC evaluation needs more resources of the PDP, so set the flag only for the searches that need it. The Cloud PDP doesn't evaluate ABAC policies.
+
+## Find the resources of a user with `search_resources` \{#search-resources}
+
+`permit.auth_zen.search_resources` returns the resource instances of one type on which a user has a role. The arguments are the subject, the action, and the resource key.
+
+:::warning A result of this search isn't a decision
+The PDP doesn't read the action. The result has each object on which the user has a role, whatever the role allows. Send the results to `evaluations` before you show or change an object.
+:::
+
+This code keeps the documents that John can read:
+
+```ruby
+john = { type: 'user', id: 'john@permit.io' }
+
+# The tenant of each document by its key. This stands for your database.
+tenants = { 'report-7' => 'acme-corp', 'report-8' => 'globex' }
+
+found = permit.auth_zen.search_resources(john, 'read', 'document')
+documents = found.map do |document|
+  document.with(tenant: tenants.fetch(document.id), properties: {})
+end
+
+questions = documents.map { |document| { subject: john, action: 'read', resource: document } }
+decisions = permit.auth_zen.evaluations(questions)
+
+documents.zip(decisions) do |document, decision|
+  puts "John can read #{document.id}" if decision.allowed?
+end
+```
+
+When John has a role on two documents, and only the role on `report-7` grants `read`, the code prints:
+
+```text
+John can read report-7
+```
+
+- **Tenant.** A result doesn't name the tenant of the object, and an evaluation needs it. `with(tenant: …)` returns a copy of the result with the tenant. Take the tenant of each document from your own data, and don't write one tenant for all. With a wrong tenant, a role of the user there can allow a document of another tenant.
+- **Attributes.** A result has the stored attributes of the object in `properties`, and an evaluation would send them back to the PDP. `properties: {}` leaves them out, so the PDP decides with the attributes that it has at that time.
+- **Roles in a tenant.** The search doesn't find the objects that only a role in the tenant lets the user read. For those objects, filter your own records with [`permit.filter_objects`](/sdk/ruby/permission-checks#filter-objects).
+
+## Find the actions of a user with `search_actions` \{#search-actions}
+
+`permit.auth_zen.search_actions` returns the permissions that the resource roles of a user grant, as `<resource>:<action>`:
+
+```ruby
+john = { type: 'user', id: 'john@permit.io' }
+
+permissions = permit.auth_zen.search_actions(john, { type: 'document' })
+actions = permissions.map { |permission| permission.delete_prefix('document:') }
+
+puts "John has a document for: #{actions.join(', ')}"
+```
+
+When the only resource role of John, on one document, grants `read` and `update`, the code prints:
+
+```text
+John has a document for: read, update
+```
+
+- **One object is enough.** For a resource type, the result has each action that the user can do on at least one object. Call `evaluation` for an object before you allow an action on it.
+- **No tenant.** Leave the tenant out of this search. A container PDP can find nothing when the resource has one.
+- **Action keys.** An evaluation takes the part after the colon, as in the example.
+- **Roles in a tenant.** The search leaves out what a role in the tenant grants. To list those permissions too, call [`permit.get_user_permissions`](/sdk/ruby/permission-checks#user-permissions).
+
+## Read the AuthZEN metadata of a PDP with `metadata` \{#metadata}
+
+`permit.auth_zen.metadata` returns the URLs of the PDP and its AuthZEN endpoints, as the PDP writes them:
+
+```ruby
+metadata = permit.auth_zen.metadata
+
+puts metadata.policy_decision_point
+puts metadata.access_evaluation_endpoint
+```
+
+The other fields are `access_evaluations_endpoint`, `search_subject_endpoint`, `search_resource_endpoint`, and `search_action_endpoint`. The SDK doesn't use these URLs: every call goes to the `pdp_url` of the client. The Cloud PDP answers without checking the API key, so this call doesn't tell you whether the key is right.
+
+## Limits of the AuthZEN calls \{#limits}
+
+| Method | Limit | What to do |
+|---|---|---|
+| All | The default tenant of the client isn't used. | Name the tenant in each resource, except for `search_actions`. |
+| `evaluations` | The Ruby SDK doesn't send the AuthZEN option `evaluations_semantic`. The PDP evaluates every question. | Read every decision. |
+| `search_subjects` | A container PDP leaves out the users whom only an ABAC rule allows. | Pass `context: { enable_abac_authorized_users: true }`. |
+| `search_resources` | The PDP doesn't read the action. | Send the results to `evaluations`. |
+| `search_resources`, `search_actions` | What a role in the tenant grants isn't found. | Call `permit.get_user_permissions`, or filter your own records with `permit.filter_objects`. |
+| `search_actions` | A container PDP can find nothing for a resource with a tenant. | Leave the tenant out of this search. |
+
+A search returns all results in one array. If a PDP splits the results into pages, the SDK reads every page within the [time limit of one call](/sdk/ruby/configuration#timeouts).
+
+For the searches of Permit Nexus PDP, see [AuthZEN search on Nexus PDP](/concepts/pdp/nexus-pdp-feature-parity#authzen-search). The Cloud PDP limits the request rate of the AuthZEN endpoints, see [Cloud PDP rate limits](/concepts/pdp/cloud-pdp-capabilities#rate-limits).
+
+## Errors \{#errors}
+
+An error is never a decision. Each method raises an error and returns nothing when it fails:
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | A field is missing, blank, or unknown, or a property has the name `tenant`. The SDK sends no request. |
+| `Permit::ConnectionError` | No PDP answers at the `pdp_url`. Its subclass `Permit::TimeoutError` means that the PDP answered too late. |
+| `Permit::UnauthorizedError`, `Permit::ForbiddenError` | The PDP doesn't accept the API key. |
+| `Permit::UnexpectedResponseError` | The reply isn't a decision, or it doesn't have one decision for each question. |
+
+Deny the action when an evaluation raises. This method returns `true` only for a decision that allows the action:
+
+```ruby
+def allowed?(permit, question)
+  permit.auth_zen.evaluation(question).allowed?
+rescue Permit::Error => e
+  warn "No decision, so the action is denied: #{e.message}"
+  false
+end
+
+question = { subject: { type: 'user', id: 'john@permit.io' }, action: 'read',
+             resource: { type: 'document', id: 'report-7', tenant: 'acme-corp' } }
+
+puts allowed?(permit, question) ? 'Show the report' : 'Access denied'
+```
+
+When the PDP isn't running, the code prints `Access denied`, and writes the message of the error to standard error. The SDK repeats an evaluation or a search after a lost connection or a server error. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries).
+
+## Related pages
+
+- [Permission checks with the Ruby SDK](/sdk/ruby/permission-checks)
+- [Query a container PDP with the Ruby SDK](/sdk/ruby/container-pdp-queries)
+- [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities)
+- [OpenID AuthZEN Authorization API 1.0](https://openid.github.io/authzen/)

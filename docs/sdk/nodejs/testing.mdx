@@ -1,0 +1,316 @@
+---
+sidebar_position: 8
+title: Test code that uses the Node.js SDK
+sidebar_label: Testing
+description: "Test Node.js code that asks Permit for permissions without a real PDP: replace permit.check() in a test, run a local stand-in for the PDP, and test denials and outages."
+---
+
+Test the Node.js code that checks permissions with Permit.io, without a policy decision point (PDP) and without the network. This page is for Node.js and TypeScript developers. It uses the test runner of Node.js 24, which needs no package, and says what changes for Vitest and Jest. It describes `permitio` 3.2.0.
+
+## Choose a way to test \{#choose}
+
+| You test | Use | Speed |
+|---|---|---|
+| Your own code, such as a route or a service, that needs a permission | [A replaced `permit.check()`](#mock) | No request to a PDP |
+| The same code together with the SDK: the request that the PDP gets, and what happens without an answer | [A local server that stands in for the PDP](#stub-pdp) | One local request for each check |
+| Your policy: which role can do what | [An environment for tests](#test-environment) with a container PDP | Real requests |
+
+Every guarded action needs at least these tests:
+
+- **Allowed.** The user gets the result.
+- **Denied.** The user gets nothing. This test fails if somebody forgets the `await` in front of the check.
+- **Another tenant.** A user with a role in one tenant gets nothing from another tenant.
+- **No tenant.** A record that has lost its tenant is refused, and your code doesn't ask the PDP. Otherwise the SDK checks it in the default tenant.
+- **No user.** A request without a login gets nothing.
+- **No decision.** The PDP can't be reached or answers with an error, and the user gets nothing.
+
+A suite that tests only the allowed case also passes when somebody removes the check.
+
+The examples test the Express app of [Check permissions in Express, Fastify, NestJS, and Next.js](/sdk/nodejs/web-frameworks#express). It exports `app` from `src/app.ts` and the client `permit` from `src/permit.ts`. John may read report 7 of the tenant `acme-corp`, Jane may read nothing, report 8 belongs to `globex`, and report 9 has no tenant.
+
+## Set up the tests \{#setup}
+
+This script compiles the project and runs the tests with settings that can't reach Permit. Port 9 of your own machine has no server, so a request that you forgot to replace fails:
+
+```json title="package.json"
+{
+  "type": "module",
+  "scripts": {
+    "test": "tsc && PERMIT_API_KEY=test-key PERMIT_PDP_URL=http://127.0.0.1:9 PERMIT_API_URL=http://127.0.0.1:9 node --test 'out/test/*.test.js'"
+  }
+}
+```
+
+The script expects `"rootDir": "."` and `"outDir": "out"` in `tsconfig.json`. On Windows, set the three variables in your shell or with a package such as `cross-env`.
+
+:::warning Never run tests with the API key of your production environment
+The client reads `PERMIT_API_KEY` and `PERMIT_API_URL` when your code passes neither, and by default sends writes to `https://api.permit.io`. A test that calls `permit.api.users.delete()` with a production key deletes a real user. Values in the script win over the ones that your shell exports. Values in a file for `node --env-file` don't.
+:::
+
+Two helpers start an app on a free port and send a request to it as one of the test users:
+
+```ts title="test/http.ts"
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import type { Express } from "express";
+
+export async function listen(app: Express) {
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  return { server, url: `http://127.0.0.1:${port}` };
+}
+
+export async function get(url: string, session: string) {
+  const response = await fetch(url, { headers: { authorization: `Bearer ${session}` } });
+  return [response.status, await response.text()];
+}
+```
+
+## Replace the check in a test \{#mock}
+
+`t.mock.method()` replaces a method of the client until the test ends. This replacement lets John read the documents of `acme-corp`, and denies everything else:
+
+```ts title="test/report-mock.test.ts"
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { type IResource, PermitConnectionError } from "permitio";
+import { app } from "../src/app.js";
+import { permit } from "../src/permit.js";
+import { get, listen } from "./http.js";
+
+const { server, url } = await listen(app);
+after(() => server.close());
+
+async function johnReadsAcme(user: unknown, action: unknown, resource: unknown) {
+  const { type, tenant } = resource as IResource;
+  if (type !== "document" || tenant !== "acme-corp") return false;
+  return user === "john@permit.io" && action === "read";
+}
+```
+
+Add the tests to the same file:
+
+```ts title="test/report-mock.test.ts"
+test("only John reads report 7", async (t) => {
+  const check = t.mock.method(permit, "check", johnReadsAcme);
+
+  assert.deepEqual(await get(`${url}/reports/7`, "session-of-john"), [200, "Budget\n"]);
+  assert.deepEqual(check.mock.calls[0]?.arguments, [
+    "john@permit.io",
+    "read",
+    { type: "document", key: "report-7", tenant: "acme-corp" },
+  ]);
+  assert.deepEqual(await get(`${url}/reports/7`, "session-of-jane"), [403, "No access\n"]);
+  assert.deepEqual(await get(`${url}/reports/8`, "session-of-john"), [403, "No access\n"]);
+  assert.deepEqual(await get(`${url}/reports/7`, "unknown"), [401, "Log in first\n"]);
+});
+
+test("nobody gets in without a decision", async (t) => {
+  t.mock.method(permit, "check", async () => {
+    throw new PermitConnectionError("The PDP of this test is down.");
+  });
+
+  assert.deepEqual(await get(`${url}/reports/7`, "session-of-john"), [503, "Try again later\n"]);
+});
+```
+
+The request for report 8 finds a guard that doesn't take the tenant from the report. `check.mock.calls` has the arguments of each call, so the test also finds a wrong key.
+
+Report 9 has no tenant. The replacement in this test allows everything, so only the guard itself can refuse the report:
+
+```ts title="test/report-mock.test.ts"
+test("nobody reads a report without a tenant", async (t) => {
+  const check = t.mock.method(permit, "check", async () => true);
+
+  assert.deepEqual(await get(`${url}/reports/9`, "session-of-john"), [403, "No access\n"]);
+  assert.equal(check.mock.callCount(), 0);
+});
+```
+
+`npm test` ends with a summary that has these lines:
+
+```text
+ℹ tests 3
+ℹ pass 3
+ℹ fail 0
+```
+
+:::danger A replacement has to return a promise
+`permit.check()` returns a promise, so the replacement has to be an `async` function. If it returns a plain `false`, the test for the denied user passes even when your guard has no `await`, and in production that guard lets everybody in.
+:::
+
+- **The client.** Import `permit` from the module that your code uses. The replacement doesn't change other clients.
+- **Vitest and Jest.** Write `vi.spyOn(permit, "check").mockImplementation(johnReadsAcme)`, or the same with `jest`. Call `vi.restoreAllMocks()` or `jest.restoreAllMocks()` in `afterEach()`, because these runners keep the replacement after the test.
+- **An object of your own in place of the client.** An object that implements the interface `IPermitClient` needs every method, and a later version of the SDK can add more. To replace single methods, use a real `Permit` client.
+
+## Let a local server stand in for the PDP \{#stub-pdp}
+
+A replaced method doesn't run the SDK, so your timeout and your settings stay untested. This server answers over HTTP as a PDP does, with the same rule. A test can switch it to status 500:
+
+```ts title="test/stub-pdp.ts"
+import express from "express";
+
+export const stubPdp = express();
+
+stubPdp.post("/allowed", express.json(), (request, response) => {
+  if (stubPdp.locals["broken"]) return void response.sendStatus(500);
+
+  const { user, action, resource } = request.body;
+  const isAcmeDocument = resource.type === "document" && resource.tenant === "acme-corp";
+  response.json({ allow: isAcmeDocument && user.key === "john@permit.io" && action === "read" });
+});
+```
+
+The client reads `PERMIT_PDP_URL` when its module loads. Start the server first, set the variable, and import the app after that:
+
+```ts title="test/report-pdp.test.ts"
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { get, listen } from "./http.js";
+import { stubPdp } from "./stub-pdp.js";
+
+const pdp = await listen(stubPdp);
+process.env["PERMIT_PDP_URL"] = pdp.url;
+const { app } = await import("../src/app.js");
+const { server, url } = await listen(app);
+after(() => server.close());
+
+test("the PDP decides who reads report 7", async () => {
+  assert.deepEqual(await get(`${url}/reports/7`, "session-of-john"), [200, "Budget\n"]);
+  assert.deepEqual(await get(`${url}/reports/7`, "session-of-jane"), [403, "No access\n"]);
+  assert.deepEqual(await get(`${url}/reports/8`, "session-of-john"), [403, "No access\n"]);
+});
+```
+
+Add a test for a PDP that answers with an error, and one for a PDP that has stopped:
+
+```ts title="test/report-pdp.test.ts"
+test("nobody gets in when the PDP answers with an error", async () => {
+  stubPdp.locals["broken"] = true;
+  assert.deepEqual(await get(`${url}/reports/7`, "session-of-john"), [503, "Try again later\n"]);
+});
+
+test("nobody gets in when the PDP stops", async () => {
+  pdp.server.close();
+  assert.deepEqual(await get(`${url}/reports/7`, "session-of-john"), [503, "Try again later\n"]);
+});
+```
+
+The test runner starts a process for each test file, so the changed variable doesn't reach the other files.
+
+### What the client sends and expects \{#requests}
+
+Each query is a `POST` request with a JSON body, except for `getLocalRoleAssignments()`, which is a `GET` request with its filters in the query string. To let your server answer more calls, use this table:
+
+| Call | Path | Body | Reply |
+|---|---|---|---|
+| `check()` | `/allowed` | One check | `{"allow": true}` |
+| `checkUrl()` | `/allowed_url` | `user`, `http_method`, `url`, `tenant`, and `context` | `{"allow": true}` |
+| `bulkCheck()`, `filterObjects()` | `/allowed/bulk` | A list of checks | `{"allow": [{"allow": true}, {"allow": false}]}`, with one entry for each check, in the same order |
+| `getUserPermissions()` | `/user-permissions` | `user`, `context`, and the filters that you pass | `{"document:report-7": {"permissions": ["document:read"], "roles": ["viewer"]}}` |
+| `getUserTenants()` | `/user-tenants` | `user` and `context` | `[{"key": "acme-corp", "attributes": {}}]` |
+| `checkAllTenants()` | `/allowed/all-tenants` | One check, without a tenant | `{"allowed_tenants": [{"allow": true, "tenant": {"key": "acme-corp", "attributes": {}}}]}` |
+| `getAuthorizedUsers()` | `/authorized_users` | `action`, `resource`, and `context` | `{"resource": "document:report-7", "tenant": "acme-corp", "users": {}}` |
+| `getLocalRoleAssignments()` | `/local/role_assignments` | None | `[{"user": "john@permit.io", "role": "viewer", "tenant": "acme-corp"}]` |
+
+A resource without a tenant arrives with the default tenant, `default`. A reply whose `allow` isn't `true` or `false` throws a `PermitPDPStatusError`. The SDK never takes an unclear reply for a decision.
+
+## Test a Fastify or NestJS app \{#frameworks}
+
+The replacement of `permit.check()` and the local server work with every framework. Only the way to send a request changes. The two examples test only the denied user. Write the other tests in the same way.
+
+Fastify has `app.inject()`, which needs no port. For the [Fastify app](/sdk/nodejs/web-frameworks#fastify), use the same `johnReadsAcme`:
+
+```ts title="test/fastify.test.ts"
+test("Fastify refuses Jane", async (t) => {
+  t.mock.method(permit, "check", johnReadsAcme);
+
+  const headers = { authorization: "Bearer session-of-jane" };
+  const response = await app.inject({ url: "/reports/7", headers });
+  assert.equal(response.statusCode, 403);
+});
+```
+
+For the [NestJS app](/sdk/nodejs/web-frameworks#nestjs), start the real module. Don't call `overrideGuard()` in a test of a permission, because it takes out the guard that you want to test:
+
+```ts title="test/nest.test.ts"
+test("NestJS refuses Jane", async (t) => {
+  t.mock.method(permit, "check", johnReadsAcme);
+  const testing = await Test.createTestingModule({ imports: [AppModule] }).compile();
+  const app = testing.createNestApplication();
+  await app.listen(0, "127.0.0.1");
+  t.after(() => app.close());
+
+  const headers = { authorization: "Bearer session-of-jane" };
+  const response = await fetch(`${await app.getUrl()}/reports/7`, { headers });
+  assert.equal(response.status, 403);
+});
+```
+
+For Next.js, build the app, start it with `PERMIT_PDP_URL` set to the address of the local server, and send requests to its route handlers and pages.
+
+## Test code that writes to Permit \{#writes}
+
+Code that syncs users or assigns roles calls the Permit API. Replace those methods too, and look at the arguments that they got. This function runs when a user signs up:
+
+```ts title="src/on-sign-up.ts"
+import { permit } from "./permit.js";
+
+export async function onSignUp(user: { id: string; email: string }, tenant: string) {
+  await permit.api.users.sync({ key: user.id, email: user.email });
+  await permit.api.users.assignRole({ user: user.id, role: "viewer", tenant });
+}
+```
+
+Take `tenant` from your own database, such as the record of an invitation, and not from the sign-up form. Otherwise a visitor can join the tenant of any customer. This test looks at the arguments of both calls:
+
+```ts title="test/on-sign-up.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { onSignUp } from "../src/on-sign-up.js";
+import { permit } from "../src/permit.js";
+
+test("a new user becomes a viewer of the tenant", async (t) => {
+  const sync = t.mock.method(permit.api.users, "sync", async () => {});
+  const assignRole = t.mock.method(permit.api.users, "assignRole", async () => {});
+
+  await onSignUp({ id: "user-1", email: "sam@permit.io" }, "acme-corp");
+
+  assert.deepEqual(sync.mock.calls[0]?.arguments, [{ key: "user-1", email: "sam@permit.io" }]);
+  assert.deepEqual(assignRole.mock.calls[0]?.arguments, [
+    { user: "user-1", role: "viewer", tenant: "acme-corp" },
+  ]);
+});
+```
+
+If your code reads the result of a call, let the replacement return an object with the fields that your code uses.
+
+## Test your policy \{#test-environment}
+
+A replacement and a local server answer what you tell them, so they say nothing about your roles and rules in Permit. To test those, use an environment that holds only test data:
+
+1. Create an environment for tests, or [copy an environment](/sdk/nodejs/environment-administration#copy-an-environment) with its policy.
+2. [Create an API key](/sdk/nodejs/environment-administration#api-keys) for that environment.
+3. [Run a container PDP](/overview/run-pdp) with that API key.
+4. Sync the users and role assignments that the tests need. See [Manage users and roles with the Node.js SDK](/sdk/nodejs/users-and-roles).
+5. Check each important action with a user who can do it and a user who can't.
+
+A write reaches the PDP a moment after the call resolves. A test that checks right after a write can still get the old decision. Wait for the PDP as in [Check right after a write](/sdk/nodejs/users-and-roles#read-your-writes). To run such tests in a pipeline, see [Permit in CI/CD](/how-to/SDLC/CI-CD).
+
+## What often goes wrong \{#common-problems}
+
+| What you see | Cause | What to do |
+|---|---|---|
+| `TypeError: Invalid token: expected a nonempty string.` when a test file loads | The module with the client runs without `PERMIT_API_KEY`. | Set the variable to any text, as in [the script](#setup). |
+| The test for the denied user passes, but the guard lets everybody in | The replacement returns a plain `false`. | Make the replacement `async`. |
+| `PermitConnectionError` in every test with the local server | The module with the client loaded before the test set `PERMIT_PDP_URL`. | Import the app with `await import()` after you set the variable. |
+| `PermitPDPStatusError` | The local server doesn't know the path, or answers with something else than the client expects. | Compare the path and the reply with [the table](#requests). |
+| The tests pass on one machine and fail on another | The client got its settings from the shell. | Set all three variables in the script. |
+
+## Related pages
+
+- [Check permissions in Express, Fastify, NestJS, and Next.js](/sdk/nodejs/web-frameworks)
+- [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries)
+- [Permission checks with the Node.js SDK](/sdk/nodejs/permission-checks)
+- [Troubleshoot the Node.js SDK](/sdk/nodejs/troubleshooting)

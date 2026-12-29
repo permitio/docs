@@ -28,11 +28,13 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 
 const PUBLIC_REPOS = new Set([
+  "actions",
   "cedar-agent",
   "docs",
   "examples",
   "integrations",
   "opal",
+  "opal-fetcher-postgres",
   "opal-helm-chart",
   "pdp",
   "permit-authzen-interop",
@@ -43,6 +45,7 @@ const PUBLIC_REPOS = new Set([
   "permit-fe-sdk",
   "permit-golang",
   "permit-java",
+  "permit-js",
   "permit-kotlin",
   "permit-mcp",
   "permit-node",

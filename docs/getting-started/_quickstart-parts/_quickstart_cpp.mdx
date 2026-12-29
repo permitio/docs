@@ -1,0 +1,189 @@
+### Install and initialize the C++ SDK \{#install-the-cpp-sdk}
+
+Add the SDK to a CMake project, create a `permit::Client` that connects to your PDP, and sync a user. The SDK needs C++17, CMake 3.22 or later, and libcurl 7.87.0 or later. macOS has a libcurl that works. On Debian 12 and later and on Ubuntu 24.04 and later, install the package `libcurl4-openssl-dev`. For other systems, see [Install the SDK with vcpkg](/sdk/cpp/configuration#vcpkg).
+
+1. Save this file as `CMakeLists.txt` in an empty folder. `URL_HASH` is the checksum of `permit-cpp-1.0.0.tar.gz`, which the file `SHA256SUMS` of the [release](https://github.com/permitio/permit-cpp/releases/tag/v1.0.0) lists.
+
+   ```cmake
+   cmake_minimum_required(VERSION 3.22...4.0)
+   project(permit-quickstart LANGUAGES CXX)
+
+   include(FetchContent)
+   FetchContent_Declare(
+     Permit
+     URL https://github.com/permitio/permit-cpp/releases/download/v1.0.0/permit-cpp-1.0.0.tar.gz
+     URL_HASH SHA256=05c84abba1cbea1b75d6620eb6b681904a3ce3700c8e6051019f57c72b2e76e1
+   )
+   FetchContent_MakeAvailable(Permit)
+
+   add_executable(permit-quickstart main.cpp)
+   target_link_libraries(permit-quickstart PRIVATE Permit::Permit)
+   ```
+
+   If your application uses the Qt client from the `permit-cpp` repository, see [Upgrade the C++ SDK to version 1](/sdk/cpp/upgrade-to-v1).
+
+2. Set the `PERMIT_API_KEY` environment variable to your environment API key. In `main.cpp`, create a client:
+
+   ```cpp
+   #include <iostream>
+
+   #include <permit/permit.h>
+
+   int main() {
+     permit::ClientOptions options;  // reads the API key from PERMIT_API_KEY
+     options.pdp_url = "http://localhost:7766";
+     const permit::Client client(options);
+
+     std::cout << client << '\n';  // prints the URLs, and no key
+   }
+   ```
+
+   Create one client for your application, and share it between threads.
+
+   | Option | Description |
+   |---|---|
+   | `api_key` | Your environment API key. Without this option, the client reads `PERMIT_API_KEY`. If both are missing, the constructor throws a `std::invalid_argument`. |
+   | `pdp_url` | The URL of the PDP that evaluates checks: `http://localhost:7766` for the container PDP, or `https://cloudpdp.api.permit.io` for the Cloud PDP. Without this option, the client reads `PERMIT_PDP_URL`, and then uses `http://localhost:7766`. |
+
+   For timeouts, retries, and the other settings, see [Configure the C++ SDK](/sdk/cpp/configuration).
+
+3. Sync a test user and assign a role. Use a test environment with a `document` resource that has a `create` action, and an `admin` role that grants `document:create`. Replace `john@permit.io` with the test user's key.
+
+   ```cpp
+   permit::UserCreate user("john@permit.io");
+   user.email = "john@permit.io";  // optional
+   user.first_name = "John";       // optional
+   user.last_name = "Smith";       // optional
+   // optional: ABAC policies can use the attributes in each check
+   user.attributes = {{"age", 20}, {"subscription", "pro"}};
+
+   // creates the user, or updates the user with this key
+   const permit::UserSyncResult result = client.users().sync(user);
+   std::cout << (result.created ? "Created the user\n" : "Updated the user\n");
+
+   // assigns the `admin` role to the user in the `default` tenant
+   permit::UserRoleCreate admin("admin");
+   admin.tenant = "default";
+   client.users().assign_role("john@permit.io", admin);
+   ```
+
+   In your application, call `client.users().sync()` after you authenticate the user. Assign roles only from trusted application logic.
+
+4. Build and run the program:
+
+   ```bash
+   cmake -S . -B build
+   cmake --build build
+   ./build/permit-quickstart
+   ```
+
+### Check permissions with the C++ SDK
+
+Call `client.check(user, action, resource)`. The check returns `true` for an allowed action and `false` for a denied action. If the check fails, for example because the PDP can't be reached, it throws a `permit::Error`.
+
+| Argument | Description |
+|---|---|
+| `user` | The user key, or a `permit::User` with the key and optional `attributes`. The user key is typically the user ID from your authentication provider. |
+| `action` | The action key, for example `"create"`. |
+| `resource` | A resource type such as `"document"`, a resource instance such as `"document:report-7"`, or a `permit::Resource` with the type and optional `key`, `tenant`, and `attributes`. |
+| `context` | An optional `permit::JsonObject` with data about the request, such as an IP address. |
+
+This example checks whether the user you synced can `create` a `document` in the `default` tenant:
+
+```cpp
+permit::Resource document("document");
+document.tenant = "default";
+
+if (client.check("john@permit.io", "create", document)) {
+  std::cout << "John is PERMITTED to create a document\n";
+} else {
+  std::cout << "John is NOT PERMITTED to create a document\n";
+}
+```
+
+After the PDP receives the role assignment, the example prints `John is PERMITTED to create a document`. If you see `John is NOT PERMITTED to create a document`, verify the role and tenant keys, and retry after the PDP syncs.
+
+:::warning Deny access when a check throws
+Allow the action only when the check returns `true`. If you catch a `permit::Error`, deny the action. See [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries#deny-on-failure).
+:::
+
+In a multi-tenant application, pass the tenant key as `tenant` of the resource. Take the key from the object that you stored, not from the request or a fixed value. To read the keys of your tenants, loop over `client.tenants().all()`.
+
+:::note Where checks run and where user data is stored
+`client.check()` sends each check to the PDP URL you configure. A container PDP evaluates checks on your machine, using policy and data that the PDP loads from Permit. Users, roles, and attributes that you sync with `client.users().sync()` are stored in the Permit control plane.
+:::
+
+### Check ABAC permissions with the C++ SDK
+
+An attribute-based access control (ABAC) policy grants permissions based on user and resource attributes, grouped into user sets and resource sets. See [ABAC policy components](/how-to/build-policies/abac/components). ABAC checks need a container PDP.
+
+To check an ABAC policy, pass a `permit::User` and a `permit::Resource` with `attributes`. This example assumes that your policy uses the user attribute `department` and the resource attribute `approved`:
+
+```cpp
+permit::User finance_user("john@permit.io");
+finance_user.attributes = {{"department", "finance"}};
+
+permit::Resource approved_document("document");
+approved_document.tenant = "default";
+approved_document.attributes = {{"approved", true}};
+
+const bool permitted = client.check(finance_user, "create", approved_document);
+```
+
+The attributes count for this check only, and don't change what Permit has stored.
+
+### Run a full C++ example app
+
+This program checks whether a user can create a document, and reports the result as text and as its exit code.
+
+1. Replace the contents of `main.cpp`. Set `PERMIT_API_KEY` in your environment. In production, take the user key from the authenticated session.
+
+   ```cpp
+   #include <exception>
+   #include <iostream>
+
+   #include <permit/permit.h>
+
+   int main(int argc, char* argv[]) {
+     if (argc != 2) {
+       std::cerr << "Usage: permit-quickstart <user key>\n";
+       return 2;
+     }
+     try {
+       permit::ClientOptions options;
+       options.pdp_url = "http://localhost:7766";
+       const permit::Client client(options);
+
+       permit::Resource document("document");
+       document.tenant = "default";
+
+       if (!client.check(argv[1], "create", document)) {
+         std::cout << argv[1] << " is NOT PERMITTED to create a document\n";
+         return 1;
+       }
+       std::cout << argv[1] << " is PERMITTED to create a document\n";
+     } catch (const std::exception& error) {
+       std::cerr << "The permission check failed: " << error.what() << '\n';
+       return 2;
+     }
+   }
+   ```
+
+2. Build the program and run it with the key of a user in your environment:
+
+   ```bash
+   cmake --build build
+   ./build/permit-quickstart john@permit.io
+   ```
+
+If the user's role grants `create` on `document`, the program prints this line and exits with code 0:
+
+```text
+john@permit.io is PERMITTED to create a document
+```
+
+Otherwise, the program prints `NOT PERMITTED` and exits with code 1. If you expect an allow, check that the user has a role that grants `create` on `document`, in the environment of your API key.
+
+If the check fails, the program prints `The permission check failed` with the reason, and exits with code 2. For example, the container PDP can't be reached, or it runs with another API key than the program.
+
+For more check options, see [Permission checks with the C++ SDK](/sdk/cpp/permission-checks).

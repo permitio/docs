@@ -1,14 +1,14 @@
 ---
+sidebar_position: 1
 title: Check permissions with the Ruby SDK
-description: "Get your API key, run a PDP, install the Ruby SDK, and call permit.check() from a Ruby application."
+description: "Get your API key, run a PDP, install the Ruby SDK, sync a user, and call permit.check() from a Ruby application."
 sidebar_class_name: hidden
+pagination_next: sdk/ruby/configuration
 ---
 
-Connect a Ruby application to Permit.io and call `permit.check()` to allow or deny a request. This quickstart is for backend developers who have a Permit.io policy and want to enforce the policy from Ruby code. At the end, a Ruby app returns an allow or deny result for each request, and the check appears in the Permit audit log.
+Connect a Ruby application to Permit.io, sync a user, and call `permit.check` to allow or deny a request. This quickstart is for backend developers who have a Permit.io policy and want to enforce the policy from Ruby code. At the end, a Ruby app returns an allow or deny result for each request, and the check appears in the Permit audit log.
 
-:::note What the Ruby SDK covers
-The `Permit` client in the Git revision used here supports `permit.check()`, [user sync](/sdk/ruby/user/sync_user), user, tenant, and resource lookups, and Permit Elements login. For policy management tasks such as creating roles, use the [Permit API](https://api.permit.io/v2/redoc) or the [lower-level API classes bundled with the SDK](https://github.com/permitio/permit-ruby/blob/cadcc45672ac6178f0873b44b500397de0569118/docs/README.md). The [SDK feature parity table](/sdk/sdks-overview) covers the published gem.
-:::
+You need Ruby 3.3 or later with Bundler, and the parts under [Prerequisites](#prerequisites). This page describes version 1 of the `permit-sdk` gem.
 
 import IntroContent from "@site/docs/getting-started/_quickstart-parts/_quickstart_intro.mdx";
 import RubyExample from "@site/docs/getting-started/_quickstart-parts/_quickstart_ruby.mdx";
@@ -19,15 +19,151 @@ import RubyExample from "@site/docs/getting-started/_quickstart-parts/_quickstar
 
 <RubyExample />
 
-## 4. Confirm the check in the audit log
+## 4. Run the whole program \{#run-the-whole-program}
+
+This program does all the steps in one file: it saves a user, assigns a role, waits until the policy decision point (PDP) has the role, and asks for two permissions. It needs a test environment with the resource `document` and its action `create`, and with a role `admin` that grants `document:create`.
+
+1. Save the code as `quickstart.rb`, next to your `Gemfile`:
+
+   ```ruby
+   require 'permit-sdk'
+
+   user = 'john@permit.io'
+   permit = Permit::Client.new
+
+   begin
+     result = permit.users.sync(key: user, email: user, first_name: 'John')
+     puts result.created? ? "Created #{user}" : "Updated #{user}"
+     permit.users.assign_role(user, role: 'admin', tenant: 'default')
+
+     # The PDP gets the role from Permit a moment later.
+     10.times do
+       break if permit.check(user, 'create', 'document')
+
+       sleep 1
+     end
+
+     %w[default acme-corp].each do |tenant|
+       allowed = permit.check(user, 'create', { type: 'document', tenant: tenant })
+       puts "create a document in #{tenant}: #{allowed ? 'allowed' : 'denied'}"
+     end
+   rescue Permit::Error => e
+     abort "Failed: #{e.message}"
+   end
+   ```
+
+2. Set the API key and the URL of the PDP. The client reads both variables:
+
+   ```bash
+   export PERMIT_API_KEY='<YOUR_API_KEY>'
+   export PERMIT_PDP_URL='http://localhost:7766'
+   ```
+
+   For the Cloud PDP, set `PERMIT_PDP_URL` to `https://cloudpdp.api.permit.io`.
+
+3. Run the program:
+
+   ```bash
+   bundle exec ruby quickstart.rb
+   ```
+
+The program prints:
+
+```text
+Created john@permit.io
+create a document in default: allowed
+create a document in acme-corp: denied
+```
+
+A second run prints `Updated john@permit.io` in the first line. The last line is `denied`, because John has the role in the tenant `default` only. A role in one tenant gives no access in another one.
+
+| Line of the program | What it does |
+|---|---|
+| `Permit::Client.new` | Creates the client. It sends nothing. |
+| `permit.users.sync` | Creates the user in Permit, or updates the user with this key. |
+| `permit.users.assign_role` | Gives the user the role in one tenant. The call also succeeds when the user has the role. |
+| `10.times` | Asks up to ten times, because a check right after the assignment can still be denied. An application doesn't need this loop. If you check right after a write, see [Facts through the PDP](/sdk/ruby/configuration#facts-via-pdp). |
+| `rescue Permit::Error` | Ends the program when a call fails. A failed check never counts as allowed. |
+
+### Create the policy in code \{#create-the-policy}
+
+If your test environment has the role `admin` and no resource `document`, this program creates the resource and gives the permission to the role. You can also create them in the Policy Editor of the Permit dashboard:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new
+
+permit.resources.create(key: 'document', name: 'Document', actions: { create: {}, read: {} })
+role = permit.roles.assign_permissions('admin', ['document:create'])
+puts "#{role.key}: #{role.permissions.join(', ')}"
+```
+
+When the role had no permissions before, the program prints:
+
+```text
+admin: document:create
+```
+
+If the resource exists, the first call raises a `Permit::ConflictError`. See [Create resources and roles](/sdk/ruby/users-and-roles#resources-and-roles).
+
+### If the check says no \{#denied}
+
+`denied` is an answer of the PDP, so the connection works. Compare the check with the policy:
+
+| Question | Where to look |
+|---|---|
+| Does the user have the role in this tenant? | The **Directory** screen of the Permit dashboard, or [`permit.users.get_assigned_roles`](/sdk/ruby/user/get-assigned-roles) |
+| Does the role grant the action on the resource? | The Policy Editor of the Permit dashboard. The check sends the keys, such as `create`, and not the names. |
+| Does the API key belong to the environment whose policy you see in the dashboard? | Copy the API key of that environment, and give it to the program and to the container. A container PDP with another API key doesn't answer `denied`: the check fails with status 401 or 403. |
+| Does the rule depend on attributes? | The Cloud PDP ignores attribute-based access control (ABAC) rules. Use a container PDP. |
+
+For a program that compares the roles in Permit with those in the PDP, see [A check returns false](/sdk/ruby/troubleshooting#denied).
+
+### If the program fails \{#failed}
+
+| Message | Fix |
+|---|---|
+| `There is no API key. Pass api_key, or set PERMIT_API_KEY.` | Set the variable in the shell that runs the program. |
+| `get_api_key_scope: status 401.` | The API key is wrong. Copy it again. |
+| `assign_role_to_user: status 404` | The role or the tenant doesn't exist in this environment. |
+| `check: no reply from the PDP at http://localhost:7766` | Start the container, and compare the port with the output of `docker ps`. |
+| `check: status 401` or `check: status 403` | The container runs with another API key than the program. |
+
+For all messages, see [Troubleshoot the Ruby SDK](/sdk/ruby/troubleshooting).
+
+## 5. Confirm the check in the audit log \{#confirm-in-the-audit-log}
 
 Open the **[Audit Log](https://app.permit.io/audit-log)** screen in the Permit dashboard. Each permission check from your application appears as an entry with the user, the action, the resource, and the decision.
 
 If the check doesn't appear in the audit log, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
 
+## Ruby SDK pages by task \{#ruby-sdk-pages}
+
+| Task | Page |
+|---|---|
+| Set URLs, timeouts, the API key scope, certificates, and logging | [Configure the Ruby SDK](/sdk/ruby/configuration) |
+| Check many objects, list a user's permissions, or find who has access | [Permission checks with the Ruby SDK](/sdk/ruby/permission-checks) |
+| Protect the routes of a Rails, Sinatra, or Rack application | [Check permissions in Rails, Rack, and Sinatra apps](/sdk/ruby/web-frameworks) |
+| Tell a failed check from a denial, and control retries | [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries) |
+| Find the cause of an error message or of a wrong decision | [Troubleshoot the Ruby SDK](/sdk/ruby/troubleshooting) |
+| Create users, tenants, roles, and resources from code | [Manage users and roles with the Ruby SDK](/sdk/ruby/users-and-roles) |
+| Save a user when they sign in | [Sync a user with the Ruby SDK](/sdk/ruby/user/sync) |
+| Give a set of users the same access | [Manage user groups with the Ruby SDK](/sdk/ruby/groups) |
+| Read every page of a list | [Lists and pagination in the Ruby SDK](/sdk/ruby/lists-and-pagination) |
+| Write many objects in one request | [Bulk operations with the Ruby SDK](/sdk/ruby/bulk-operations) |
+| Test code that checks permissions | [Test code that uses the Ruby SDK](/sdk/ruby/testing) |
+| Use the queries that only a container PDP serves | [Query a container PDP with the Ruby SDK](/sdk/ruby/container-pdp-queries) |
+| Ask for decisions in the format of the OpenID AuthZEN API | [Use the AuthZEN API with the Ruby SDK](/sdk/ruby/authzen) |
+| Manage projects, environments, and API keys, and read audit logs | [Administer an environment with the Ruby SDK](/sdk/ruby/environment-administration) |
+| Use access requests, operation approvals, and Policy Guards | [Early access APIs in the Ruby SDK](/sdk/ruby/early-access) |
+| Look up a method | [Reference of calls in the Ruby SDK](/sdk/ruby/reference-of-calls) |
+| Move an application from version 0.0.4 | [Upgrade the Ruby SDK to version 1](/sdk/ruby/upgrade-to-v1) |
+
 ## Next steps
 
 - [Sync users and assign roles](/how-to/sync-users) so checks evaluate your real users.
-- [Check permissions with permit.check()](/how-to/enforce-permissions/check) with tenants, attributes, and relationships.
+- [Add permission checks to a Ruby on Rails app](/quick-start/rails).
 - [Deploy the PDP to production](/how-to/deploy/deploy-to-production).
+- [Ruby SDK API reference](https://permitio.github.io/permit-ruby/): every class and method.
 - [Compare SDK features by language](/sdk/sdks-overview).

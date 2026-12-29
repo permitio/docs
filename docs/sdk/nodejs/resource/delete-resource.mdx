@@ -1,14 +1,17 @@
 ---
 title: Delete a resource with the Node.js SDK
 sidebar_label: Delete a resource
-description: "Delete a resource type by key or ID from a Permit.io environment with the Node.js SDK."
+description: "Delete a resource type, or one action, attribute, role, or relation of it, from a Permit.io environment with the Node.js SDK."
 ---
 
-`permit.api.resources.delete()` deletes a resource type, identified by key or ID, from the Permit.io environment that your Node.js SDK client is connected to. This reference is for backend developers who change the policy schema from code.
+`permit.api.resources.delete()` deletes a resource type, identified by key or ID, from the Permit.io environment that your Node.js SDK client is connected to, with everything that belongs to the resource. This reference is for backend developers who change the policy schema from code.
+
+To delete one action, attribute, role, or relation, see [Delete one part of a resource](#delete-one-part). To delete one object, such as one document, see [Delete a resource instance with the Node.js SDK](/sdk/nodejs/resource-instance/delete-resource-instance).
 
 ## Prerequisites
 
-- A `permit` client created with an API key for the environment. See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- The `permitio` package, version 3 or later, and the `PERMIT_API_KEY` environment variable with your [environment API key](/overview/get-api-key). See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- An ES module for the examples, because they use `await` outside a function: a `.ts` file with `"type": "module"` in `package.json`, or an `.mjs` file.
 
 ## Method signature
 
@@ -24,20 +27,150 @@ description: "Delete a resource type by key or ID from a Permit.io environment w
 |---|---|---|---|
 | `resourceKey` | `string` | Yes | Key or ID of the resource to delete. |
 
+:::warning You can't restore a deleted resource
+A resource that you create later with the same key starts without the old roles, permissions, instances, and relationships. Users who had access through them are denied.
+:::
+
+## What is deleted with a resource \{#what-is-deleted}
+
+- The actions and action groups of the resource, and the permissions that roles had for them
+- The attributes of the resource, and its resource sets with their rules
+- The roles of the resource, and their assignments to users
+- The instances of the resource, and their relationship tuples
+- The relations of the resource, the relations that other resources have to it, and the role derivations that use these relations
+
+The other resources stay, and so do the users, the tenants, and the roles in tenants.
+
 ## Example
 
-```js
-await permit.api.resources.delete(resourceKey);
+The example deletes the resource `folder` and then shows what happened to `document`, which had a relation to it:
+
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit();
+
+const before = await permit.api.resources.get("document");
+console.log("Relations before:", Object.keys(before.relations ?? {}));
+
+await permit.api.resources.delete("folder");
+
+const after = await permit.api.resources.get("document");
+console.log("Relations after:", Object.keys(after.relations ?? {}));
+
+const documents = await permit.api.resourceInstances.list({ resource: "document" });
+console.log("Documents:", documents.length);
+```
+
+```text
+Relations before: [ 'parent' ]
+Relations after: []
+Documents: 1
+```
+
+The instance of `document` stays, without its relationship to a folder.
+
+The next examples use the same `permit` client.
+
+## Delete a resource that may not exist \{#missing-resource}
+
+`permit.api.resources.delete()` throws when there is no such resource. If your code only needs the resource to be gone, catch the error:
+
+```ts
+import { ApiErrorCode, PermitApiError } from "permitio";
+
+try {
+  await permit.api.resources.delete("invoice");
+} catch (error) {
+  if (error instanceof PermitApiError && error.errorCode === ApiErrorCode.NotFound) {
+    console.log("There was no such resource");
+  } else {
+    throw error;
+  }
+}
+```
+
+```text
+There was no such resource
+```
+
+## Delete one part of a resource \{#delete-one-part}
+
+These methods delete one part and resolve to `undefined`. The first argument is the key or the ID of the resource, and the second is the key or the ID of the part:
+
+| Part | Method | Also deleted |
+|---|---|---|
+| An action | `permit.api.resourceActions.delete` | The permissions and the condition set rules that allow the action. Action groups lose it. |
+| An action group | `permit.api.actionGroups.delete` | The permissions that name the group. The actions stay. |
+| An attribute | `permit.api.resourceAttributes.delete` | The resource sets of this resource whose conditions use the attribute, the sets below them, and the rules of all these sets. |
+| A resource role | `permit.api.resourceRoles.delete` | The role's permissions, its assignments to users, its derivations, and the derivations that give other roles to users who have it. |
+| A relation | `permit.api.resourceRelations.delete` | The relationship tuples with the relation, and the role derivations that use it. |
+| [A role derivation](#delete-a-role-derivation) | `permit.api.resourceRoles.deleteRoleDerivation` | Nothing. |
+
+Each of these methods can take access away from users. This example deletes an action, which also takes it out of every role, and then a role that `john@permit.io` has on one document:
+
+```ts
+await permit.api.resourceActions.delete("document", "update");
+const editor = await permit.api.roles.get("editor");
+console.log("Permissions of editor:", editor.permissions);
+
+const user = "john@permit.io";
+await permit.api.users.assignRole({ user, role: "reader", resource_instance: "document:budget" });
+await permit.api.resourceRoles.delete("document", "reader");
+
+const assignments = await permit.api.users.getAssignedRoles({ user });
+console.log("Roles of the user:", assignments.map(({ role }) => role));
+```
+
+```text
+Permissions of editor: [ 'document:read' ]
+Roles of the user: [ 'editor' ]
+```
+
+Roles that extend a deleted role stay, without the permissions that they had from it. The Permit API keeps a resource set that uses a deleted attribute only inside a `not`, and the sets of other resources. Read the conditions of your resource sets before you delete an attribute.
+
+### Delete a role derivation \{#delete-a-role-derivation}
+
+`permit.api.resourceRoles.deleteRoleDerivation()` takes the resource, the role, and the same rule as [`createRoleDerivation()`](/sdk/nodejs/resource/create-resource#create-a-role-derivation). Users keep the role that they have on the related resource, and lose the derived one:
+
+```ts
+const rule = { role: "owner", on_resource: "folder", linked_by_relation: "parent" };
+await permit.api.resourceRoles.createRoleDerivation("document", "editor", rule);
+
+await permit.api.resourceRoles.deleteRoleDerivation("document", "editor", rule);
+
+const role = await permit.api.resourceRoles.get("document", "editor");
+console.log("Rules left:", role.granted_to?.users_with_role?.length ?? 0);
+```
+
+```text
+Rules left: 0
 ```
 
 ## Return value
 
 `permit.api.resources.delete()` resolves to `undefined` when the resource is deleted.
 
-If the resource doesn't exist or the Permit API returns another error status code, `permit.api.resources.delete()` throws a `PermitApiError`.
+## Errors
+
+| Error | Cause |
+|---|---|
+| `PermitApiError` with `status` `404` | The environment has no resource with that key or ID, or the resource doesn't have the part. |
+| An error with the `name` `RequiredError` | The key is empty, `.`, or `..`, or it holds a character that a URL path can't hold, such as `/` or `?`. The SDK sends nothing. |
+| `PermitApiError` without a `status` | No answer arrived, and the change can be made all the same. `code` holds the reason, such as `ECONNRESET`. |
+| `PermitApiError` with `status` `401` or `403` | The API key has no access to the environment. |
+| `PermitContextError` | The SDK can't read what the API key gives access to, and doesn't send the call. The key is wrong, the Permit API can't be reached, or the key is for a project or an organization and no [environment is selected](/sdk/nodejs/environment-administration#select-an-environment). |
+
+The SDK sends the request once, unless you turn on [retries](/sdk/nodejs/configuration#retries). With retries, a first request can delete the resource and lose its answer. The next one then finds no resource, and the call throws a `PermitApiError` with `status` `404`.
+
+The SDK also writes one log line at the `error` level for each request that fails. The outputs on this page leave it out. See [Logging](/sdk/nodejs/configuration#logging) and [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries).
+
+A policy decision point (PDP) can still allow a user for a moment after `delete()` resolves, until the change reaches it.
 
 ## Related pages
 
 - [Create a resource with the Node.js SDK](/sdk/nodejs/resource/create-resource)
 - [Update a resource with the Node.js SDK](/sdk/nodejs/resource/update-resource)
+- [Delete a resource instance with the Node.js SDK](/sdk/nodejs/resource-instance/delete-resource-instance)
+- [Delete a role with the Node.js SDK](/sdk/nodejs/role/delete-role)
 - [Delete resource API endpoint](https://api.permit.io/v2/redoc#tag/Resources/operation/delete_resource)

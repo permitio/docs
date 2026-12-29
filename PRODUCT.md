@@ -19,7 +19,7 @@ The docs home is a Read surface, not a marketing page. It routes readers to a ta
 
 ## Brand
 
-Aligned with www.permit.io, which owns the brand. The docs borrow its tokens (purple and orange accents, warm light surfaces, navy dark surfaces) and its typefaces (Manrope, Rajdhani, IBM Plex Mono), and apply them with more restraint: calm, dense where reference needs it, no decoration that competes with code. Marketing claims stay on www.permit.io.
+Aligned with www.permit.io, which owns the brand. The docs share its tokens (paper, ceramic and graphite surfaces, one violet), its typefaces (Albert Sans, IBM Plex Sans, IBM Plex Mono) and its rendered objects, and apply them with more restraint: calm, dense where reference needs it, no decoration that competes with code. Marketing claims stay on www.permit.io.
 
 ## Constraints
 

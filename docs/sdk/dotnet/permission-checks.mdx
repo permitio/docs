@@ -1,0 +1,355 @@
+---
+sidebar_position: 1.03
+title: Permission checks with the .NET SDK
+sidebar_label: Permission checks
+description: "Check one object or many with the .NET SDK, name the tenant, send attributes, guard an action, filter a list, and find the method for each question about access."
+---
+
+The Permit.io .NET SDK sends each permission check to a policy decision point (PDP). This page is for .NET developers who need more than one `CheckAsync` call, for example to filter a list or to protect a single object. It describes version 2 of the SDK.
+
+The examples use a client named `permit`. See [Check permissions with the .NET SDK](/sdk/dotnet/quickstart-dotnet).
+
+| Question | Method | PDP |
+|---|---|---|
+| Can the user do this? | [`permit.CheckAsync`](#check) | Any |
+| Which of these checks pass? | [`permit.BulkCheckAsync`](#bulk-check) | Any |
+| Which objects of this list can the user see? | [`permit.FilterObjectsAsync`](#filter-objects) | Any |
+| What can the user do? | [`permit.GetUserPermissionsAsync`](#user-permissions) | Any |
+| In which tenants does the user have a role? | [`permit.GetUserTenantsAsync`](/sdk/dotnet/container-pdp-queries#user-tenants) | Any |
+| Who can do this? | [`permit.GetAuthorizedUsersAsync`](/sdk/dotnet/container-pdp-queries#authorized-users) | Any |
+| In which tenants can the user do this? | [`permit.CheckInAllTenantsAsync`](/sdk/dotnet/container-pdp-queries#check-in-all-tenants) | Container PDP only |
+| Can the user send this HTTP request? | [`permit.CheckUrlAsync`](/sdk/dotnet/container-pdp-queries#check-url) | Container PDP only |
+| Which role assignments does the PDP hold? | [`permit.ListAllLocalRoleAssignmentsAsync`](/sdk/dotnet/container-pdp-queries#local-role-assignments) | Container PDP only |
+| An AuthZEN evaluation or search | [`permit.AuthZen`](/sdk/dotnet/authzen) | Any |
+
+Each of these methods throws an exception when it fails, so `false` or an empty result never stands for a failed call. See [Errors of a check](#errors).
+
+"Container PDP only" means a PDP that you run yourself. See [Calls that each PDP serves](/sdk/dotnet/container-pdp-queries#pdp-support).
+
+## Check one object \{#check}
+
+`CheckAsync` asks whether a user can perform an action on a resource, and returns `true` or `false`:
+
+```csharp
+using PermitSDK;
+
+var report = new Resource("document") { Key = "report-7", Tenant = "acme" };
+if (await permit.CheckAsync("john@permit.io", "read", report))
+{
+    Console.WriteLine("John can read the report");
+}
+else
+{
+    Console.WriteLine("John has no access to the report");
+}
+```
+
+When John has a role in the tenant `acme` that grants `read` on `document`, the example prints:
+
+```text
+John can read the report
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `user` | `User` | The user. A text converts to a `User` with that key. |
+| `action` | `string` | The key of the action, such as `read`. |
+| `resource` | `Resource` | A resource type or one object. A text converts to a `Resource`. See [Name the resource](#resource-forms). |
+| `context` | `IReadOnlyDictionary<string, object?>` | Optional. Values that only [custom policy code](/integrations/gitops/custom_policy/) can read. For a rule that you make in Permit, send the value as an [attribute](#attributes). |
+| `cancellationToken` | `CancellationToken` | Optional. Ends the call with an `OperationCanceledException`. |
+
+### Name the resource \{#resource-forms}
+
+A resource is a type, such as `document`, or one object of a type, which Permit calls a resource instance:
+
+| Resource | What the check is about |
+|---|---|
+| `"document"` | The resource type, in the default tenant |
+| `"document:report-7"` | One resource instance, in the default tenant |
+| `new Resource("document") { Tenant = "acme" }` | The resource type, in the tenant `acme` |
+| `new Resource("document") { Key = "report-7", Tenant = "acme" }` | One resource instance, in the tenant `acme` |
+
+In a text, the first colon ends the type. Everything after it is the key, so `"document:a:b"` is the document `a:b`.
+
+A check of the type doesn't count the roles that the user has on single objects. If your policy has roles on resource instances, name the object.
+
+A blank `Key` or `Tenant` throws an `ArgumentException`, and so does `null`. An ID that gets lost in your code can't turn a check of one object into a check of its type.
+
+### Name the tenant \{#tenant}
+
+The PDP counts the roles that the user has in the tenant that you name:
+
+```csharp
+using PermitSDK;
+
+foreach (var tenant in new[] { "acme", "default" })
+{
+    var report = new Resource("document") { Key = "report-7", Tenant = tenant };
+    var allowed = await permit.CheckAsync("john@permit.io", "update", report);
+    Console.WriteLine($"{tenant}: {allowed}");
+}
+```
+
+For a user who has the role `editor` in `acme` and the role `viewer` in `default`, the example prints:
+
+```text
+acme: True
+default: False
+```
+
+:::warning Take the tenant from your own data
+The PDP doesn't check that the object belongs to the tenant that you name. With a wrong tenant, a role in that tenant can allow an action on an object of another one. Read the tenant from the record of the object in your database, and not from the request of the user.
+:::
+
+A resource without a `Tenant` is checked in the default tenant of the client, which is `default` unless you change it. See [Default tenant](/sdk/dotnet/configuration#default-tenant).
+
+### Send attributes \{#attributes}
+
+A rule of attribute-based access control (ABAC) reads attributes of the user and the resource. The PDP has the attributes that Permit stores. Send the ones that only your application knows:
+
+```csharp
+using PermitSDK;
+
+var user = new User("john@permit.io")
+{
+    Attributes = new Dictionary<string, object?> { ["on_call"] = true },
+};
+var report = new Resource("document")
+{
+    Key = "report-7",
+    Tenant = "acme",
+    Attributes = new Dictionary<string, object?> { ["pages"] = 12 },
+};
+Console.WriteLine($"allowed: {await permit.CheckAsync(user, "read", report)}");
+```
+
+```text
+allowed: True
+```
+
+- **One check only.** What you send counts for this check, and doesn't change what Permit has stored.
+- **Stored attributes.** A container PDP adds the stored attributes that you leave out. If an attribute is an object in both places, the PDP adds the stored fields that you leave out.
+- **Reserved names.** Permit uses the names `roles` and `tenants` in a user, and `type` in a resource. Don't use them for attributes, and pass on only those claims of a login that your rules need.
+- **Long numbers.** Send a long ID as text, because a long number can lose digits.
+- **Email and names.** `Email`, `FirstName`, and `LastName` of a `User` are for custom policy code. A rule on `user.email` reads the address that Permit stores, or `Attributes["email"]`.
+- **The Cloud PDP doesn't evaluate ABAC rules.** See [Cloud PDP capabilities](/concepts/pdp/cloud-pdp-capabilities).
+
+### Guard an action \{#guard}
+
+Do the work only after `CheckAsync` returned `true`. This method throws when the PDP denies, and an exception of the check also ends it before the work:
+
+```csharp
+using PermitSDK;
+
+async Task RenameReport(string userKey, string id, string tenant)
+{
+    var report = new Resource("document") { Key = id, Tenant = tenant };
+    if (!await permit.CheckAsync(userKey, "update", report))
+    {
+        throw new UnauthorizedAccessException($"{userKey} has no permission to rename {id}");
+    }
+    // Change the report in your own database here.
+    Console.WriteLine($"{userKey} renamed {id}");
+}
+
+foreach (var userKey in new[] { "john@permit.io", "sam@permit.io" })
+{
+    try
+    {
+        await RenameReport(userKey, "report-7", "acme");
+    }
+    catch (UnauthorizedAccessException denial)
+    {
+        Console.WriteLine(denial.Message);
+    }
+}
+```
+
+When John has a role that grants `update` and Sam doesn't, the example prints:
+
+```text
+john@permit.io renamed report-7
+sam@permit.io has no permission to rename report-7
+```
+
+When the PDP can't be reached, `CheckAsync` throws a `PermitConnectionException`, and the report stays as it is. For the same guard in a web application, see [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core).
+
+## Check many permissions in one request \{#bulk-check}
+
+`BulkCheckAsync` sends different checks in one request, and returns the decisions in the order of the checks:
+
+```csharp
+using PermitSDK;
+
+var report = new Resource("document") { Key = "report-7", Tenant = "acme" };
+string[] actions = ["read", "update", "delete"];
+var checks = actions.Select(action => new CheckRequest("john@permit.io", action, report));
+
+var decisions = await permit.BulkCheckAsync([.. checks]);
+foreach (var (action, allowed) in actions.Zip(decisions))
+{
+    Console.WriteLine($"{action}: {allowed}");
+}
+```
+
+For a user who can read and update documents, the example prints:
+
+```text
+read: True
+update: True
+delete: False
+```
+
+The checks can have different users, actions, resources, and tenants. A `CheckRequest` also has a `Context` for this check only.
+
+- **An error covers all checks.** If the PDP can't answer one of the checks, the call throws, and you get no decision for the others.
+- **An empty list.** `BulkCheckAsync([])` sends nothing and returns an empty list. `All(allowed => allowed)` is `true` for an empty list, so handle that case before you call it on the result.
+- **Long lists.** The PDP limits the size of a request and the time for it. Split a list of thousands of checks. The Cloud PDP also has a lower [rate limit](/concepts/pdp/cloud-pdp-capabilities#rate-limits) for bulk checks than for single checks.
+
+## Filter a list of objects \{#filter-objects}
+
+`FilterObjectsAsync` returns the items of a list on which the user can perform an action. It sends one request for the whole list. The function that you pass returns the resource of an item:
+
+```csharp
+using PermitSDK;
+
+Report[] reports = [new(7, "Budget", "acme"), new(8, "Salaries", "example-corp")];
+
+var readable = await permit.FilterObjectsAsync(
+    "john@permit.io",
+    "read",
+    reports,
+    report => new Resource("document") { Key = $"report-{report.Id}", Tenant = report.Tenant }
+);
+foreach (var report in readable)
+{
+    Console.WriteLine(report.Title);
+}
+
+internal sealed record Report(int Id, string Title, string Tenant);
+```
+
+For a user who has a role in `acme` only, the example prints:
+
+```text
+Budget
+```
+
+The result holds your own objects, in the order of the list. For an empty list, the client sends nothing.
+
+Split a long list, and join the results. This example sends three requests:
+
+```csharp
+using PermitSDK;
+
+var ids = Enumerable.Range(1, 1_200).Select(number => $"report-{number}");
+
+var readable = new List<string>();
+foreach (var part in ids.Chunk(500))
+{
+    readable.AddRange(
+        await permit.FilterObjectsAsync(
+            "john@permit.io",
+            "read",
+            part,
+            id => new Resource("document") { Key = id, Tenant = "acme" }
+        )
+    );
+}
+Console.WriteLine($"{readable.Count} readable reports");
+```
+
+For a user who can read every report of the tenant, the example prints:
+
+```text
+1200 readable reports
+```
+
+Filter after you read a page of records from your database, and not the whole table. For lists that are too large for this, see [Data filtering](/how-to/enforce-permissions/data-filtering).
+
+## Show or hide parts of a user interface \{#user-permissions}
+
+`GetUserPermissionsAsync` returns the permissions of a user in each tenant and on each object. One call answers for every button of a page:
+
+```csharp
+using PermitSDK;
+
+var query = new UserPermissionsQuery("john@permit.io") { Tenants = ["acme"] };
+var found = await permit.GetUserPermissionsAsync(query);
+
+IReadOnlyList<string> inTenant = found.TryGetValue("__tenant:acme", out var entry)
+    ? entry.Permissions
+    : [];
+Console.WriteLine($"Show the edit button: {inTenant.Contains("document:update")}");
+Console.WriteLine($"Show the delete button: {inTenant.Contains("document:delete")}");
+```
+
+For a user who can read and update documents in `acme`, the example prints:
+
+```text
+Show the edit button: True
+Show the delete button: False
+```
+
+A tenant or an object without permissions has no entry. The result isn't a decision about the action: call `CheckAsync` before you do the work. For the filters, the properties of an entry, and the flag for ABAC rules, see [Get the permissions of a user](/sdk/dotnet/container-pdp-queries#user-permissions).
+
+## Send a context with every check \{#client-context}
+
+The option `Context` of the client goes with every check. The client merges it with the context of the call, and the value of the call wins:
+
+```csharp
+using PermitSDK;
+
+using var permit = new Permit(
+    new PermitClientOptions
+    {
+        Context = new Dictionary<string, object?>
+        {
+            ["app"] = "billing",
+            ["network"] = new Dictionary<string, object?> { ["zone"] = "office" },
+        },
+    }
+);
+
+var context = new Dictionary<string, object?>
+{
+    ["network"] = new Dictionary<string, object?> { ["ip"] = "192.0.2.7" },
+};
+var allowed = await permit.CheckAsync("john@permit.io", "read", "document", context);
+Console.WriteLine($"allowed: {allowed}");
+```
+
+The PDP gets the context `{"app": "billing", "network": {"zone": "office", "ip": "192.0.2.7"}}`, and the example prints its decision:
+
+```text
+allowed: True
+```
+
+Only custom policy code reads the context. The Cloud PDP doesn't evaluate custom policy code.
+
+## Errors of a check \{#errors}
+
+A check that fails throws, and never returns `false`:
+
+| Exception | Cause |
+|---|---|
+| `ArgumentException` | A key is blank, the type of the resource has a colon, or the resource has no tenant and the client has no default one. The client sends nothing. |
+| `PermitConnectionException` | No PDP answers at the PDP URL. |
+| `PermitTimeoutException` | The PDP didn't answer in time. |
+| `PermitUnauthorizedException`, `PermitForbiddenException` | The PDP doesn't accept the API key. Start the PDP container with the API key of the client. |
+| `PermitNotFoundException` | The client uses the Cloud PDP for a call that only a container PDP serves. |
+| `PermitRateLimitedException` | Too many requests, after the retries. |
+| `PermitServerException` | The PDP failed, after the retries. |
+| `PermitUnexpectedResponseException` | The PDP answered, and the reply holds no decision. |
+
+No exception is a permission: keep the action denied, as in [A failed check is not a denial](/sdk/dotnet/errors-and-retries#check-errors). After a lost connection, status 429, or status 500 to 599, the client sends the check again before it throws, because a check changes nothing. See [Retries](/sdk/dotnet/errors-and-retries#retries).
+
+If a check returns `false` and you expect `true`, see [A check returns false](/sdk/dotnet/troubleshooting#denied).
+
+## Next steps
+
+- [Handle errors and retries in the .NET SDK](/sdk/dotnet/errors-and-retries).
+- [Enforce permissions in ASP.NET Core](/sdk/dotnet/aspnet-core).
+- [Query a container PDP with the .NET SDK](/sdk/dotnet/container-pdp-queries).
+- [Test code that uses the .NET SDK](/sdk/dotnet/testing).
+- [Permit class in the .NET SDK reference](https://permitio.github.io/permit-dotnet/api/PermitSDK.Permit.html).

@@ -6,8 +6,8 @@
 //
 // The heading also records whether the title is the type's default label
 // (`:::note`) or an author's own title (`:::note[Video walkthrough]`). A
-// default renders as a short Rajdhani label; a custom title is a phrase the
-// reader has to read, so it keeps its own case in Manrope
+// default renders as a short mono label; a custom title is a phrase the
+// reader has to read, so it is set in the body face
 // (pm-admonition__heading--custom).
 import { isValidElement, type ReactNode } from "react";
 import { clsx } from "clsx";

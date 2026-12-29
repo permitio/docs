@@ -1,0 +1,394 @@
+---
+sidebar_position: 8
+title: Test code that uses the C++ SDK
+sidebar_label: Testing
+description: "Test C++ code that checks permissions without a real PDP: put the checks behind an interface, answer from a stub PDP, and test denials and failures."
+---
+
+This guide shows how to test C++ code that uses the Permit.io SDK without a real policy decision point (PDP) and without a Permit account. It is for C++ developers who want tests for the three results of a permission check: allowed, denied, and no decision.
+
+| Test | What it covers | What it needs |
+| --- | --- | --- |
+| [Fixed answers](#fixed-answers) | What your application does with each result | No server |
+| [Stub PDP](#stub-pdp) | Your code that calls `client.check()`: the user, the action, the resource, and the errors | An HTTP server in the test |
+| [Stub API](#stub-api) | Your code that changes users, roles, or tenants | An HTTP server in the test |
+| [Integration test](#integration-tests) | Your policy | A container PDP and a Permit environment for tests |
+
+The tests on this page use only the standard library and CTest. They work the same way in GoogleTest, Catch2, or another framework.
+
+## Put the checks behind an interface \{#interface}
+
+`permit::Client` is a class without virtual functions, so a test can't replace its methods. Give your application a small interface with its own questions, and put the client behind it. Save this code as `access.h`:
+
+```cpp title="access.h"
+#pragma once
+
+#include <iostream>
+#include <map>
+#include <string>
+#include <utility>
+
+#include <permit/permit.h>
+
+enum class Answer { allowed, denied, no_decision };
+
+// The questions of the application.
+class Access {
+ public:
+  virtual ~Access() = default;
+  virtual Answer may_read(const std::string& user, const std::string& document,
+                          const std::string& tenant) const = 0;
+};
+
+// Asks the PDP.
+class PermitAccess final : public Access {
+ public:
+  explicit PermitAccess(permit::Client client) : client_(std::move(client)) {}
+
+  Answer may_read(const std::string& user, const std::string& document,
+                  const std::string& tenant) const override {
+    permit::Resource resource("document", document);
+    resource.tenant = tenant;
+    try {
+      return client_.check(user, "read", resource) ? Answer::allowed : Answer::denied;
+    } catch (const permit::Error& error) {
+      std::cerr << error.what() << '\n';
+      return Answer::no_decision;
+    }
+  }
+
+ private:
+  permit::Client client_;
+};
+
+// Stands for your database, which knows the tenant of each document.
+inline const std::map<std::string, std::string> tenant_of = {
+    {"budget", "acme-corp"},
+    {"forecast", "globex"},
+};
+
+// Uses the answer. Only Answer::allowed opens the document.
+inline int open_document(const Access& access, const std::string& user, const std::string& id) {
+  const auto document = tenant_of.find(id);
+  if (document == tenant_of.end()) return 404;
+  switch (access.may_read(user, document->first, document->second)) {
+    case Answer::allowed: return 200;
+    case Answer::denied: return 403;
+    case Answer::no_decision: return 503;
+  }
+  return 503;
+}
+```
+
+`open_document` stands for the code of your application. It returns the HTTP status for a request. The tenant comes from the stored document and not from the request, because the PDP doesn't compare the two. `PermitAccess` takes a copy of the client, which is another name for the same client and shares its connections.
+
+## Test your application with fixed answers \{#fixed-answers}
+
+This test replaces the PDP with a fake that allows John in the tenant `acme-corp`, and nobody else. It covers each answer that the interface can give:
+
+```cpp title="documents_test.cpp"
+#include <iostream>
+#include <string>
+
+#include "access.h"
+
+class FakeAccess final : public Access {
+ public:
+  explicit FakeAccess(bool is_down = false) : is_down_(is_down) {}
+
+  Answer may_read(const std::string& user, const std::string&,
+                  const std::string& tenant) const override {
+    if (is_down_) return Answer::no_decision;
+    const bool allow = user == "john@permit.io" && tenant == "acme-corp";
+    return allow ? Answer::allowed : Answer::denied;
+  }
+
+ private:
+  bool is_down_;
+};
+
+int main() {
+  int failed = 0;
+  const auto expect = [&failed](const std::string& name, int status, int wanted) {
+    std::cout << (status == wanted ? "ok: " : "FAILED: ") << name << '\n';
+    if (status != wanted) ++failed;
+  };
+  const FakeAccess access;
+  const FakeAccess down(true);
+  expect("an allowed user opens the document",
+         open_document(access, "john@permit.io", "budget"), 200);
+  expect("a denied user gets status 403",
+         open_document(access, "jane@permit.io", "budget"), 403);
+  expect("a document of another tenant gives status 403",
+         open_document(access, "john@permit.io", "forecast"), 403);
+  expect("an unknown document gives status 404",
+         open_document(access, "john@permit.io", "unknown"), 404);
+  expect("without a decision there is no access",
+         open_document(down, "john@permit.io", "budget"), 503);
+  return failed == 0 ? 0 : 1;
+}
+```
+
+```text title="Output"
+ok: an allowed user opens the document
+ok: a denied user gets status 403
+ok: a document of another tenant gives status 403
+ok: an unknown document gives status 404
+ok: without a decision there is no access
+```
+
+A fake must look at the tenant, as this one does. With a fake that ignores it, the test also passes when your code sends the wrong tenant.
+
+:::warning Test the denied user and the failed check
+A test with only an allowed user also passes when the code never looks at the answer. For each place that guards something, test that a denied user, an object of another tenant, and a check without a decision all end without access.
+:::
+
+## Test the checks with a stub PDP \{#stub-pdp}
+
+To test `PermitAccess`, set `pdp_url` to an HTTP server that runs in the test. This test uses [cpp-httplib](https://github.com/yhirose/cpp-httplib). The server allows John to read documents in the tenant `acme-corp`, denies everything else, and answers with status 500 for the user `broken`:
+
+```cpp title="permit_access_test.cpp"
+#include <iostream>
+#include <string>
+#include <thread>
+
+#include <httplib.h>
+
+#include "access.h"
+
+int main() {
+  httplib::Server pdp;
+  pdp.Post("/allowed", [](const httplib::Request& request, httplib::Response& response) {
+    const permit::Json body = permit::Json::parse(request.body);
+    const permit::JsonObject& check = body.as_object();
+    const std::string user = check.at("user").as_object().at("key").as_string();
+    const permit::JsonObject& resource = check.at("resource").as_object();
+    if (user == "broken") {
+      response.status = 500;
+      return;
+    }
+    const bool allow = user == "john@permit.io" && check.at("action").as_string() == "read" &&
+                       resource.at("type").as_string() == "document" &&
+                       resource.at("tenant").as_string() == "acme-corp";
+    response.set_content(permit::Json(permit::JsonObject{{"allow", allow}}).dump(),
+                         "application/json");
+  });
+  const int port = pdp.bind_to_any_port("127.0.0.1");
+  std::thread server([&pdp] { pdp.listen_after_bind(); });
+
+  permit::ClientOptions options;
+  options.api_key = "test-key";
+  options.pdp_url = "http://127.0.0.1:" + std::to_string(port);
+  options.retry.max_retries = 0;  // a failed check fails at once
+  const PermitAccess access{permit::Client(options)};
+
+  int failed = 0;
+  const auto expect = [&failed](const std::string& name, Answer answer, Answer wanted) {
+    std::cout << (answer == wanted ? "ok: " : "FAILED: ") << name << '\n';
+    if (answer != wanted) ++failed;
+  };
+  expect("John may read", access.may_read("john@permit.io", "budget", "acme-corp"),
+         Answer::allowed);
+  expect("Jane may not read", access.may_read("jane@permit.io", "budget", "acme-corp"),
+         Answer::denied);
+  expect("John may not read in another tenant",
+         access.may_read("john@permit.io", "forecast", "globex"), Answer::denied);
+  expect("an error of the PDP is no decision",
+         access.may_read("broken", "budget", "acme-corp"), Answer::no_decision);
+
+  pdp.stop();
+  server.join();
+  expect("without a PDP there is no decision",
+         access.may_read("john@permit.io", "budget", "acme-corp"), Answer::no_decision);
+  return failed == 0 ? 0 : 1;
+}
+```
+
+```text title="Output"
+ok: John may read
+ok: Jane may not read
+ok: John may not read in another tenant
+ok: an error of the PDP is no decision
+ok: without a PDP there is no decision
+```
+
+- **The API key is any text.** The stub doesn't look at it. With `options.api_key` set, the client doesn't read `PERMIT_API_KEY`, so the test can't use a real key by mistake. Set it in each test. A client without `options.api_key` takes the key of the shell in which the tests run.
+- **`bind_to_any_port` takes a free port**, so several tests can run at the same time.
+- **`max_retries = 0`** sends each request once. With the default of 3, the test of a failure waits between the attempts.
+
+### Requests that a stub PDP gets \{#pdp-requests}
+
+A stub needs a reply only for the methods that your code calls:
+
+| Method | Request | A reply that the SDK accepts |
+| --- | --- | --- |
+| `check` | `POST /allowed` | `{"allow": true}` |
+| `check_url` | `POST /allowed_url` | `{"allow": true}` |
+| `bulk_check`, `filter_objects` | `POST /allowed/bulk` | `{"allow": [{"allow": true}, {"allow": false}]}`, with one entry for each check |
+| `check_in_all_tenants` | `POST /allowed/all-tenants` | `{"allowed_tenants": [{"allow": true, "tenant": {"key": "acme-corp"}}]}` |
+| `get_user_permissions` | `POST /user-permissions` | `{"__tenant:acme-corp": {"permissions": ["document:read"]}}` |
+| `get_user_tenants` | `POST /user-tenants` | `[{"key": "acme-corp"}]` |
+| `get_authorized_users` | `POST /authorized_users` | `{"resource": "document:*", "tenant": "acme-corp", "users": {}}` |
+
+A reply without a member that the SDK needs throws a `permit::UnexpectedResponseError`, also in a test. So does a bulk reply with fewer decisions than checks.
+
+## Test code that changes users with a stub API \{#stub-api}
+
+The methods for users, roles, and tenants send their requests to the Permit API. Set `api_url` to the stub, and set `scope`, so that the client doesn't ask the API for the project and the environment of the key:
+
+```cpp title="users_test.cpp"
+#include <iostream>
+#include <string>
+#include <thread>
+
+#include <httplib.h>
+#include <permit/permit.h>
+
+// The code of your application.
+void sign_up(const permit::Client& client, const std::string& email) {
+  permit::UserCreate user(email);
+  user.email = email;
+  client.users().sync(user);
+}
+
+int main() {
+  std::string saved;
+  httplib::Server api;
+  api.Put("/v2/facts/test-project/test/users/:key",
+          [&saved](const httplib::Request& request, httplib::Response& response) {
+            saved = request.path_params.at("key");
+            const permit::JsonObject user = {
+                {"id", "user-1"},
+                {"key", saved},
+                {"organization_id", "org-1"},
+                {"project_id", "project-1"},
+                {"environment_id", "env-1"},
+                {"created_at", "2026-03-04T05:06:07Z"},
+                {"updated_at", "2026-03-04T05:06:07Z"},
+            };
+            response.status = 201;
+            response.set_content(permit::Json(user).dump(), "application/json");
+          });
+  const int port = api.bind_to_any_port("127.0.0.1");
+  std::thread server([&api] { api.listen_after_bind(); });
+
+  permit::ClientOptions options;
+  options.api_key = "test-key";
+  options.api_url = "http://127.0.0.1:" + std::to_string(port);
+  options.scope = permit::Scope("test-project", "test");
+  options.retry.max_retries = 0;
+  try {
+    sign_up(permit::Client(options), "john@permit.io");
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+  }
+  api.stop();
+  server.join();
+
+  const bool good = saved == "john@permit.io";
+  std::cout << (good ? "ok: " : "FAILED: ") << "sign-up saves the user\n";
+  return good ? 0 : 1;
+}
+```
+
+```text title="Output"
+ok: sign-up saves the user
+```
+
+The reply must have the members that the SDK marks as required, such as `id`, `key`, and `created_at` for a user. For the paths and the replies of the other methods, see the [API reference](https://api.permit.io/v2/redoc).
+
+## Test the errors that your code handles \{#errors}
+
+The constructors of the exceptions are public, so that a test can throw them. This function stands for a part of your application that catches the errors of Permit itself:
+
+```cpp
+std::string message_for(const std::function<void()>& save_user) {
+  try {
+    save_user();
+    return "saved";
+  } catch (const permit::ValidationError& error) {
+    const std::vector<permit::FieldError>& fields = error.details().errors;
+    return fields.empty() ? "check the data" : "check the field " + fields[0].location;
+  } catch (const permit::ConnectionError&) {
+    return "try again later";
+  }
+}
+```
+
+The test throws each exception from the function:
+
+```cpp
+permit::ApiErrorDetails details;
+details.status = 422;
+details.errors = {{"body.email", "not a valid email address"}};
+const permit::ValidationError refused("create_user", "the email is not valid", details);
+
+std::cout << message_for([&refused] { throw refused; }) << '\n';
+std::cout << message_for([] { throw permit::TimeoutError("create_user", "no reply"); }) << '\n';
+```
+
+```text title="Output"
+check the field body.email
+try again later
+```
+
+`permit::TimeoutError` is a `permit::ConnectionError`, so the second `catch` gets it. A reply with status 422 can come without a list of fields, so the function tests whether `errors` is empty. For all exceptions, see [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries#exceptions).
+
+## Run the tests with CMake \{#cmake}
+
+This `CMakeLists.txt` builds the three tests and registers them with CTest:
+
+```cmake
+cmake_minimum_required(VERSION 3.22...4.0)
+project(documents-tests LANGUAGES CXX)
+
+include(FetchContent)
+FetchContent_Declare(
+  Permit
+  URL https://github.com/permitio/permit-cpp/releases/download/v1.0.0/permit-cpp-1.0.0.tar.gz
+  URL_HASH SHA256=05c84abba1cbea1b75d6620eb6b681904a3ce3700c8e6051019f57c72b2e76e1
+)
+FetchContent_Declare(
+  httplib
+  GIT_REPOSITORY https://github.com/yhirose/cpp-httplib
+  GIT_TAG v0.71.0
+)
+FetchContent_MakeAvailable(Permit httplib)
+
+enable_testing()
+foreach(name documents_test permit_access_test users_test)
+  add_executable(${name} ${name}.cpp)
+  target_link_libraries(${name} PRIVATE Permit::Permit httplib::httplib)
+  add_test(NAME ${name} COMMAND ${name})
+endforeach()
+```
+
+`URL_HASH` is the checksum of the archive. For another version, take the checksum from the file `SHA256SUMS` of its [release](https://github.com/permitio/permit-cpp/releases). Build and run the tests:
+
+```bash
+cmake -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+When every test passed, the output of CTest has a line that starts with `100% tests passed`.
+
+## Test your policy with a container PDP \{#integration-tests}
+
+A stub answers what the test tells it, so it can't find a mistake in your policy. To test the policy, run the same code against a container PDP and a Permit environment that holds only test data:
+
+1. Create an environment for tests, or copy one. See [Copy an environment](/sdk/cpp/environment-administration#copy-an-environment).
+2. Start a container PDP with the API key of this environment. See [Run the PDP](/overview/run-pdp).
+3. Set `PERMIT_API_KEY` to the same key and `PERMIT_PDP_URL` to the address of the container, and run the tests.
+
+- **Wait for a change before you check it.** The PDP gets a change shortly after the call that made it returns. In a test that creates a user and then checks a permission, send the change through the PDP and wait for it. See [Facts through the PDP](/sdk/cpp/configuration#facts-via-pdp).
+- **Use keys that no other test run uses**, such as a key with a random part, and remove the objects at the end.
+- **Never use the API key of production.** Tests create and delete users and tenants.
+
+For the tests of a policy in a pipeline, see [Test authorization policies](/how-to/SDLC/authz-testing).
+
+## Related pages
+
+- [Check permissions in a C++ web server](/sdk/cpp/web-frameworks)
+- [Handle errors and retries in the C++ SDK](/sdk/cpp/errors-and-retries)
+- [Configure the C++ SDK](/sdk/cpp/configuration)

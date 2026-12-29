@@ -1,0 +1,133 @@
+---
+sidebar_position: 8
+title: Assign a resource role to a user with the C++ SDK
+sidebar_label: assign_role (resource role)
+description: "How client.users().assign_role() in the C++ SDK assigns a resource role to a user on one resource instance, such as a single document."
+---
+
+`client.users().assign_role()` assigns a resource role to a user on one resource instance in Permit.io, such as a single document, when you set the member `resource_instance`. Resource roles are the roles you define on a resource for relationship-based access control (ReBAC). This reference is for C++ developers who grant instance-level permissions from backend code. To assign a role that applies across a whole tenant, see [Assign a role to a user](/sdk/cpp/user/assign-role).
+
+## `users().assign_role()` signature
+
+```cpp
+permit::RoleAssignmentRead permit::UsersService::assign_role(
+    std::string_view user, const permit::UserRoleCreate& role) const;
+```
+
+## `users().assign_role()` parameters for a resource role \{#parameters}
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `user` | `std::string_view` | Yes | The key of the user who gets the role. The user ID also works. |
+| `role` | `const permit::UserRoleCreate&` | Yes | The resource role, the tenant, and the resource instance. |
+
+For a resource role, set the members of `permit::UserRoleCreate` like this:
+
+| Member | Type | Required | Description |
+|---|---|---|---|
+| `role` | `std::string` | Yes | The key of the resource role, as defined on the resource. Write `editor` and not `document#editor`. |
+| `resource_instance` | `permit::Field<std::string>` | Yes | The resource instance, in the format `<resource key>:<instance key>`. For example, `document:doc-1` is the instance `doc-1` of the resource `document`. The ID of the instance also works. |
+| `tenant` | `permit::Field<std::string>` | When the instance doesn't exist yet | The key of the tenant that the resource instance belongs to. |
+
+## The resource instance can be created by the call \{#missing-instance}
+
+If the resource instance doesn't exist and you set `tenant`, the Permit API creates the instance in that tenant. A mistyped instance key therefore creates an instance instead of throwing. Leave `tenant` out when the instance must exist:
+
+| `tenant` | The instance exists in that tenant | The instance exists in another tenant | The instance doesn't exist |
+|---|---|---|---|
+| Set | Assigns the role | Throws a `permit::ConflictError` | Creates the instance and assigns the role |
+| Left out | Assigns the role | Assigns the role | Throws a `permit::NotFoundError` |
+
+An instance that you name by its ID is never created.
+
+## Example: assign a resource role with `users().assign_role()` \{#implementation}
+
+The example gives the user `john@permit.io` the role `editor` on the document `doc-1` in the `default` tenant. The user, the tenant, and the resource `document` with its role `editor` must exist in the environment. Set the environment variable `PERMIT_API_KEY` to your environment API key before you run the program:
+
+```cpp
+#include <exception>
+#include <iostream>
+
+#include <permit/permit.h>
+
+int main() {
+  try {
+    const permit::Client client;  // reads PERMIT_API_KEY
+
+    permit::UserRoleCreate editor("editor");
+    editor.resource_instance = "document:doc-1";
+    editor.tenant = "default";
+    const permit::RoleAssignmentRead assignment =
+        client.users().assign_role("john@permit.io", editor);
+    std::cout << assignment.user << " is " << assignment.role << " on "
+              << assignment.resource_instance.value_or("no instance") << '\n';
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+```
+
+The program prints `john@permit.io is editor on document:doc-1`.
+
+## Example: check access to one document \{#check-access}
+
+A resource role counts only for its own instance. Name the instance in the check:
+
+```cpp
+void show_access(const permit::Client& client, const std::string& document) {
+  try {
+    const bool allowed =
+        client.check("john@permit.io", "update", permit::Resource("document", document));
+    std::cout << document << (allowed ? ": allowed\n" : ": denied\n");
+  } catch (const permit::Error& error) {
+    std::cout << document << ": denied, because the check failed\n";
+    std::cerr << error.what() << '\n';
+  }
+}
+```
+
+After the assignment above, `show_access(client, "doc-1")` and `show_access(client, "doc-2")` print:
+
+```text
+doc-1: allowed
+doc-2: denied
+```
+
+The check uses the default tenant of the client, which is `default` unless you set another one. For a document in another tenant, set the member `tenant` of the `permit::Resource`. A check for `"document"` without a key asks about the whole resource type in the tenant, so a role on `doc-1` doesn't allow it. The policy decision point (PDP) gets the assignment a moment after the call returns. To wait for it, see [Check the role right after the assignment](/sdk/cpp/user/assign-role#wait-for-the-pdp).
+
+## `users().assign_role()` return value and errors for a resource role \{#errors}
+
+On success, `assign_role()` returns a `permit::RoleAssignmentRead` that describes the role assignment. Its members `resource_instance` and `resource_instance_id` name the resource instance. [Assign a role to a user](/sdk/cpp/user/assign-role#errors) lists all members.
+
+If the call fails, it throws one of these exceptions:
+
+| Exception | Cause |
+|---|---|
+| `permit::NotFoundError` | Status 404: the environment doesn't have the user, the role on this resource, or the tenant, or it doesn't have the resource instance and you left `tenant` out. |
+| `permit::ConflictError` | Status 409: the resource instance belongs to another tenant, or another call for the same assignment ran at the same moment. |
+| `permit::ValidationError` | Status 422: a value isn't valid. `details().errors` lists the fields. |
+| `permit::UnauthorizedError`, `permit::ForbiddenError` | Status 401 or 403: the API key is invalid, or has no access to the environment. |
+| `permit::ConnectionError`, `permit::TimeoutError` | No reply came, or not in time. Permit may have assigned the role. |
+| `std::invalid_argument` | `user` is blank or holds a character that a key can't hold, such as `/`, or `tenant` or `resource_instance` is blank. The SDK sends no request. |
+
+`assign_role()` is safe to repeat, so the SDK sends it again after status 429, 500, 502, 503, or 504 and after a failed connection. [Handle errors and retries](/sdk/cpp/errors-and-retries) describes the exceptions and the retry rules.
+
+## Remove a resource role from a user \{#remove}
+
+To remove the role, call [`client.users().unassign_role()`](/sdk/cpp/user/unassign-role) with the same role, tenant, and resource instance:
+
+```cpp
+permit::UserRoleRemove editor("editor", "default");
+editor.resource_instance = "document:doc-1";
+client.users().unassign_role("john@permit.io", editor);
+```
+
+Without `resource_instance`, the call names the role `editor` of the tenant and not the role on the document.
+
+## Related role assignment methods
+
+- [Assign a role to a user with the C++ SDK](/sdk/cpp/user/assign-role)
+- [Get the roles assigned to a user with the C++ SDK](/sdk/cpp/user/get-assigned-roles)
+- [Manage resource instances with the C++ SDK](/sdk/cpp/resource-instance/resource-instances)
+- [Define roles on a resource with the C++ SDK](/sdk/cpp/resource/create#roles-and-relations)

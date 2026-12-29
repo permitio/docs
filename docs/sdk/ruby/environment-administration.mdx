@@ -1,0 +1,415 @@
+---
+sidebar_position: 1.11
+title: Administer an environment with the Ruby SDK
+sidebar_label: Environment administration
+description: "Manage projects, environments, and API keys, read audit logs, refresh PDPs, and write condition sets and URL mapping rules with the Ruby SDK."
+---
+
+Besides users and tenants, the Ruby SDK manages the Permit.io account itself: projects, environments, API keys, audit logs, data refreshes of policy decision points (PDPs), and the policy of an environment. This reference is for Ruby developers who automate the administration of Permit from scripts or CI/CD pipelines.
+
+The examples assume an initialized `Permit::Client` named `permit`, as set up in [Check permissions with the Ruby SDK](/sdk/ruby/quickstart-ruby). No call on this page needs a PDP. The requests go to the Permit API.
+
+## API key levels \{#api-key-levels}
+
+A Permit API key belongs to an environment, to a project, or to the organization. Create the client with a key of the level that the call needs:
+
+| Methods | API key |
+|---|---|
+| `permit.projects.list` and `all` | An organization key lists all projects. A project or environment key returns its own project only. |
+| `permit.projects.create` | An organization key. |
+| `permit.projects.update` and `delete` | A project or organization key with write or admin access. |
+| `permit.environments.create`, `copy`, and `start_copy` | A project or organization key with write or admin access. |
+| `permit.environments.get`, `list`, and `all` | Also an environment key, for its own environment. |
+| `permit.environments.stats` | A key that may change the environment. |
+| `permit.api_keys.get_environment_key` | A key with write or admin access to the environment. |
+| `permit.api_keys.list` and `all` | An organization key with admin access. |
+| `permit.api_keys.get`, `create`, `rotate_secret`, and `delete` | A key with admin access to the organization, project, or environment that the target key is for. |
+| `permit.audit_logs`, `permit.pdps`, `permit.condition_sets`, `permit.condition_set_rules`, `permit.proxy_configs` | An environment key. With a project or organization key, [select the environment](#select-an-environment). |
+
+When a key isn't enough, the call raises a `Permit::ForbiddenError`. Some reads return less instead: `permit.environments.list` leaves out the environments that the key can't read. For what each level can do, see [API key levels](/manage-your-account/workspace-settings#organization-vs-project-vs-environment-keys).
+
+## Select an environment for a project or organization API key \{#select-an-environment}
+
+A client with an environment API key acts on the environment of the key. With a project or organization API key, `permit.with_scope` returns a client for one environment. This program lists the roles of two environments with one project API key:
+
+```ruby
+require 'permit-sdk'
+
+permit = Permit::Client.new(api_key: '<YOUR_API_KEY>')
+
+%w[staging production].each do |environment|
+  scoped = permit.with_scope('my-project', environment)
+  scoped.roles.all.each { |role| puts "#{environment}: #{role.key}" }
+end
+```
+
+Replace `<YOUR_API_KEY>` with a project API key, and `my-project` with the key or ID of your project. When both environments have the role `editor`, the program prints:
+
+```text
+staging: editor
+production: editor
+```
+
+- **The first client stays as it is.** `with_scope` returns another client on the same connections.
+- **Without a scope.** The client looks up the scope of its API key. If the key has no environment, a call that needs one raises a `Permit::StateError`: `The scope of this client has no environment.`
+- **Checks.** The scope applies to calls to the Permit API. A permission check uses the environment of the API key of the PDP.
+- **No effect.** `permit.projects`, `permit.environments`, and `permit.api_keys` ignore the scope. They take the project and the environment as arguments.
+
+## Projects \{#projects}
+
+`permit.projects` creates, reads, updates, and deletes the projects of your Permit workspace. This code creates a project with one environment:
+
+```ruby
+begin
+  project = permit.projects.create(
+    key: 'billing', name: 'Billing',
+    initial_environments: [{ key: 'dev', name: 'Development' }]
+  )
+  puts "Created #{project.key}"
+rescue Permit::ConflictError
+  puts 'The workspace has a project billing already'
+end
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `String` | Yes | A URL-friendly name. You can use it in place of the ID of the project. |
+| `name` | `String` | Yes | The display name. |
+| `description` | `String` | No | A longer text. |
+| `initial_environments` | `Array` | No | The environments to create, each with `key` and `name`. Without this field, Permit creates the environments Development and Production. An empty array creates none. |
+
+`permit.projects.update` changes only the fields that you name, and `description: nil` removes the description:
+
+```ruby
+project = permit.projects.update('billing', name: 'Billing and invoices')
+puts "#{project.key}: #{project.name}"
+```
+
+```text
+billing: Billing and invoices
+```
+
+:::danger Deleting a project deletes its environments
+`permit.projects.delete('billing')` deletes the project with all its environments and their data. `permit.environments.delete('billing', 'dev')` deletes one environment with all its data. The Ruby SDK has no method that restores them.
+:::
+
+## Environments \{#environments}
+
+Each method of `permit.environments` takes the key or ID of the project first. This code creates an environment, and prints every environment of the project:
+
+```ruby
+permit.environments.create('my-project', key: 'qa', name: 'QA', description: 'Manual tests')
+
+permit.environments.all('my-project').each do |environment|
+  puts "#{environment.key}: #{environment.name}"
+end
+```
+
+```text
+production: Production
+qa: QA
+```
+
+`create` raises a `Permit::ConflictError` when the project has an environment with the key. `permit.environments.get`, `update`, and `delete` take the project and the environment.
+
+### Read the statistics of an environment \{#environment-statistics}
+
+`permit.environments.stats` returns the environment with the number of its objects and the configurations of its PDPs:
+
+```ruby
+environment = permit.environments.stats('my-project', 'production')
+
+stats = environment.stats
+puts "Users: #{stats.users}, tenants: #{stats.tenants}, roles: #{stats.roles}"
+puts "Resources: #{stats.resources}, monthly active users: #{stats.mau}"
+
+environment.pdp_configs.each { |pdp| puts "PDP configuration: #{pdp.name}" }
+```
+
+```text
+Users: 120, tenants: 8, roles: 4
+Resources: 6, monthly active users: 95
+PDP configuration: default
+```
+
+### Copy an environment \{#copy-an-environment}
+
+A copy writes the policy of one environment into a new or an existing environment of the same project: resources, roles, condition sets with their rules, relations, and role derivations. It doesn't copy users, tenants, or role assignments.
+
+`permit.environments.copy` returns when the copy is done. A copy that takes longer than the time limit of the call raises a `Permit::TimeoutError`, although the copy goes on. For a large environment, start a background task with `permit.environments.start_copy`. This code merges `staging` into the existing environment `production`:
+
+```ruby
+task = permit.environments.start_copy(
+  'my-project', 'staging',
+  target_environment: { existing: 'production' },
+  conflict_strategy: 'overwrite',
+  scope: { roles: { exclude: ['test-*'] } },
+  wait: 10
+)
+
+while task.status == 'processing'
+  task = permit.environments.get_copy_result('my-project', 'staging', task.task_id, wait: 30)
+end
+
+abort "The copy failed: #{task.error&.message}" unless task.status == 'success'
+puts "Merged staging into #{task.result.key}"
+```
+
+```text
+Merged staging into production
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `target_environment` | `Hash` | Required. `{ new_environment: { key: 'qa', name: 'QA' } }` creates an environment, and `{ existing: 'production' }` names one by its key or ID. |
+| `conflict_strategy` | `String` | What happens to an object that both environments have. `'fail'` is the default: if there is a conflict, the copy fails and changes nothing. A role that both environments have isn't always a conflict, see the text below the table. `'overwrite'` gives the object the values of the source. |
+| `scope` | `Hash` | What to copy: `include` and `exclude` patterns for `resources`, `roles`, `user_sets`, `resource_sets`, and `custom_policies`. `*` matches any text, and an exclude pattern wins. Without a scope, everything is copied, with one exception: `'fail'` doesn't copy custom policy files into an existing environment. |
+| `delete_target_only_condition_sets` | `true` or `false` | `true` deletes the condition sets that only the target has, with their rules. |
+
+:::danger A copy with overwrite can't be undone
+With `'overwrite'`, the copy also deletes what only the target has in the copied resources: attributes, actions with their permissions, and relations with their relationship tuples. Copy the target into a new environment first, to keep a version of its policy.
+
+The roles and the condition sets that the copy overwrites get the permissions and the rules of the source. Users of the target can gain or lose access.
+:::
+
+With `'fail'`, a role that both environments have isn't always a conflict. The role in the target gets each permission that only the source has, so its users can do more than before.
+
+The PDPs of the target get the new policy a moment after the copy is done. Until then, they decide with the old one.
+
+A task that failed raises nothing, so check `status`. For the values of `status` and `wait:`, see [Wait for a background task](/sdk/ruby/bulk-operations#background-tasks). For the copy rules, see [Copy and merge environments](/manage-your-account/creating-environments#coping--merging-environments).
+
+## API keys \{#api-keys}
+
+`permit.api_keys` reads, creates, rotates, and deletes the API keys of your Permit workspace. A secret is a `Permit::Secret`, which prints as `[REDACTED]`. `reveal` returns the text, so call it only where you need the credential.
+
+This code reads the API key of an environment, and creates a client for the environment:
+
+```ruby
+key = permit.api_keys.get_environment_key('my-project', 'production')
+puts "The secret is #{key.secret}"
+
+production = Permit::Client.new(api_key: key.secret.reveal)
+puts "Production has #{production.roles.all.count} roles"
+```
+
+```text
+The secret is [REDACTED]
+Production has 4 roles
+```
+
+`permit.api_keys.get` returns a key with its secret by the ID of the key. `permit.api_keys.list` and `all` return the keys without their secrets.
+
+### Create an API key \{#create-an-api-key}
+
+`permit.api_keys.create` needs the IDs of the organization, the project, and the environment, and not their keys. This code reads the IDs from the environment, and creates a key that can only read:
+
+```ruby
+environment = permit.environments.get('my-project', 'production')
+
+key = permit.api_keys.create(
+  name: 'Reporting job', access_level: 'read',
+  organization_id: environment.organization_id,
+  project_id: environment.project_id, environment_id: environment.id
+)
+puts "Created #{key.name}"
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `organization_id` | Required | The ID of the organization. |
+| `project_id`, `environment_id` | None | The IDs of the project and the environment. A key for one environment needs both. |
+| `object_type` | `'env'` | The level of the key: `'env'`, `'project'`, or `'org'`. |
+| `access_level` | `'admin'` | `'admin'`, `'write'`, `'read'`, or `'no_access'`. |
+| `name` | None | A name that tells you later what uses the key. |
+
+:::warning A key without an access level is an admin key
+Without `access_level`, the API key can change and delete everything in its scope. Name the lowest access that the job needs.
+:::
+
+### Rotate an API key \{#rotate-an-api-key}
+
+`permit.api_keys.rotate_secret` replaces the secret of a key, and returns the key with the new secret:
+
+```ruby
+key = permit.api_keys.get_environment_key('my-project', 'production')
+
+begin
+  rotated = permit.api_keys.rotate_secret(key.id)
+  File.write('production-api-key', rotated.secret.reveal, perm: 0o600)
+  puts 'The API key has a new secret'
+rescue Permit::ConnectionError, Permit::ServerError
+  puts 'Read the API key again: it may have a new secret'
+end
+```
+
+- **The old secret stops working.** Every application and PDP that uses it fails until you give it the new one. A client keeps the secret that it was created with, so create a new client.
+- **One attempt.** The SDK never repeats a rotation. After a lost connection or a server error, the key can have a new secret that you didn't receive. Read it with `permit.api_keys.get`, with a client that uses another API key.
+- **Where to keep it.** Store the new secret in your secret manager. The file in the example stands for that step.
+
+## Audit logs \{#audit-logs}
+
+`permit.audit_logs` reads the decisions that the PDPs of an environment reported. This code prints the denied checks of one tenant in the last 24 hours, with the newest first:
+
+```ruby
+yesterday = Time.now - (24 * 60 * 60)
+denied = permit.audit_logs.all(tenant: 'acme-corp', decision: false, timestamp_from: yesterday)
+
+denied.first(100).each do |log|
+  puts "#{log.timestamp}: #{log.user_key} was denied #{log.action} on #{log.resource_type}"
+end
+```
+
+```text
+2026-01-02 03:04:05 UTC: jane@permit.io was denied delete on document
+```
+
+| Filter | Type | Finds the logs |
+|---|---|---|
+| `users:` | `String` or `Array` | Of these users, by key, email, or name. The API also finds a user whose key only contains the text, so compare `log.user_key`. A text of fewer than three characters can find nothing. |
+| `resources:` | `String` or `Array` | About these resource types, such as `document`. You can't filter by one resource instance. |
+| `tenant:` | `String` | In this tenant. |
+| `action:` | `String` | About this action. Use this filter only for keys without capital letters and hyphens, and compare `log.action`. |
+| `decision:` | `true` or `false` | With this result. |
+| `timestamp_from:`, `timestamp_to:` | `Time` | In this time range. You can set one or both. |
+| `query:` | `String` | Of this kind of query. The default is `'check'`, which includes bulk checks. `'none'` finds every kind. |
+| `pdp_id:` | `String` | Of the PDP configuration with this ID. |
+
+- **The newest 10,000.** The Permit API serves only the first 10,000 logs of a list. After them, `all` raises a `Permit::ApiError` with status 400. For more logs, read shorter time ranges one after the other.
+- **Delay.** A decision appears in the logs some time after the PDP made it.
+- **One log.** `permit.audit_logs.get` returns one log by its ID, with the details of the decision. For a short time after a log appears in the list, `get` can raise a `Permit::NotFoundError`.
+- **Personal data.** A log holds what your application sent to the PDP, such as the attributes of a user. `inspect` leaves those values out.
+
+For what the fields mean, see [View and filter audit logs](/how-to/use-audit-logs/types-and-filtering).
+
+## Refresh the data of PDPs \{#refresh-pdps}
+
+`permit.pdps.refresh` tells every PDP of the environment to read its data again. Use it when data that your policy depends on changed outside Permit, such as in an [external data source](/how-to/manage-data/use-external-data-source):
+
+```ruby
+begin
+  refresh = permit.pdps.refresh(reason: 'The billing data changed')
+  puts "Told #{refresh.pdp_ids.size} PDP configuration to refresh"
+rescue Permit::NotFoundError
+  puts 'The environment has no PDP configuration'
+end
+```
+
+```text
+Told 1 PDP configuration to refresh
+```
+
+The call returns when Permit accepts the refresh, and not when the PDPs have the data. A permission check right after the call can still use the old data.
+
+`permit.pdps.all` returns the PDP configurations of the environment, and `permit.pdps.refresh_pdp(id, reason: '…')` refreshes one of them.
+
+## Policy objects as code \{#policy-as-code}
+
+You can keep the policy of an environment in Ruby code, and apply it from a CI/CD pipeline. To write resources, use [`permit.resources.replace`](/sdk/ruby/resource/replace). To write several roles in one call, use [`permit.roles.bulk_replace`](/sdk/ruby/bulk-operations#bulk-roles).
+
+### Create condition sets and their rules \{#condition-sets}
+
+Attribute-based access control (ABAC) policies grant permissions with condition sets. A user set matches users by their attributes, and a resource set matches resources. A rule gives a user set a permission on a resource set.
+
+This code creates a user set for the finance department, and a resource set for internal documents:
+
+```ruby
+finance = { allOf: [{ allOf: [{ 'user.department' => { equals: 'finance' } }] }] }
+permit.condition_sets.create(key: 'finance_team', name: 'Finance team', conditions: finance)
+
+internal = { allOf: [{ allOf: [{ 'resource.classification' => { equals: 'internal' } }] }] }
+permit.condition_sets.create(key: 'internal_documents', name: 'Internal documents',
+                             type: 'resourceset', resource_id: 'document',
+                             conditions: internal)
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `String` | Yes | The key of the set. A role of the environment can't have the same key. |
+| `name` | `String` | Yes | The display name. |
+| `type` | `String` | No | `'userset'`, which is the default, or `'resourceset'`. |
+| `resource_id` | `String` | For a resource set | The key or ID of the resource. A user set with this field raises an `ArgumentError`. |
+| `conditions` | `Hash` | Yes, for the API | The conditions. The Permit API answers with status 400 for a set without conditions. |
+| `parent_id` | `String` | No | The ID of a set above this one, and not its key. The set then holds only what also matches the parent. |
+
+The attributes `department` and `classification` have to exist on the user and on the resource `document`. See [User attributes and invites](/sdk/ruby/user/user-attributes-and-invites) and [Create a resource with the Ruby SDK](/sdk/ruby/resource/create).
+
+This code then lets the user set read the resource set:
+
+```ruby
+rules = permit.condition_set_rules.create(
+  user_set: 'finance_team', permission: 'document:read', resource_set: 'internal_documents'
+)
+
+rules.each { |rule| puts "#{rule.user_set} gets #{rule.permission} on #{rule.resource_set}" }
+```
+
+```text
+finance_team gets document:read on internal_documents
+```
+
+`permit.condition_set_rules.delete` takes the same three fields and removes the permission. A PDP can still allow it for a moment after the call returns, until the change reaches it.
+
+:::warning Delete the rules to take access away
+Don't empty the conditions of a user set to take its access away. The Permit API stores conditions that it can't apply, and the PDPs then keep the last conditions that worked, so the users keep their access. Delete the rules of the set instead. `permit.condition_sets.get('finance_team').render_issue` names the problem of such a set, and is `nil` when there is none.
+:::
+
+For how ABAC policies work, see [Build an ABAC policy](/how-to/build-policies/abac/building-abac-policy).
+
+### Write URL mapping rules \{#proxy-configs}
+
+[`permit.check_url`](/sdk/ruby/container-pdp-queries#check-url) finds the action and the resource of a URL in the mapping rules of a proxy config. This code creates a proxy config with one rule:
+
+```ruby
+config = permit.proxy_configs.create(
+  key: 'documents-api', name: 'Documents API', secret: nil, auth_mechanism: nil,
+  mapping_rules: [
+    { http_method: 'get', url: 'https://api.example.com/documents/{id}',
+      resource: 'document', action: 'read' }
+  ]
+)
+
+config.mapping_rules.each do |rule|
+  puts "#{rule.http_method} #{rule.url} needs #{rule.action} on #{rule.resource}"
+end
+```
+
+```text
+get https://api.example.com/documents/{id} needs read on document
+```
+
+- **Missing objects.** If the environment doesn't have the resource or the action of a rule, `create` also creates it. `update` doesn't.
+- **Changing rules.** `permit.proxy_configs.update` replaces the rule with the same URL and method, and adds a rule that is new. A rule with `should_delete: true` removes that rule, and all other rules stay.
+- **Regular expressions.** Set `url_type: 'regex'` for a rule whose URL is a regular expression. See [Regex URL mapping](/how-to/enforce-permissions/url-mapping/regex-url-mapping-check).
+- **A credential.** The Permit proxy can add a credential to the requests that it forwards. Pass `secret: Permit::ProxyConfigSecret.bearer(token)`, `basic(user, password)`, or `headers(hash)`, and leave out `auth_mechanism`.
+
+### Other policy services \{#other-policy-services}
+
+| Service | Objects |
+|---|---|
+| `permit.resource_roles` | The roles of a resource, and role derivations, which give users a role through a role on a related resource. |
+| `permit.resource_relations` | The relations between resources. |
+| `permit.resource_actions`, `permit.resource_action_groups` | The actions of a resource, and groups of them. |
+| `permit.resource_attributes`, [`permit.user_attributes`](/sdk/ruby/user/user-attributes-and-invites) | The attributes that conditions use. |
+
+For every method of these services, see [Calls of the Ruby SDK](/sdk/ruby/reference-of-calls).
+
+## Errors of administration calls \{#errors}
+
+| Error | Cause |
+|---|---|
+| `ArgumentError` | A required field is missing, a field is unknown, or a value isn't valid. The SDK sends no request. |
+| `Permit::UnauthorizedError` | The Permit API doesn't accept the API key, for example after a rotation. |
+| `Permit::ForbiddenError` | The level or the access of the API key is too low, or a [Policy Guard](/sdk/ruby/early-access#policy-guards) protects the object. |
+| `Permit::NotFoundError` | The project, the environment, or the object doesn't exist, or the API key can't read it. |
+| `Permit::ConflictError` | An object with the same key exists, or a copy has a conflict. |
+| `Permit::ValidationError` | The Permit API doesn't accept a field. `errors` names the field. |
+| `Permit::StateError` | The call needs an environment, and the client has no scope with one. |
+
+After a lost connection or a server error, the SDK doesn't repeat most calls that create or change these objects, because the first request may have worked. Read the object before you call the method again. The SDK does repeat reads, deletes, and the calls that are safe to do twice, such as `permit.resources.replace` and `permit.pdps.refresh`. See [Handle errors and retries in the Ruby SDK](/sdk/ruby/errors-and-retries#retries).
+
+## Related pages
+
+- [Bulk operations with the Ruby SDK](/sdk/ruby/bulk-operations)
+- [Early access APIs in the Ruby SDK](/sdk/ruby/early-access)
+- [Create, copy, and merge environments](/manage-your-account/creating-environments)
+- [Policy life cycle with Permit](/how-to/SDLC/CI-CD)

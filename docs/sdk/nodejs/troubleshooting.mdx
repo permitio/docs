@@ -1,0 +1,236 @@
+---
+sidebar_position: 9
+title: Troubleshoot the Node.js SDK
+sidebar_label: Troubleshooting
+description: "Find the cause of an error message or a wrong decision in the Node.js SDK: no reply from the PDP, status 401 to 500, a check that always allows or always denies, and old data."
+---
+
+Find the message or the symptom that you see, with its cause and its fix. This reference is for Node.js and TypeScript developers whose call to Permit.io throws an error, or whose permission check gives another result than expected. It describes `permitio` 3.2.0.
+
+## Find the failing part \{#find-the-cause}
+
+An application talks to two servers: the Permit API, which stores your data, and the policy decision point (PDP), which answers the checks. This program asks both:
+
+```js title="permit-doctor.mjs"
+import { Permit } from "permitio";
+
+const permit = new Permit({ timeout: 5000, apiTimeout: 5000, log: { level: "silent" } });
+console.log(`PDP address: ${permit.config.pdp}`);
+console.log(`API address: ${permit.config.apiUrl}`);
+
+try {
+  await permit.api.tenants.list({ perPage: 1 });
+  console.log(`API: the key is for the environment ${permit.config.apiContext.environment}`);
+} catch (error) {
+  console.log(`API: ${error}`);
+}
+
+try {
+  console.log(`PDP: the decision is ${await permit.check("john@permit.io", "read", "document")}`);
+} catch (error) {
+  console.log(`PDP: ${error}`);
+}
+```
+
+Run it with `node permit-doctor.mjs` where your application runs, with the same environment variables. When both servers answer, it prints lines like these. The environment is an ID:
+
+```text
+PDP address: http://localhost:7766
+API address: https://api.permit.io
+API: the key is for the environment 40ef0e48-a11f-4963-a229-e396c9f7e7c4
+PDP: the decision is true
+```
+
+- **The addresses.** If they are wrong, look at `PERMIT_PDP_URL` and `PERMIT_API_URL`.
+- **An error in the line `API`** means that the API key or the way to the Permit API is wrong.
+- **An error in the line `PDP`** has its explanation in [No reply](#no-reply) or [Error statuses](#statuses).
+- **The decision is `false`,** and you expected `true`. See [A check returns false](#denied).
+
+To see each request with its status, set `level` to `"debug"`, or set `PERMIT_LOG_LEVEL=debug` for your application.
+
+## A check always allows \{#always-allowed}
+
+A guard that lets every user in has one of these causes:
+
+| Cause | Fix |
+|---|---|
+| The check has no `await`. A promise is always true, so `if (!permit.check(…)) return` never returns. `tsc` doesn't report this form. | Write `await` in front of the call. Turn on the lint rules in [Await every check](/sdk/nodejs/permission-checks#await-every-check). |
+| A `filter()` with an `async` callback. The callback returns a promise, so the list keeps every entry. | Use [`permit.filterObjects()`](/sdk/nodejs/permission-checks#filter-objects). |
+| A `catch` that goes on with the action | Send HTTP status 503, or return `false`. See [Deny access when a check fails](/sdk/nodejs/errors-and-retries#deny-on-failure). |
+| A `403` without `return`. The code after the refusal still runs. | Return right after you send the refusal. |
+| `every()` on the result of an empty `permit.bulkCheck([])`, which is `true` | Handle an empty list first. |
+
+To find the cause, print the result with `console.log()`. `Promise { <pending> }` in place of `true` or `false` means that the `await` is missing.
+
+If a check allows an object of another tenant, look at the tenant that your code sends. The PDP doesn't compare it with the tenant of the stored object. A missing, `null`, or empty tenant means the default tenant, so refuse a record that has none. Take the tenant from the record of the object, and not from the request of the user. See [Name the tenant](/sdk/nodejs/permission-checks#tenant).
+
+## A check returns false \{#denied}
+
+`false` is a decision: the PDP got the check, and no rule allows it. With `throwOnError: false`, it can also be a failed request, so look at the log of the SDK first.
+
+This program shows which roles Permit stores for the user, and which permissions the PDP knows:
+
+```ts
+const user = "john@permit.io";
+
+for (const found of await permit.api.users.getAssignedRoles({ user })) {
+  console.log(`Permit: ${found.role} on ${found.resource_instance ?? found.tenant}`);
+}
+
+const permissions = await permit.getUserPermissions(user);
+for (const [object, entry] of Object.entries(permissions)) {
+  console.log(`PDP: ${object} allows ${entry.permissions.join(", ")}`);
+}
+```
+
+```text
+Permit: viewer on acme-corp
+PDP: __tenant:acme-corp allows document:read
+```
+
+| What you see | Cause | Fix |
+|---|---|---|
+| No line with `Permit:` | The user has no role, or the role belongs to another user key, such as an email in place of an ID. | [Assign the role](/sdk/nodejs/role/assign-role) to the key that your check sends. |
+| A role in another tenant than the check | A check without a tenant asks about the tenant `default`. So does a check with an `undefined` or misspelled `tenant`. | Name the tenant: `{ type: "document", tenant: "acme-corp" }`. |
+| `Permit:` has the role, and `PDP:` has nothing | The PDP doesn't have the change yet, or the role grants no permission. | Wait a few seconds, and run the program again. Then look at the role in the Policy Editor. See [A change has no effect](#old-data). |
+| `PDP:` doesn't have the action | The role doesn't grant it, or the check has another spelling, such as `Read` in place of `read`. | Correct the role in the Policy Editor, or the action in the check. |
+| `PDP:` has the permission on one object, and the check returns `false` | The check asks about the resource type, for example because its `key` is `undefined`. | Name the object with its `key` and its `tenant`. |
+| The permission comes from an attribute rule | The Cloud PDP doesn't evaluate attribute-based access control (ABAC) rules. | Use a container PDP. See [Run the PDP](/overview/run-pdp). |
+
+The **Audit Log** screen of the Permit dashboard shows each check with its user, action, resource, tenant, and decision. With [Debug Mode](/how-to/use-audit-logs/debug-mode) on, the entry of a denied check also has a code. Each code has a page with its fix:
+
+| Code | Meaning |
+|---|---|
+| [`user_not_synced`](/how-to/use-audit-logs/errors/user_not_synced) | Permit has no user with this key. |
+| [`no_such_tenant`](/how-to/use-audit-logs/errors/no_such_tenant) | The environment has no tenant with this key. |
+| [`no_such_resource`](/how-to/use-audit-logs/errors/no_such_resource), [`no_such_action`](/how-to/use-audit-logs/errors/no_such_action) | The policy doesn't have this resource type, or the resource doesn't have this action. |
+| [`no_user_roles`](/how-to/use-audit-logs/errors/no_user_roles) | The user has no role. |
+| [`no_role_in_tenant`](/how-to/use-audit-logs/errors/no_role_in_tenant) | The user has a role in another tenant only. |
+| [`no_permission`](/how-to/use-audit-logs/errors/no_permission) | No role of the user grants the action. |
+| [`cloud_pdp_not_supporting_abac`](/how-to/use-audit-logs/errors/cloud_pdp_not_supporting_abac) | The policy has ABAC rules, and the check went to the Cloud PDP. |
+
+If your check isn't in the audit log, see [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting).
+
+## The client can't be created \{#client}
+
+`new Permit()` checks its options, and throws a `TypeError` for an option that can't work. If a module creates the client, the import of that module fails:
+
+| Message | Cause and fix |
+|---|---|
+| `Invalid token: expected a nonempty string.` | `PERMIT_API_KEY` isn't set in this process, or it is empty. A variable in your shell doesn't reach a container or a service that starts on its own. If a build step or a test loads the module, set the variable to any value there. |
+| `Invalid token: API keys must not contain whitespace or control characters.` | An API key that was read from a file often ends with a line break. Call `trim()` on it. |
+| `Invalid token: a redacted placeholder was passed; pass the API key.` | The options come from a copy of `permit.config` that was stored as JSON, which has no API key. Pass the API key itself. |
+| `Invalid pdp: expected a valid http:// or https:// URL without whitespace, control characters, backslashes, query or fragment.` | Write `http://localhost:7766`, and not `localhost:7766`. Call `trim()` on a URL that you read from a file. |
+| `Invalid timeout: expected whole milliseconds from 0 to 2147483647.` | The value is a string, for example from an environment variable. Convert it with `Number()`. |
+| `Invalid log.level: use fatal, error, warn, info, debug, trace or silent.` | Correct the option or `PERMIT_LOG_LEVEL`. |
+
+For all rules, see [Option checks](/sdk/nodejs/configuration#option-checks).
+
+## No reply \{#no-reply}
+
+A `PermitConnectionError` that isn't a `PermitPDPStatusError` means that no complete reply came from the PDP. Its `code` has the reason. The message starts like this, and ends with a link to the docs:
+
+```text
+Permit SDK got error: connect ECONNREFUSED 127.0.0.1:7766 and cannot connect to the PDP. Check your configuration and make sure the PDP is running at http://localhost:7766/ and accepting requests.
+```
+
+| `code` | Cause | Fix |
+|---|---|---|
+| `ECONNREFUSED` | Nothing listens at this address and port. | Start the PDP, and compare the port with the one that `docker ps` shows. See [Run the PDP](/overview/run-pdp). |
+| `ECONNREFUSED`, and your application runs in a container | `localhost` is the container of the application. | Use the name of the PDP container in the Docker network and its internal port, such as `http://permit-pdp:7000`. |
+| `ENOTFOUND` | The host name doesn't exist, or DNS can't find it from this machine. A stopped container in Docker Compose has this code too. | Check the host name in the URL, and start the container. |
+| `ECONNABORTED` | The PDP accepted the connection and didn't answer within your `timeout`. | Read the logs of the PDP. See [Timeouts](/sdk/nodejs/configuration#timeouts). |
+| `EPROTO` | The URL starts with `https://`, and the server speaks `http`. | Correct the start of the URL. |
+| A code with `CERT` or `SIGNATURE`, such as `SELF_SIGNED_CERT_IN_CHAIN` | The server has a certificate that Node.js doesn't trust. | Pass a client with your certificate authority. See [Use your own Axios instance for PDP requests](/sdk/nodejs/configuration#pdp-axios-instance). |
+
+For a `permit.api` call, the same codes are in the `code` of the `PermitApiError` or the `PermitContextError`.
+
+:::warning No reply is not a denial, and never a permission
+`permit.check()` throws when the PDP can't be reached. Code that catches the error and goes on opens access. See [Deny access when a check fails](/sdk/nodejs/errors-and-retries#deny-on-failure).
+:::
+
+## Error statuses \{#statuses}
+
+### Statuses from the PDP \{#pdp-statuses}
+
+A `PermitPDPStatusError` has the status in `statusCode`:
+
+| Message starts with | Cause | Fix |
+|---|---|---|
+| `Permit.check() got an unexpected status code: 401`, or the same with `403` | The container runs with the API key of another environment, or with an old one. | Start the container with the API key that the client has. |
+| `Permit.check() got an unexpected status code: 404` | The address isn't the one of a PDP. | Check the host, the port, and the path of `pdp`. |
+| `Permit.check() got an unexpected status code: 500` | A container that has started hasn't loaded its policy yet, or the PDP failed. | Wait for the [health check](/how-to/deploy/deploy-to-production#pdp-health-check-endpoints). If the error stays, read the logs of the container. |
+| `Permit.check() got an unexpected response body from the PDP (status 200)` | Another program listens at the address, or a proxy sent a web page. | Open the address with `curl`, and check the port. |
+| `permit.checkAllTenants()`, `permit.getLocalRoleAssignments()`, or `permit.checkUrl()` with status 404 | Only a container PDP serves these calls. The Cloud PDP doesn't. | Use a container PDP. See [Query a container PDP](/sdk/nodejs/container-pdp-queries). |
+
+### Statuses from the Permit API \{#api-statuses}
+
+A `PermitApiError` has the status in `status`, and the code of the Permit API in `errorCode`:
+
+| `status` | Cause | Fix |
+|---|---|---|
+| `401` or `403` | The Permit API doesn't accept the API key, or the key isn't allowed to do this. | Copy the key again. For the calls that need more than an environment API key, see [API keys](/sdk/nodejs/environment-administration#api-keys). |
+| `404` | No object has this key in the environment of the API key. | Compare the key and the environment with the Permit dashboard. |
+| `409` | An object with the same key exists, or the call names a resource instance that belongs to another tenant. | Read or update that object. For users, call [`permit.api.users.sync()`](/sdk/nodejs/user/sync-user), which creates or updates. |
+| `422` | A field has a value that the API doesn't accept. | Read [`validationErrors`](/sdk/nodejs/errors-and-retries#validation-errors), which names each field. |
+| `424` | The write is done, and it didn't reach the PDP within the time of `waitForSync()`. | Wait longer, or read the logs of the container. See [See a change in the next check](/sdk/nodejs/users-and-roles#read-your-writes). |
+| `429` | Too many requests. | Wait as long as the [`Retry-After` header](/sdk/nodejs/errors-and-retries#rate-limits) says. Use [bulk requests](/sdk/nodejs/bulk-requests-examples) in place of a loop. |
+
+A `PermitContextError` comes from the step before the call, in which the SDK asks what the API key belongs to:
+
+| Message starts with | Fix |
+|---|---|
+| `Could not fetch the API key scope; check connectivity and API key access.` | Read the cause at the end of the message, and the `status` of the error. With status 401, the Permit API doesn't accept the API key. Without a status, no answer arrived. |
+| `You're trying to use an SDK method that requires an API Key with access level:` | Use an API key of the level that the message names, or [select the environment](/sdk/nodejs/environment-administration#select-an-environment) of a project or organization API key. |
+
+## A change has no effect \{#old-data}
+
+You assign a role, and the next check still returns `false`. The Permit API saves the change first, and the PDP gets it a moment later. If your program checks right after a write, send the write through a container PDP and wait for it, as in [See a change in the next check](/sdk/nodejs/users-and-roles#read-your-writes).
+
+If the PDP doesn't have the change after minutes, its connection to Permit is broken, or the change went to another environment. Read the logs of the container, and compare its API key with the one of the program that writes.
+
+`The /v2/facts routes are unavailable on this PDP` means that the client has `proxyFactsViaPdp: true`, and that `pdp` is the Cloud PDP or an old container. Update the container, or turn the option off.
+
+## Mistakes in a call \{#arguments}
+
+The SDK sent no request for these messages:
+
+| Message | Fix |
+|---|---|
+| `Invalid resource string: expected a resource type or type:key.` | The string has more than one colon. Pass an object: `{ type: "document", key: "2026:report-7" }`. |
+| `Permit.check() input must be JSON-serializable. Remove circular references and unsupported JSON values.` | An attribute is an object of your framework or database, or a `bigint`. Pass only the fields that your policy reads. |
+| `permit.filterObjects() requires a resource at every array position` | The list has strings. Pass objects with a `type`. |
+| `The useOpa option is supported only by permit.check()` | Remove `useOpa` from the other calls. |
+
+## An error class isn't recognized \{#instanceof}
+
+If `error instanceof PermitApiError` is `false` for an error with that name, your application loads the SDK twice: once with `import` and once with `require`, or in two versions. Run `npm ls permitio` to find a second version. To accept both, compare `error.name`. See [Errors across module formats](/sdk/nodejs/configuration#errors-across-module-formats).
+
+## The output shows [REDACTED] \{#redacted}
+
+The SDK hides credentials and the values that you sent in its logs and error messages, and the `token` when you print `permit.config`. To see which object failed, log the key in your own code. See [What the SDK keeps out of the logs](/sdk/nodejs/configuration#redaction).
+
+## The package doesn't install, compile, or load \{#install}
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| npm warns with `EBADENGINE` | The Node.js version is older than 22.13.0. | Update Node.js. |
+| `tsc` reports `TS1005` in the types of `permitio` | The TypeScript version is older than 5.3. | Update TypeScript. |
+| `tsc` reports `TS1259` in `pino.d.ts` | TypeScript 5 with CommonJS output, without `esModuleInterop`. | Set `esModuleInterop` or `skipLibCheck` to `true`. |
+| `tsc` reports that a method such as `syncUser` doesn't exist on `permit.api` | The code was written for version 2.x. | See [Upgrading from 2.x](/sdk/nodejs/quickstart-nodejs#upgrading-from-2x). |
+| A Next.js build or route fails with a missing Node.js module | The SDK is loaded in the Edge runtime or in a Client Component. | Move the call to a route handler or a Server Component in the Node.js runtime. See [Next.js on the server](/sdk/nodejs/web-frameworks#nextjs). |
+
+## Get help \{#support}
+
+Send these to [Permit support](https://io.permit.io/slack), or add them to an [issue of the Node.js SDK](https://github.com/permitio/permit-node/issues):
+
+- The class, the `status`, and the message of the error. The SDK takes your API key out of the message.
+- `errorId` of a `PermitApiError`, if it isn't `undefined`. Permit finds the failure by this ID.
+- The output of [`permit-doctor.mjs`](#find-the-cause), and the versions of `permitio`, Node.js, and the PDP container. Read the output before you post it in public, because it has the ID of your environment.
+
+## Related pages
+
+- [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries)
+- [Configure the Node.js SDK](/sdk/nodejs/configuration)
+- [Troubleshoot audit logs](/how-to/use-audit-logs/troubleshooting)
+- [Deploy the PDP to production](/how-to/deploy/deploy-to-production)

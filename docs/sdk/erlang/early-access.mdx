@@ -1,0 +1,408 @@
+---
+sidebar_position: 1.12
+title: Early access APIs in the Erlang SDK
+sidebar_label: Early access APIs
+description: "Use the early access APIs of Permit from Erlang and Elixir: access requests, operation approvals, Permit Elements sessions and configurations, and Policy Guards."
+---
+
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+
+The Erlang SDK has functions for the parts of the Permit.io API that are in early access: access requests, operation approvals, the configurations of Permit Elements, and Policy Guards. This reference is for Erlang and Elixir developers who build approval flows, set up Permit Elements (embeddable UI components) from code, or lock permissions across projects. It describes version 1 of the `permitio` package.
+
+The examples assume a client with the name `my_permit`, as set up in [Use the client in your application](/sdk/erlang/configuration#create-a-client). No call on this page needs a policy decision point (PDP).
+
+## What early access means for the API \{#what-early-access-means}
+
+Permit marks some API endpoints as early access (EAP) in the [API reference](https://api.permit.io/v2/redoc). Permit can change these endpoints before they are generally available, and the functions of the SDK for them can change in a minor release. Pin the version of the `permitio` package that you deploy, test the early access functions with it, and handle their errors.
+
+These parts of the SDK call early access endpoints:
+
+| Module | What it does | API key and identity |
+|---|---|---|
+| [`permitio_access_requests`](#access-requests) | Creates, lists, and reviews access requests. | An environment API key. Each call names the user that it acts as. |
+| [`permitio_elements`](#elements-session), except `login_as/3` | Creates, lists, and reviews access requests and operation approvals as a user who is logged in. | The token of the user's login replaces the API key. |
+| [`permitio_elements_configs`](#elements-configs) | Manages the configurations of Permit Elements. | An environment API key. |
+| [`permitio_policy_guards`](#policy-guards) | Manages Policy Guards. | An organization API key with admin access. |
+| [`permitio_groups`](/sdk/erlang/groups#nest-groups), some lists | Lists the groups, users, and roles of a group. | An environment API key. |
+
+All but the Policy Guards act on one environment. With a project or organization API key, [select the environment](/sdk/erlang/environment-administration#select-an-environment) with `permitio:with_scope/3`. The documentation of each function in the [API reference of the SDK](https://permitio.hexdocs.pm/) says when it is in early access.
+
+## Access requests \{#access-requests}
+
+A user who lacks a role can request it. When a reviewer approves the request, Permit assigns the role to the user. The requests belong to an Elements configuration of the type `approval_flow`, which you create in the Permit dashboard or with [`permitio_elements_configs`](#elements-configs). For the flow in an application, see [Access Request element](/embeddable-uis/element/access-request).
+
+Each function of `permitio_access_requests` takes a map after the client that says who acts: the key of the configuration, the user, and the tenant. The user must have a role in the tenant. The [permission level](/embeddable-uis/permission-levels) of that role in the configuration decides what the user can do.
+
+In this code, Jane requests the role `editor`, and Maria approves the request. Replace `access-requests` with the key of your configuration:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+Jane = #{config => ~"access-requests", user => ~"jane@permit.io", tenant => ~"acme-corp"},
+{ok, #{id := Id, status := Requested}} = permitio_access_requests:create(my_permit, Jane, #{
+    details => #{tenant => ~"acme-corp", role => ~"editor"},
+    reason => ~"I edit the product pages"
+}),
+io:format("the request is ~ts~n", [Requested]),
+
+Maria = Jane#{user := ~"maria@permit.io"},
+Review = #{reviewer_comment => ~"Approved for the launch"},
+case permitio_access_requests:approve(my_permit, Maria, Id, Review) of
+    {ok, #{status := Reviewed}} -> io:format("the request is ~ts~n", [Reviewed]);
+    {error, #{kind := forbidden}} -> io:format("this user can't review the request~n");
+    {error, #{message := Message}} -> io:format("~ts~n", [Message])
+end.
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+jane = %{config: "access-requests", user: "jane@permit.io", tenant: "acme-corp"}
+
+{:ok, request} =
+  :permitio_access_requests.create(:my_permit, jane, %{
+    details: %{tenant: "acme-corp", role: "editor"},
+    reason: "I edit the product pages"
+  })
+
+IO.puts("the request is #{request.status}")
+
+maria = %{jane | user: "maria@permit.io"}
+review = %{reviewer_comment: "Approved for the launch"}
+
+case :permitio_access_requests.approve(:my_permit, maria, request.id, review) do
+  {:ok, reviewed} -> IO.puts("the request is #{reviewed.status}")
+  {:error, %{kind: :forbidden}} -> IO.puts("this user can't review the request")
+  {:error, error} -> IO.puts(error.message)
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+the request is pending
+the request is approved
+```
+
+| Function | Who can call it | What it does |
+|---|---|---|
+| `create/3` | A user in the tenant. | Creates a request. `details` needs `tenant` and `role`. For a role on a resource instance, add `resource` and `resource_instance`. |
+| `list/2`, `list/3`, `all/2`, `all/3` | A user in the tenant. | Returns the requests that the user can see. Users with level 1 or 2 also see the requests of others. The options are `status`, `role`, `resource`, `resource_instance_id`, `page`, and `per_page`. |
+| `get/3` | A user who can review the request. | Returns one request. The user who made a request finds it with `list/3`. |
+| `approve/4`, `deny/4` | A user with level 1. A user with level 2, if the requested role isn't at level 1. | Approves or denies a pending request of another user. |
+| `cancel/3` | The user who made the request. | Withdraws a pending request. The Permit API refuses it for a user who can't manage users in the configuration. For such a user, use `permitio_elements:cancel_access_request/4`. |
+
+The module also has `update_reviewer/4`, which changes the review of a request. The Permit API answers it with the status 403, so use `permitio_elements:update_access_request_reviewer/5`, which acts as a user who is logged in.
+
+That function is also the way to give another role than the requested one. Change the role of the pending request with it first, and then approve the request. A `role` in the review of `approve/4` is an error of the kind `invalid_argument`. After such a change, `permitio_access_requests:list/3` leaves the request out, `permitio_elements:list_access_requests/4` still returns it, and the approval doesn't call the webhook of the configuration.
+
+:::warning
+`permitio_access_requests` uses your API key and trusts the `user` that you pass. Take the user from the authenticated session of your application, never from the body or the query of a request. Otherwise a user can act as a reviewer.
+:::
+
+The SDK doesn't repeat an approval, a denial, or a cancellation after a failure. After an error of the kind `connection`, `timeout`, or `server`, the change can still have happened, so read the `status` of the request first.
+
+## Get the session of an Elements user \{#elements-session}
+
+The functions of `permitio_elements` act as a user who is logged in to Permit Elements. `login_as/3` takes the user and the tenant, and returns the token of the login. The other functions take the token after the key of the configuration:
+
+<Tabs groupId="language">
+<TabItem value="erlang" label="Erlang" default>
+
+```erlang
+print_requests(Permit, User) ->
+    case permitio_elements:login_as(Permit, User, ~"acme-corp") of
+        {ok, #{error := null, elements_token := Token}} ->
+            Requests = permitio_elements:all_access_requests(
+                Permit, ~"access-requests", Token, #{tenant => ~"acme-corp"}
+            ),
+            {ok, Found} = permitio_pages:to_list(Requests),
+            [print_request(Request) || Request <- Found];
+        {ok, #{error := Reason, error_code := Code}} ->
+            io:format("~ts: ~ts (~p)~n", [User, Reason, Code]);
+        {error, #{message := Message}} ->
+            io:format("~ts~n", [Message])
+    end.
+
+print_request(#{requesting_user_email := Email, details := #{role := Role}, status := Status}) ->
+    io:format("~ts requests ~ts: ~ts~n", [Email(), Role, Status]).
+
+main() ->
+    print_requests(my_permit, ~"maria@permit.io"),
+    print_requests(my_permit, ~"unknown@permit.io").
+```
+
+</TabItem>
+<TabItem value="elixir" label="Elixir">
+
+```elixir
+def print_requests(permit, user) do
+  case :permitio_elements.login_as(permit, user, "acme-corp") do
+    {:ok, %{error: :null, elements_token: token}} ->
+      {:ok, requests} =
+        permit
+        |> :permitio_elements.all_access_requests("access-requests", token, %{tenant: "acme-corp"})
+        |> :permitio_pages.to_list()
+
+      for request <- requests do
+        email = request.requesting_user_email.()
+        IO.puts("#{email} requests #{request.details.role}: #{request.status}")
+      end
+
+    {:ok, %{error: reason, error_code: code}} ->
+      IO.puts("#{user}: #{reason} (#{code})")
+
+    {:error, error} ->
+      IO.puts(error.message)
+  end
+end
+
+def main do
+  print_requests(:my_permit, "maria@permit.io")
+  print_requests(:my_permit, "unknown@permit.io")
+end
+```
+
+</TabItem>
+</Tabs>
+
+```text
+jane@permit.io requests editor: pending
+unknown@permit.io: User not found (404)
+```
+
+- **Check `error`.** When Permit refuses a login, `login_as/3` returns `{ok, Login}` with the reason in `error` and `error_code`, and without a token. The reasons are `User not found`, `Tenant not found`, and `Forbidden access`.
+- **Use an environment API key with write or admin access.** For another key, the login has the error `Forbidden access`. The scope of the client doesn't change the environment of a login.
+- **Pass the tenant to each list of access requests.** The SDK doesn't keep the tenant of the login, so set `tenant` to the tenant that the user logged in to.
+- **Log in again when the token expires.** A call with an expired token returns an error of the kind `unauthorized`.
+
+The token replaces your API key in each call, so the Permit API enforces what the user can do. `elements_token`, `token`, and `redirect_url` are functions, so that no log shows them. To send one to a browser, call it, as in `Url()`. In Elixir, write `login.redirect_url.()`.
+
+`login_as/3` is generally available. To log a user in to an element in the browser, see [Log users in to Permit Elements](/embeddable-uis/element-login).
+
+## Operation approvals \{#operation-approvals}
+
+An operation approval lets a user perform one sensitive operation on a resource instance after a reviewer approves it. When the reviewer approves, Permit assigns the role `_Approved_` on the instance to the user. The user keeps the role until you unassign it. For the flow in an application, see [Operation Approval element](/embeddable-uis/element/operation-approval).
+
+The functions need the token of a [session](#elements-session) and the key of a configuration of the type `operation_approval`. When you create the first configuration of that type, Permit adds the roles `_Reviewer_` and `_Approved_` to its resource. For another resource in the same environment, create the two roles yourself: `_Reviewer_` with the actions `review`, `approve`, and `deny`, and `_Approved_` with the action `operate`.
+
+This code requests an approval for the transfer `transfer-1` as Jane, makes Maria a reviewer of the transfer, and approves the request as Maria:
+
+```erlang
+login(User) ->
+    {ok, #{error := null, elements_token := Token}} =
+        permitio_elements:login_as(my_permit, User, ~"acme-corp"),
+    Token.
+
+main() ->
+    {ok, #{id := Id}} = permitio_elements:create_operation_approval(
+        my_permit, ~"transfers", login(~"jane@permit.io"), #{
+            details => #{
+                tenant => ~"acme-corp",
+                resource => ~"transfer",
+                resource_instance => ~"transfer-1"
+            },
+            reason => ~"Pay the supplier"
+        }
+    ),
+    {ok, _} = permitio_role_assignments:assign(my_permit, #{
+        user => ~"maria@permit.io",
+        role => ~"_Reviewer_",
+        tenant => ~"acme-corp",
+        resource_instance => ~"transfer:transfer-1"
+    }),
+    {ok, #{status := Status}} = permitio_elements:approve_operation_approval(
+        my_permit, ~"transfers", login(~"maria@permit.io"), Id, #{
+            reviewer_comment => ~"Checked the invoice"
+        }
+    ),
+    io:format("the operation is ~ts~n", [Status]).
+```
+
+```text
+the operation is approved
+```
+
+If the resource instance doesn't exist, `create_operation_approval/4` creates it. A reviewer needs the role `_Reviewer_` on the resource instance, and a user can't approve their own request. Otherwise the call returns an error of the kind `forbidden`.
+
+Before your application performs the operation, check the permission as for any other action. The approval is a role, so a user without it is denied. The second argument is the transfer from your database, with its tenant:
+
+```erlang
+may_transfer(User, #{id := Id, tenant := Tenant}) ->
+    Resource = #{type => ~"transfer", key => Id, tenant => Tenant},
+    case permitio:check(my_permit, User, ~"operate", Resource) of
+        {ok, true} -> true;
+        {ok, false} -> false;
+        {error, #{message := Message}} ->
+            logger:error("no decision: ~ts", [Message]),
+            false
+    end.
+
+main() ->
+    Transfer = #{id => ~"transfer-1", tenant => ~"acme-corp"},
+    io:format("jane: ~p~n", [may_transfer(~"jane@permit.io", Transfer)]),
+    io:format("john: ~p~n", [may_transfer(~"john@permit.io", Transfer)]).
+```
+
+```text
+jane: true
+john: false
+```
+
+:::warning The approval stays until you remove it
+Jane keeps the role `_Approved_` after the transfer, and can do it again without another approval. Your application has to take the role away.
+:::
+
+This code removes the role. Run it before the operation, and perform the operation only if it returns `ok`, so that a failed removal doesn't leave the approval open:
+
+```erlang
+ok = permitio_role_assignments:unassign(my_permit, #{
+    user => ~"jane@permit.io",
+    role => ~"_Approved_",
+    tenant => ~"acme-corp",
+    resource_instance => ~"transfer:transfer-1"
+}).
+```
+
+The PDP gets the removal a moment after the call returns, so until then a check can still allow the transfer. A second removal returns an error of the kind `not_found`, so with this order the transfer doesn't run twice. The call can also [wait for the PDP](/sdk/erlang/configuration#facts-via-pdp).
+
+### List every pending approval \{#list-operation-approvals}
+
+`list_operation_approvals/4` returns the approvals that the user of the session can review. A page can have fewer approvals than `per_page`, or none, while a later page has more. The SDK therefore has no iterator for this list. Read pages until the page number times `per_page` reaches `total_count`:
+
+```erlang
+pending(Token, Page) ->
+    {ok, #{items := Approvals, total_count := Total}} =
+        permitio_elements:list_operation_approvals(my_permit, ~"transfers", Token, #{
+            status => ~"pending", page => Page, per_page => 100
+        }),
+    case Page * 100 < Total of
+        true -> Approvals ++ pending(Token, Page + 1);
+        false -> Approvals
+    end.
+
+main() ->
+    {ok, #{error := null, elements_token := Token}} =
+        permitio_elements:login_as(my_permit, ~"maria@permit.io", ~"acme-corp"),
+    [
+        io:format("~ts for ~ts~n", [Transfer, Email()])
+     || #{resource_instance_key := Transfer, requesting_user_email := Email} <- pending(Token, 1)
+    ].
+```
+
+```text
+transfer-1 for jane@permit.io
+transfer-2 for jane@permit.io
+```
+
+## Elements configurations \{#elements-configs}
+
+An Elements configuration holds the settings of one element: its type, the [permission level](/embeddable-uis/permission-levels) of each role, and its webhook. This code creates a User Management element in which the role `admin` has level 1:
+
+```erlang
+Created = permitio_elements_configs:create(my_permit, #{
+    key => ~"team-members",
+    name => ~"Team members",
+    elements_type => ~"user_management",
+    settings => #{},
+    roles_to_levels => #{'LEVEL_1' => [~"admin"], 'LEVEL_4' => [~"viewer"]}
+}),
+case Created of
+    {ok, #{key := Key}} -> io:format("created ~ts~n", [Key]);
+    {error, #{kind := conflict}} -> io:format("the configuration exists already~n");
+    {error, #{message := Message}} -> io:format("~ts~n", [Message])
+end.
+```
+
+```text
+created team-members
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | `binary()` | Yes | The key of the configuration. |
+| `name` | `binary()` | Yes | The name of the configuration. |
+| `elements_type` | `binary()` | Yes | `~"user_management"`, `~"audit_log"`, `~"approval_flow"`, `~"operation_approval"`, or `~"approval_management"`. |
+| `roles_to_levels` | `map()` | Yes | The keys or IDs of the roles of each level. The levels are `LEVEL_1` to `LEVEL_4`, `HIDDEN`, and `UNCONFIGURED`. The roles must exist in the environment. |
+| `settings` | `map()` | Yes | The options of the element, such as its colors. Pass an empty map to use none. |
+| `email_notifications` | `boolean()` | No | Whether Permit sends email notifications with your email provider. Default: `false`. |
+| `webhook` | `map()` | No | The `url` of your endpoint for the events of the element, and an optional `bearer_token`. See [Element webhooks](/embeddable-uis/webhooks). |
+
+The levels in the result of `create/2` have no roles. To read them, call `permitio_elements_configs:get/2`. The SDK hides the settings and the URL of the webhook in a result, and the Permit API never returns the bearer token.
+
+`update/3` takes only the fields to change, and always needs `roles_to_levels`:
+
+- **A role that you leave out keeps its level.** To take the level of a role away, list the role under `HIDDEN`.
+- **A webhook replaces the URL and the token.** If you leave out `bearer_token`, the webhook loses its token.
+
+## Policy Guards \{#policy-guards}
+
+A Policy Guard applies the same permission rules to every environment of several projects and locks those permissions. A scope names the projects, and its rules name the permissions. An organization has at most one scope.
+
+:::warning
+While a project is in a scope, a change to a permission that a rule covers fails with an error of the kind `forbidden`, and you can't delete the project or its environments. For the full list of what Permit locks, see [How Permit applies a Policy Guard](/how-to/policy-guard/policy_guard#how-permit-applies-a-policy-guard).
+:::
+
+`permitio_policy_guards` needs an organization API key with admin access. This code creates a scope for the project `my-project`, and lets the role `viewer` read documents in every environment of the project:
+
+```erlang
+{ok, #{key := Scope}} = permitio_policy_guards:create_scope(my_permit, #{
+    key => ~"baseline",
+    policy_guard_scope_details => [#{project_id => ~"my-project"}]
+}),
+Rule = #{
+    resource_key => ~"document",
+    action_key => ~"read",
+    role_key => ~"viewer",
+    is_allowed => true
+},
+{ok, #{status := Status}} =
+    permitio_policy_guards:create_rule(my_permit, Scope, Rule, #{wait => 10_000}),
+io:format("the task that applies the rule: ~ts~n", [Status]),
+
+{ok, Rules} = permitio_pages:to_list(permitio_policy_guards:all_rules(my_permit, Scope)),
+[
+    io:format("~ts ~ts ~ts: ~p~n", [Role, Action, Resource, Allowed])
+ || #{role_key := Role, action_key := Action, resource_key := Resource, is_allowed := Allowed} <- Rules
+].
+```
+
+```text
+the task that applies the rule: success
+viewer read document: true
+```
+
+Permit applies a rule in a background task. `wait` is how long the Permit API waits for the task before it answers, from 0 (default) to 60000 milliseconds. A task that takes longer has the status `processing`, and a task that fails has its cause in `error`. Neither is an error of the call, so check `status`. The SDK has no function that reads the task later, so check the permissions in each guarded environment, for example with `permitio_roles:get/2`.
+
+A rule names either a role or a user set. For attribute-based access control (ABAC), pass `user_set` and `resource_set` in place of `role_key`. Each is a map with the `key` of the set, one `attribute`, an `operator`, and a `value`. Write the attribute without a prefix, such as `~"team"` and not `~"user.team"`.
+
+| Function | What it does |
+|---|---|
+| `list_scopes/1`, `all_scopes/1`, `get_scope/2` | Reads the scopes. With a project or environment API key, the lists are empty and give no error, also when the organization has a scope. |
+| `associate_project/4`, `disassociate_project/3` | Adds a project to a scope, or removes it. Pass a map with `project_id`, the key or the ID of the project. `associate_project/4` returns a task, so check its `status` as for a rule. |
+| `list_rules/2`, `all_rules/2` | Reads the rules of a scope. |
+| `delete_rule/3`, `delete_scope/2` | Deletes a rule or the scope, and unlocks the permissions. A permission that a rule gave stays in the projects. To take it away, use `permitio_roles:remove_permissions/3` or `permitio_condition_set_rules:delete/2` in each environment. |
+
+## Errors of early access calls \{#errors}
+
+| Kind | HTTP status | Cause |
+|---|---|---|
+| `unauthorized` | 401 | For `permitio_access_requests`, the user or the tenant doesn't exist, or the user has no role in the tenant. For `permitio_elements`, the token expired or isn't a login token. |
+| `forbidden` | 403 | The permission level or the role of the user doesn't allow the action, the request isn't pending anymore, or the API key has the wrong level. |
+| `not_found` | 404 | The configuration, the role, the request, or the scope doesn't exist. |
+| `conflict` | 409 | The key of the configuration or the rule exists, or the organization has a scope. A rule also conflicts with the same rule with another `is_allowed`. |
+| `api` | 400 | A list of access requests needs `resource_instance_id`, because the configuration is for the instances of a resource. |
+| `invalid_argument` | No request | A field is unknown, missing, or of the wrong type, or the client has no environment. |
+
+For every kind of error and the retry rules, see [Handle errors and retries in the Erlang SDK](/sdk/erlang/errors-and-retries).
+
+## Related pages
+
+- [Permit Elements overview](/embeddable-uis/overview)
+- [Policy Guard API guide](/how-to/policy-guard/policy_guard_api)
+- [Administer an environment with the Erlang SDK](/sdk/erlang/environment-administration)
+- [Erlang SDK API reference](https://permitio.hexdocs.pm/): every module and its functions.

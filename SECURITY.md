@@ -13,7 +13,7 @@ Include what you can of:
 - the steps that show it, and what they lead to.
 
 The maintainers follow up in the report, and may ask you there for more detail. We acknowledge a
-report within 3 business days, and fix a confirmed issue in the site within 30 days, or tell you
+report within 7 days, and fix a confirmed issue in the site within 30 days, or tell you
 in the report why it takes longer. Please keep the issue private until the fix is deployed.
 
 ## Supported versions

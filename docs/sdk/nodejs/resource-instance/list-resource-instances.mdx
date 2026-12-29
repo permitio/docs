@@ -4,77 +4,170 @@ sidebar_label: List resource instances
 description: "List resource instances in a Permit.io environment, filtered by tenant, resource type, or key, with the Node.js SDK."
 ---
 
-`permit.api.resourceInstances.list()` lists the resource instances in the Permit.io environment that your Node.js SDK client is connected to. A resource instance is one object of a resource type, such as the file `file:budget-2024` of the `file` resource. Relationship-based access control (ReBAC) policies grant roles on resource instances. This reference is for backend developers who read resource instances from code.
+`permit.api.resourceInstances.list()` lists the resource instances in the Permit.io environment that your Node.js SDK client is connected to. A resource instance is one object of a resource type, such as the document `document:budget` of the `document` resource. Relationship-based access control (ReBAC) policies grant roles on resource instances. This reference is for backend developers who read resource instances from code.
 
 ## Prerequisites
 
-- A `permit` client created with an API key for the environment. See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- The `permitio` package, version 3 or later, and the `PERMIT_API_KEY` environment variable with your [environment API key](/overview/get-api-key). See [Create a Permit client](/sdk/nodejs/quickstart-nodejs#3-create-a-permit-client).
+- An ES module for the examples, because they use `await` outside a function: a `.ts` file with `"type": "module"` in `package.json`, or an `.mjs` file.
 
 ## Method signature
 
 | Method | Signature |
 |---|---|
 | `permit.api.resourceInstances.list` | `list<Attributes extends object = object>(params?: IListResourceInstanceParams): Promise<ResourceInstanceRead<Attributes>[]>` |
+| `permit.api.resourceInstances.listDetailed` | `listDetailed<Attributes extends object = object>(params?: IListResourceInstanceDetailedParams): Promise<PaginatedResultResourceInstanceDetailedRead<Attributes>>` |
 
-In TypeScript, pass a type argument to type the `attributes` of the result, for example `permit.api.resourceInstances.list<{ owner: string }>()`. The SDK doesn't check the attribute values at run time.
+`listDetailed()` returns the total count and the relationships of each instance too. It is part of `permitio` since version 3.0.
+
+In TypeScript, pass a type argument to type the `attributes` of the result, for example `permit.api.resourceInstances.list<{ classification: string }>()`. The SDK doesn't check the values at run time. See [TypeScript types for attribute values](/sdk/nodejs/user/user-attributes-and-invites#attribute-types).
 
 ## Parameters
 
-`permit.api.resourceInstances.list()` takes one optional object with these fields:
+Both methods take one optional object with these fields:
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `tenant` | `string` | No | Key or ID of the tenant. |
 | `resource` | `string` | No | Key or ID of the resource type. |
-| `search` | `string[]` | No | Keys of instances, parts of their keys, or IDs, up to 25. Leave the resource type out of a key: `budget`, not `file:budget`. Uppercase and lowercase letters match. Needs `permitio` 3.1.0 or later. |
+| `search` | `string[]` | No | For `list()`: keys of instances, parts of their keys, or IDs, up to 25. The search ignores uppercase and lowercase. Needs `permitio` 3.1.0 or later. For `listDetailed()`: whole keys or IDs, up to 100. Leave the resource type out of a key: `budget`, not `document:budget`. |
 | `page` | `number` | No | Page number of the results, starting at 1. Defaults to `1`. |
 | `perPage` | `number` | No | Number of results per page, up to 100. Defaults to `100`. |
 
+If you pass several filters, an instance has to match all of them. The lists have no filter for the attributes of instances. To ask which objects a user may act on, call [`permit.filterObjects()`](/sdk/nodejs/permission-checks#filter-objects).
+
 Without `perPage`, the method returns up to 100 instances. In version 2.x, it returned up to 30. See [Upgrading from 2.x](/sdk/nodejs/quickstart-nodejs#upgrading-from-2x).
 
-Since SDK version 3.0, `permit.api.resourceInstances.listDetailed()` takes the same fields, with whole keys or IDs in `search`, up to 100, and returns the paginated object with `data`, `total_count`, and `page_count`, and with the `relationships` of each instance.
+:::warning A filter without a value lists the instances of all tenants
+A filter that is `undefined` or an empty list doesn't filter. If your code gets the tenant from a request, check that it has a value before you call `list()`.
+:::
 
 ## Example
 
-The example lists the first 20 instances of the `file` resource in the `default` tenant.
+The example prints the documents of the tenant `acme-corp`, page after page:
 
-```js
-await permit.api.resourceInstances.list({
-  tenant: "default",
-  resource: "file",
-  page: 1,
-  perPage: 20,
+```ts
+import { Permit } from "permitio";
+
+const permit = new Permit();
+const perPage = 100;
+
+for (let page = 1, count = perPage; count === perPage; page += 1) {
+  const documents = await permit.api.resourceInstances.list({
+    tenant: "acme-corp",
+    resource: "document",
+    page,
+    perPage,
+  });
+  for (const { resource, key, attributes } of documents) {
+    console.log(`${resource}:${key}`, attributes);
+  }
+  count = documents.length;
+}
+```
+
+```text
+document:budget { classification: 'internal', pages: 12 }
+```
+
+`list()` doesn't return a total count, so the loop ends after a page with fewer items than `perPage`.
+
+The next examples use the same `permit` client.
+
+## Search instances by key \{#search}
+
+`search` of `list()` finds the instances whose key contains one of the texts:
+
+```ts
+await permit.api.resourceInstances.create({
+  key: "roadmap",
+  resource: "document",
+  tenant: "globex",
 });
+
+const found = await permit.api.resourceInstances.list({ search: ["ROAD", "fin"] });
+console.log(found.map(({ resource, key }) => `${resource}:${key}`));
 ```
 
-The next example lists the instances whose key contains `budget` or `report`:
-
-```js
-await permit.api.resourceInstances.list({ search: ["budget", "report"] });
+```text
+[ 'folder:finance', 'document:roadmap' ]
 ```
 
-If you enable [`proxyFactsViaPdp`](/sdk/nodejs/configuration#options), use a container PDP version 0.9.17 or later for multiple search terms. Earlier versions forward only the last value, `report` in this example.
+If you enable [`proxyFactsViaPdp`](/sdk/nodejs/configuration#options), use a container PDP version 0.9.17 or later for multiple search terms. Earlier versions forward only the last value, `fin` in this example.
+
+## Find instances by their exact keys \{#exact-keys}
+
+`search` of `listDetailed()` finds only whole keys. This example reads several documents in one request, and says which one is missing:
+
+```ts
+const keys = ["budget", "payroll"];
+const { data } = await permit.api.resourceInstances.listDetailed({
+  resource: "document",
+  search: keys,
+});
+
+const found = data.map(({ key }) => key);
+console.log("Found:", found);
+console.log("Missing:", keys.filter((key) => !found.includes(key)));
+```
+
+```text
+Found: [ 'budget' ]
+Missing: [ 'payroll' ]
+```
+
+## List instances with their relationships \{#relationships}
+
+Each item of `listDetailed()` has `relationships`, the relationship tuples in which the instance is the subject or the object:
+
+```ts
+const result = await permit.api.resourceInstances.listDetailed({ tenant: "acme-corp" });
+
+console.log("Instances:", result.total_count);
+for (const { resource, key, relationships } of result.data) {
+  for (const { subject, relation, object } of relationships) {
+    console.log(`${resource}:${key} is in: ${subject} ${relation} ${object}`);
+  }
+}
+```
+
+```text
+Instances: 2
+document:budget is in: folder:finance parent document:budget
+folder:finance is in: folder:finance parent document:budget
+```
+
+To count instances without reading them all, pass `perPage: 1` and use `total_count`.
 
 ## Return value
 
-The method resolves to an array of `ResourceInstanceRead` objects, one per instance on the requested page:
+`list()` resolves to an array of `ResourceInstanceRead` objects, one per instance on the requested page. A page after the last one is an empty array. [Get a resource instance](/sdk/nodejs/resource-instance/get-resource-instance#instance-fields) describes the fields of an instance.
+
+`listDetailed()` resolves to an object:
 
 | Field | Type | Description |
 |---|---|---|
-| `key` | `string` | Key of the instance. Pass the key in the `resource` of `permit.check()`. |
-| `resource` | `string` | Key of the resource type. |
-| `tenant` | `string` | Key of the tenant that the instance belongs to. |
-| `attributes` | `object` or `null` | Instance attributes. Since SDK version 3.0, the TypeScript type includes `null`. |
-| `id`, `resource_id`, `tenant_id` | `string` | IDs of the instance, resource type, and tenant. |
-| `organization_id`, `project_id`, `environment_id` | `string` | IDs of the organization, project, and environment. |
-| `created_at`, `updated_at` | `string` | ISO 8601 timestamps. |
+| `data` | `ResourceInstanceDetailedRead[]` | Instances on the requested page. Each has the fields of an instance and `relationships`, an array of objects with `subject`, `relation`, and `object`. |
+| `total_count` | `number` | Number of instances that match the filters. |
+| `page_count` | `number` or `undefined` | Number of result pages at the requested `perPage`. `0` when no instance matches, and when `page` is past the last page. |
 
-To read every instance, request the next page until the array has fewer items than `perPage`.
+## Errors
 
-If the Permit API returns an error status code, the method throws a `PermitApiError`.
+| Error | Cause |
+|---|---|
+| `PermitApiError` with `status` `422` | `perPage` is above 100, `page` is below 1, or `search` has too many values. |
+| `PermitApiError` without a `status` | No answer arrived. `code` holds the reason, such as `ECONNRESET`. |
+| `PermitApiError` with `status` `401` or `403` | The API key has no access to the environment. |
+| `PermitContextError` | The SDK can't read what the API key gives access to, and doesn't send the call. The key is wrong, the Permit API can't be reached, or the key is for a project or an organization and no [environment is selected](/sdk/nodejs/environment-administration#select-an-environment). |
+
+The SDK sends the request once, unless you turn on [retries](/sdk/nodejs/configuration#retries).
+
+The SDK also writes one log line at the `error` level for each request that fails. The outputs on this page leave it out. See [Logging](/sdk/nodejs/configuration#logging) and [Handle errors and retries in the Node.js SDK](/sdk/nodejs/errors-and-retries).
 
 ## Related pages
 
+- [Get a resource instance with the Node.js SDK](/sdk/nodejs/resource-instance/get-resource-instance)
 - [List relationship tuples with the Node.js SDK](/sdk/nodejs/relationship-tuple/list-relationship-tuples)
+- [Lists and pagination in the Node.js SDK](/sdk/nodejs/lists-and-pagination)
 - [Build ReBAC policies](/how-to/build-policies/rebac/building-rebac-policies)
 - [List resource instances API endpoint](https://api.permit.io/v2/redoc#tag/Resource-Instances/operation/list_resource_instances)

@@ -1,0 +1,467 @@
+---
+sidebar_position: 8
+title: Test code that uses the PHP SDK
+sidebar_label: Testing
+description: "Test PHP code that asks Permit for permissions without a real PDP: an interface with a fake, a small local server that stands in for the PDP, and tests for denials and outages."
+---
+
+Test the PHP code that checks permissions with Permit.io, without a policy decision point (PDP) and without the network. This page is for PHP developers who have a test suite in PHPUnit, Laravel, or Symfony. It describes version 1 of the `permitio/permit-php` package.
+
+## Choose a way to test \{#choose}
+
+| You test | Use | Speed |
+|---|---|---|
+| Your own code, such as a controller or a service, that needs a permission | [An interface and a fake](#fake) | No process and no request |
+| The class that calls the SDK: the user, action, resource, and tenant that it sends, and what it does without a decision | [A local server that stands in for the PDP](#stub-pdp) | One local request for each check |
+| Your policy: which role can do what | [An environment for tests](#test-environment) with a container PDP | Real requests |
+
+The classes of the SDK are `final`, so PHPUnit can't make a stub or a mock of them. `$this->createStub(Permit::class)` fails with this message:
+
+```text
+Class "Permit\Permit" is declared "final" and cannot be doubled
+```
+
+Every test suite needs at least these three cases for a guarded action:
+
+- **Allowed.** The user gets the result.
+- **Denied.** The user gets nothing.
+- **No decision.** The PDP can't be reached, and the user gets nothing.
+
+A suite that tests only the allowed case also passes when somebody removes the check.
+
+## Put your question behind an interface \{#fake}
+
+Name the question that your code asks, and let one class answer it with the SDK. In this sample, the question is whether a user can read a report:
+
+```php title="src/ReportAccess.php"
+<?php
+
+namespace App;
+
+interface ReportAccess
+{
+    /**
+     * Returns false if the user can't read the report.
+     *
+     * @throws AccessUnavailable if there is no decision
+     */
+    public function mayRead(string $user, string $report, string $tenant): bool;
+}
+```
+
+```php title="src/AccessUnavailable.php"
+<?php
+
+namespace App;
+
+final class AccessUnavailable extends \RuntimeException {}
+```
+
+Your application uses an exception of its own, because the constructors of the SDK's exceptions are internal and can change. This class answers the question with Permit:
+
+```php title="src/PermitReportAccess.php"
+<?php
+
+namespace App;
+
+use Permit\CheckResource;
+use Permit\Exception\PermitException;
+use Permit\Permit;
+
+final readonly class PermitReportAccess implements ReportAccess
+{
+    public function __construct(private Permit $permit) {}
+
+    public function mayRead(string $user, string $report, string $tenant): bool
+    {
+        $resource = new CheckResource('document', $report, tenant: $tenant);
+        try {
+            return $this->permit->check($user, 'read', $resource);
+        } catch (PermitException $exception) {
+            throw new AccessUnavailable('Permit gave no decision.', previous: $exception);
+        }
+    }
+}
+```
+
+The code of your application depends on the interface. This class returns the status and the text of a page. `TENANTS` stands for your database. Always take the tenant from the stored report, and not from the request, because the PDP doesn't compare the two:
+
+```php title="src/ReportPage.php"
+<?php
+
+namespace App;
+
+final readonly class ReportPage
+{
+    private const array TENANTS = ['report-7' => 'acme-corp', 'report-8' => 'globex'];
+
+    public function __construct(private ReportAccess $access) {}
+
+    /** @return array{int, string} */
+    public function show(string $user, string $report): array
+    {
+        if (!isset(self::TENANTS[$report])) {
+            return [404, 'There is no such report.'];
+        }
+        try {
+            $isAllowed = $this->access->mayRead($user, $report, self::TENANTS[$report]);
+        } catch (AccessUnavailable) {
+            return [503, 'Try again later.'];
+        }
+
+        return $isAllowed ? [200, "Text of $report"] : [403, 'You cannot read this report.'];
+    }
+}
+```
+
+The tests use another implementation, which answers from a list for each tenant:
+
+```php title="tests/FakeReportAccess.php"
+<?php
+
+namespace App\Tests;
+
+use App\{AccessUnavailable, ReportAccess};
+
+final readonly class FakeReportAccess implements ReportAccess
+{
+    /** @param array<string, list<string>> $readers For each tenant, the users who can read its reports. */
+    public function __construct(private array $readers = [], private bool $isDown = false) {}
+
+    public function mayRead(string $user, string $report, string $tenant): bool
+    {
+        if ($this->isDown) {
+            throw new AccessUnavailable('The PDP of this test is down.');
+        }
+
+        return in_array($user, $this->readers[$tenant] ?? [], true);
+    }
+}
+```
+
+A fake without readers denies everybody, so a test that forgets to name a reader fails and doesn't pass by accident. The fake looks at the tenant too, so a report of another tenant is denied:
+
+```php title="tests/ReportPageTest.php"
+<?php
+
+namespace App\Tests;
+
+use App\ReportPage;
+use PHPUnit\Framework\Attributes\TestWith;
+use PHPUnit\Framework\TestCase;
+
+final class ReportPageTest extends TestCase
+{
+    #[TestWith(['john@permit.io', 'report-7', false, 200])]
+    #[TestWith(['jane@permit.io', 'report-7', false, 403])]
+    #[TestWith(['john@permit.io', 'report-8', false, 403])]
+    #[TestWith(['john@permit.io', 'unknown', false, 404])]
+    #[TestWith(['john@permit.io', 'report-7', true, 503])]
+    public function testShow(string $user, string $report, bool $isDown, int $expected): void
+    {
+        $access = new FakeReportAccess(['acme-corp' => ['john@permit.io']], $isDown);
+        [$status, $text] = (new ReportPage($access))->show($user, $report);
+
+        self::assertSame($expected, $status);
+        self::assertSame($expected === 200, str_contains($text, "Text of $report"));
+    }
+}
+```
+
+Run it:
+
+```bash
+vendor/bin/phpunit tests/ReportPageTest.php
+```
+
+The end of the output:
+
+```text
+OK (5 tests, 10 assertions)
+```
+
+## Let a local server stand in for the PDP \{#stub-pdp}
+
+The fake doesn't run `PermitReportAccess`, so a wrong action or a forgotten tenant in that class stays hidden. Test that class with a real client whose PDP URL is a small server on your machine. The web server that is part of PHP runs it:
+
+```php title="tests/stub-pdp.php"
+<?php
+
+$check = json_decode((string) file_get_contents('php://input'), true);
+$user = $check['user']['key'] ?? null;
+
+if ($_SERVER['REQUEST_URI'] !== '/allowed' || $user === 'broken@permit.io') {
+    http_response_code(500);
+
+    return;
+}
+$resource = $check['resource'];
+header('Content-Type: application/json');
+echo json_encode([
+    'allow' => $user === 'john@permit.io'
+        && $check['action'] === 'read'
+        && $resource['type'] === 'document'
+        && $resource['key'] === 'report-7'
+        && $resource['tenant'] === 'acme-corp',
+]);
+```
+
+This server allows one exact question and denies every other one, so a test fails when your code sends another action, type, key, or tenant. For the user `broken@permit.io`, it answers with an error.
+
+This class starts the server for a test and stops it:
+
+```php title="tests/StubPdp.php"
+<?php
+
+namespace App\Tests;
+
+final class StubPdp
+{
+    public const string URL = 'http://127.0.0.1:7799';
+
+    /** @return resource */
+    public static function start()
+    {
+        $command = [PHP_BINARY, '-S', '127.0.0.1:7799', __DIR__ . '/stub-pdp.php'];
+        $server = proc_open($command, [2 => ['file', '/dev/null', 'w']], $pipes);
+        for ($i = 0; $i < 500; $i++) {
+            if (@fsockopen('127.0.0.1', 7799) !== false) {
+                return $server;
+            }
+            usleep(10_000);
+        }
+        proc_terminate($server);
+        throw new \RuntimeException('The stub PDP did not start within 5 seconds.');
+    }
+}
+```
+
+The test starts the server once, before its first test:
+
+```php title="tests/PermitReportAccessTest.php"
+<?php
+
+namespace App\Tests;
+
+use App\{AccessUnavailable, PermitReportAccess};
+use Permit\{ClientOptions, Permit, RetryPolicy};
+use PHPUnit\Framework\TestCase;
+
+final class PermitReportAccessTest extends TestCase
+{
+    /** @var resource */
+    private static $server;
+
+    public static function setUpBeforeClass(): void
+    {
+        self::$server = StubPdp::start();
+    }
+
+    public static function tearDownAfterClass(): void
+    {
+        proc_terminate(self::$server);
+    }
+}
+```
+
+Add the tests to the same class:
+
+```php title="tests/PermitReportAccessTest.php"
+private function access(string $pdpUrl = StubPdp::URL): PermitReportAccess
+{
+    $options = new ClientOptions(timeout: 5.0, retry: RetryPolicy::none());
+
+    return new PermitReportAccess(new Permit('test-key', $pdpUrl, options: $options));
+}
+
+public function testTheDecisionOfThePdp(): void
+{
+    self::assertTrue($this->access()->mayRead('john@permit.io', 'report-7', 'acme-corp'));
+    self::assertFalse($this->access()->mayRead('jane@permit.io', 'report-7', 'acme-corp'));
+    self::assertFalse($this->access()->mayRead('john@permit.io', 'report-7', 'globex'));
+}
+
+public function testAnErrorOfThePdpIsNoDecision(): void
+{
+    $this->expectException(AccessUnavailable::class);
+    $this->access()->mayRead('broken@permit.io', 'report-7', 'acme-corp');
+}
+
+public function testAPdpThatCannotBeReachedIsNoDecision(): void
+{
+    $this->expectException(AccessUnavailable::class);
+    $this->access('http://127.0.0.1:9')->mayRead('john@permit.io', 'report-7', 'acme-corp');
+}
+```
+
+Run both test classes:
+
+```bash
+vendor/bin/phpunit tests
+```
+
+The end of the output:
+
+```text
+OK (8 tests, 15 assertions)
+```
+
+- **The API key.** `new Permit()` needs an API key, and any text does. The server of this sample doesn't look at it.
+- **The URL.** Pass the URL of the server in code. Otherwise a test on a machine with `PERMIT_PDP_URL` asks the PDP in that variable.
+- **The retries.** By default, the client sends a failed check up to three more times and waits in between. `RetryPolicy::none()` makes the tests for failures fast. See [Retries](/sdk/php/errors-and-retries#retries).
+
+### What the client sends and expects \{#requests}
+
+Each check is a `POST` request with a JSON body. To let your server answer more calls, use this table:
+
+| Call | Path | Body | Reply |
+|---|---|---|---|
+| `check()` | `/allowed` | One check | `{"allow": true}` |
+| `bulkCheck()`, `filterObjects()` | `/allowed/bulk` | A list of checks | `{"allow": [{"allow": true}, {"allow": false}]}`, with one entry for each check, in the same order |
+| `getUserTenants()` | `/user-tenants` | `user`, and `context` if there is one | `[{"key": "acme-corp", "attributes": {}}]` |
+| `getUserPermissions()` | `/user-permissions` | `user`, and the filters `tenants`, `resources`, and `resource_types` if you set them | `{"document:report-7": {"permissions": ["document:read"], "roles": ["viewer"]}}` |
+
+This is the body that `$permit->check('john@permit.io', 'read', new CheckResource('document', 'report-7', tenant: 'acme-corp'))` sends:
+
+```json
+{
+  "user": {
+    "key": "john@permit.io"
+  },
+  "action": "read",
+  "resource": {
+    "type": "document",
+    "key": "report-7",
+    "tenant": "acme-corp",
+    "context": {
+      "tenant": "acme-corp"
+    }
+  }
+}
+```
+
+A reply without the field `allow`, or with a value in it that isn't `true` or `false`, throws an `UnexpectedResponseException`. The client never takes an unclear reply for a decision.
+
+## Test a Laravel application \{#laravel}
+
+The [Laravel sample](/sdk/php/web-frameworks#laravel) reads the PDP URL from the configuration. Set it in `phpunit.xml`, inside the element `php`:
+
+```xml title="phpunit.xml"
+<server name="PERMIT_API_KEY" value="test-key"/>
+<server name="PERMIT_PDP_URL" value="http://127.0.0.1:7799"/>
+```
+
+Write `server` and not `env`. A variable that your shell exports wins over an `env` element, and your tests would then use your real API key.
+
+Let the server stand in for the PDP, and test each guarded route as an allowed user, as a denied user, and without a PDP. For this test, give the server another rule: it allows the user `john@permit.io` the action `create` on the type `document` in the tenant `default`, and nothing else.
+
+```php title="tests/Feature/CreateDocumentTest.php"
+public function test_only_a_user_with_the_permission_creates_a_document(): void
+{
+    $john = new User(['email' => 'john@permit.io']);
+    $jane = new User(['email' => 'jane@permit.io']);
+
+    $this->actingAs($john)->post('/documents')->assertCreated();
+    $this->actingAs($jane)->post('/documents')->assertForbidden();
+}
+
+public function test_nobody_creates_a_document_without_a_pdp(): void
+{
+    config(['services.permit.pdp_url' => 'http://127.0.0.1:9']);
+    $this->app->forgetInstance(Permit::class);
+
+    $john = new User(['email' => 'john@permit.io']);
+    $this->actingAs($john)->post('/documents')->assertForbidden();
+}
+```
+
+`forgetInstance()` makes Laravel create the client again, with the changed URL. If your code has its own interface, as in [Put your question behind an interface](#fake), give the application the fake instead: `$this->app->instance(ReportAccess::class, new FakeReportAccess(['acme-corp' => ['john@permit.io']]))`.
+
+## Test a Symfony application \{#symfony}
+
+The [Symfony sample](/sdk/php/web-frameworks#symfony) reads both variables from the environment. Set them for the tests in `.env.test`:
+
+```bash title=".env.test"
+PERMIT_API_KEY=test-key
+PERMIT_PDP_URL=http://127.0.0.1:7799
+```
+
+A variable that your shell exports wins over this file. If you exported your real API key, for example in the quickstart, run the tests without it:
+
+```bash
+env -u PERMIT_API_KEY -u PERMIT_PDP_URL vendor/bin/phpunit
+```
+
+`loginUser()` signs in a user for the next requests of the test client. This sample signs in users of Symfony's `memory` user provider, with the password that `security.yaml` gives them. In your application, pass an object of your own user class. The test runs against the same server as the Laravel test:
+
+```php title="tests/CreateDocumentTest.php"
+public function testOnlyAUserWithThePermissionCreatesADocument(): void
+{
+    $client = static::createClient();
+
+    $client->loginUser(new InMemoryUser('john@permit.io', 'password'));
+    $client->request('POST', '/documents');
+    self::assertResponseStatusCodeSame(201);
+
+    $client->loginUser(new InMemoryUser('jane@permit.io', 'password'));
+    $client->request('POST', '/documents');
+    self::assertResponseStatusCodeSame(403);
+}
+```
+
+To test with a fake, set the service in the test environment. Symfony then passes the fake to every class that asks for the interface:
+
+```yaml title="config/services.yaml"
+when@test:
+    services:
+        App\ReportAccess:
+            class: App\Tests\FakeReportAccess
+            arguments: [{ acme-corp: ['john@permit.io'] }]
+```
+
+## Test code that writes to Permit \{#writes}
+
+Code that syncs users or assigns roles calls the Permit API. Put each write behind an interface of your own too, such as `UserDirectory::add(string $email, string $name): void`. The fake keeps what it gets in an array, and the test looks at the array.
+
+The replies of these calls, such as `UserRead`, have no public constructor. Let your interface return your own types or nothing, so that a fake doesn't need a model of the SDK.
+
+:::warning Never run tests with the API key of your production environment
+The client reads `PERMIT_API_KEY` when your code passes no API key, and sends writes to `https://api.permit.io`. A test that calls `$permit->users()->delete()` with that key deletes a real user. In tests, always pass a test key and the URL of a local server for `apiUrl`.
+:::
+
+This client can't reach Permit, even if somebody sets the variables:
+
+```php
+use Permit\Permit;
+
+$permit = new Permit('test-key', 'http://127.0.0.1:7799', 'http://127.0.0.1:7799');
+```
+
+## Test your policy \{#test-environment}
+
+A fake and a stub answer what you tell them, so they say nothing about your roles and rules in Permit. To test those, use an environment that holds only test data:
+
+1. Create an environment for tests, or [copy an environment](/sdk/php/environment-administration#copy-an-environment) with its policy.
+2. [Create an API key](/sdk/php/environment-administration#create-an-api-key) for that environment.
+3. [Run a container PDP](/overview/run-pdp) with that API key.
+4. Sync the users and role assignments that the tests need, with [`sync()`](/sdk/php/user/sync) and [`assignRole()`](/sdk/php/user/assign-role).
+5. Check each important action with a user who can do it and a user who can't.
+
+A write reaches the PDP a moment after the call returns. A test that checks right after a write can still get the old decision. Send the writes through the PDP and wait for them, as in [Facts through the PDP](/sdk/php/configuration#facts-via-pdp), or repeat the check for a few seconds. To run such tests in a pipeline, see [Permit in CI/CD](/how-to/SDLC/CI-CD).
+
+## What often goes wrong \{#common-problems}
+
+| What you see | Cause | What to do |
+|---|---|---|
+| `Class "Permit\Permit" is declared "final" and cannot be doubled` | PHPUnit can't make a stub or a mock of a final class. | Use [an interface](#fake) or [a local server](#stub-pdp). |
+| A test for an outage takes several seconds. | The client sends the request again, up to three times, and waits in between. | Set `retry: RetryPolicy::none()` in the client of the test. |
+| `ConnectionException` in every test | The local server doesn't run yet, or listens on another port. | Wait for the port before the first test, as `StubPdp::start()` does. |
+| `UnexpectedResponseException` | The local server answers with something else than the client expects, such as a PHP warning in the body. | Compare the reply with [the table](#requests), and run the server in a terminal to see its messages. |
+| Tests pass on one machine and fail on another. | The client got its PDP URL from `PERMIT_PDP_URL`. | Pass the API key and both URLs in the tests. |
+
+## Related pages
+
+- [Use the PHP SDK in Laravel and Symfony](/sdk/php/web-frameworks)
+- [Handle errors and retries in the PHP SDK](/sdk/php/errors-and-retries)
+- [Permission checks with the PHP SDK](/sdk/php/permission-checks)
+- [Troubleshoot the PHP SDK](/sdk/php/troubleshooting)
