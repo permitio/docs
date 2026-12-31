@@ -384,6 +384,7 @@ const sidebars: SidebarsConfig = {
             "how-to/manage-data/loading-data",
             "how-to/manage-data/use-external-data-source",
             "how-to/manage-data/local-facts-uploader",
+            "how-to/manage-data/pdp-data-settings",
             "how-to/bulk-operations",
           ],
         },
