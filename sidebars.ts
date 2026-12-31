@@ -485,6 +485,7 @@ const sidebars: SidebarsConfig = {
             "ai-security/integrations/openai-prompt-filtering",
           ],
         },
+        "integrations/permit-mcp/connect-your-workspace",
         {
           type: "category",
           label: "Access Request MCP",
